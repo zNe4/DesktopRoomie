@@ -510,3 +510,538 @@ Proposed routine commands (not executed or authorized now): `python3 -B -m unitt
 ## I1.8 Approval and handoff
 
 Independent reviewer assesses Part A consolidation fidelity against R1 + R2 and the new Part B interface contract. Resolve all blocking findings before owner I1-P ratification. Then an explicit pinned implementation assignment must identify the approved spec revision, actual branch/base, owner-approved existing local spec state, exact allowed files, permitted scratch locations, required checks and no publication unless explicitly authorized. Persist only approved documentation; no automatic edits to AGENTS/WORKFLOW/STATUS/INDEX or paused work. The next review can consume this local document directly; no archive, raw logs, checksums or cumulative chat transfer is required unless the reviewer asks. I1-P review is not the final independent fresh-session exercise.
+
+# Part C — Ratified I2 interface
+
+## I2.1 Authority, effective contract and gates
+
+The owner ratified the complete effective DR-W02-I2 interface on **2026-11-27**, following independent design review **PASS** in `DR-W02-I2-P-R4-INDEPENDENT-REVIEW.md`. This section consolidates the original I2 proposal Part B and amendments R1–R4 into the authoritative I2 interface. It is sufficient with the existing specification and repository policies for a fresh implementation assignment; historical proposals are not required execution context.
+
+R1 superseded conflicting or deferred original Part B §§4–7 details. R2 replaced only R1's universal bracket-opener restriction with two bounded literal forms and recognition/reference protections. R3 added only the bounded half-open seconds interval. R4 added only the bounded protocol-payload indentation exception. All unaffected requirements are preserved here. Historical evidence remains retained unchanged outside the repository.
+
+Final amendment: `DR-W02-I2-P-R4.md`, SHA-256 `3e1cae579e3e7e814139f915418d66b4c67cdeb6c0c8e0a2558c921a2313508f`. Final independent review SHA-256: `9d9d14b20baa7de373e9daa19f7fd91d60559057219bdc3e9914f0a8d0f52eda`. I2-P-F01, I2-P-F02 and I2-P-F03 are CLOSED at design level; no new findings or known blocking corrections remain.
+
+This is approved design, **unimplemented behavior**. Design PASS does not establish parser execution, exhaustive corpus/rendering compatibility, exact GitHub rendering equivalence, valid repository links/anchors or absence of implementation defects. The consolidation itself awaits independent consolidation review; author mechanical verification is not independent approval. Implementation requires a separate explicit pinned assignment with approved interfaces, allowed paths, checks and stopping conditions. No commit, push, merge, branch change, implementation or publication is authorized by this section. Independent implementation/source review, executed fixtures, the separate portability/cold-start exercise and owner acceptance remain required. D3-C-I2 remains paused and technically unaccepted.
+
+Consolidation baseline: branch `a01`, approved local I1 HEAD `bfbee253ccac654b5d389671fe36fa1ff9963fba`, tree `04d5b3e17fb100425e970037fc80a38e79270758`, direct parent/published anchor `84f29691fa2ceffa0c35c2b333c6d22421603d94`. The owner approved I1 on 2026-11-27 following independent source review PASS, closure of I1 F01–F03 and 32 locally and independently passed tests. These are retained I1 observations, not new test execution or publication claims. The architect's live published-anchor reconfirmation on 2026-11-27 is complementary remote evidence. Earlier proposal/pending labels in the preserved specification prefix describe their historical checkpoints; this section records I2 ratification without changing existing canonical requirements.
+
+## I2.2 Objectives and foundation
+
+Extend I1 with two independent mechanical verification capabilities:
+
+- Documentation: verify applicable whitespace, relative Markdown links, supported anchors and inclusion of linked files in the intended publication candidate. External network links are not fetched by default. Unsupported syntax or unresolved targets must be reported, not silently accepted.
+- Test inventories: compare recorded, configuration-specific, target-qualified test-identity multisets; report lost and added identities, malformed/incomplete inventories and recorded command outcomes. Counts alone cannot establish identity preservation. Do not execute arbitrary input-supplied commands or infer semantic test adequacy.
+
+This section defines I2; I3 interfaces remain deferred to their own checkpoint. Shared requirements include independently supplied candidate identities, full changed-path coverage, no live index/worktree mutation during verification, standard library and Git, explicit safe output locations, no overwriting evidence, and honest distinctions among PASS, FAIL, BLOCKED, NOT RUN and NOT APPLICABLE. Changed tooling cannot solely prove itself. Preserve the independent portability gate, runtime architecture and D3-C-I2 pause.
+
+### Architecture and implementation boundary
+
+Extend the existing verification tool, with no new framework. Add two commands to the existing six, using the common I1 foundation for snapshot validation, Git object identity, scope, strict inputs, exclusive evidence writes, outcome classification and verifier identity.
+
+Implementation responsibilities (a separate implementation assignment must authorize exact paths):
+
+| Path | Responsibility |
+| --- | --- |
+| `tools/verification/verify.py` | New commands and helpers |
+| `tools/verification/tests/test_verify.py` | Synthetic fixtures and regression tests |
+| `tools/verification/README.md` | Exact interfaces and limitations |
+
+Retain executable helpers in `verify.py` because the present `verifier(store)` identifies only that file. Splitting executable modules would require expanding source identity coverage and is outside this interface. Existing I1 CLI and guarantees remain unchanged.
+
+## I2.3 CLI and shared inputs
+
+Both new commands use the I1 `scope` input convention:
+
+```sh
+python3 -B tools/verification/verify.py docs \
+  --repo ROOT --assignment FILE --snapshot DIR --tree FULL_TREE --out NEW_DIR
+
+python3 -B tools/verification/verify.py test-inventory \
+  --repo ROOT --assignment FILE --snapshot DIR --tree FULL_TREE \
+  --matrix FILE --baseline-inventory FILE --candidate-inventory FILE --out NEW_DIR
+```
+
+- Baseline: pinned assignment commit and verified baseline tree.
+- Candidate: independently supplied full tree identity.
+- Content: validated snapshot objects, not mutable working files.
+- No network or repository mutations.
+- Evidence: fresh, exclusively created output directory outside repositories and evidence inputs; reuse I1 safety and validation, not weaker alternatives.
+- Preserve common result schema and exit codes (`0` PASS, `1` FAIL, `2` BLOCKED/invalid/unsupported/incomplete).
+- A validated snapshot identifies the examined candidate, not a future staged or published tree; verify the latter separately.
+
+Only `status --remote` contacts the network. Existing six I1 command contracts and assignment schema remain unchanged. Reuse their raw-byte, full SHA-1, supported-mode, no-follow, scope, identity, verifier-source and output safety guarantees. The baseline is the pinned assignment commit and verified baseline tree; inventory endpoints must match the verified baseline and candidate respectively.
+
+## I2.4 Documentation scope
+
+| Check | Scope |
+| --- | --- |
+| Whitespace | Added lines in changed Markdown files, including new files |
+| Markdown links | All Markdown files in candidate |
+| Anchors | Referenced Markdown targets |
+| Target inclusion | Exact candidate tree |
+| External URL availability | NOT RUN |
+
+Candidate-wide link checking detects invalidation of unchanged inbound links when targets or headings change or disappear. Avoid maintaining a reverse-link index.
+
+## I2.5 Markdown language, resolution and anchors
+
+The goal is a conservative, useful verifier for repository documentation, not full CommonMark/GFM rendering. A supported construct has the exact semantics below. The bounded literal and protocol-payload rules in I2.6 apply with their stated precedence. Unrecognized potentially meaningful link/anchor syntax is BLOCKED; it cannot silently vanish from verification. Ordinary prose outside link/heading/code contexts need not be rendered. Candidate-wide scan includes every regular `.md` or `.markdown` path (ASCII case-insensitive extension); a Markdown symlink is BLOCKED, not followed. Read raw candidate blobs, strict UTF-8, reject NUL and invalid encoding. LF and CRLF delimit lines, but bare CR is unsupported. Line positions are 1-based physical lines and 1-based Unicode code-point columns. Empty regular Markdown files are valid.
+
+### Contexts and tokenization
+
+Process physical lines in order. Recognize top-level fenced code before inline parsing: opener has 0–3 spaces, at least three identical backticks or tildes; optional info string after the run (backtick opener info cannot contain a backtick). Closer has 0–3 spaces, same marker, run at least opener length, then only spaces/tabs. Everything between, including fence lines, is excluded from link/heading parsing. Unclosed fence BLOCKED, with opening location. Fence-looking lines in nested blockquotes/list contexts that cannot be established as this top-level grammar are unsupported. Do not mistake inline backtick runs for fences. Inline code spans begin/end with maximal backtick runs of equal length on the same physical line; different-length runs are literal inside; unmatched runs or apparent multiline spans BLOCKED. For link labels and headings, a code span contributes its content as text; replace internal whitespace runs by one ASCII space and strip one leading/trailing space when both are present and content is not all spaces. No links inside code spans. Tildes outside fences are not code delimiters.
+
+Outside code, a backslash escapes exactly one ASCII punctuation character (ASCII 0x21–0x2F, 0x3A–0x40, 0x5B–0x60, 0x7B–0x7E); escaped characters are literal, not syntax. Other backslashes are literal prose, but unsupported in destinations. Backslash escapes do not continue a link onto another line. A trailing backslash is ordinary prose outside a link. Unescaped link-significant tokens are processed left-to-right, consuming complete recognized constructs; nested link/image constructs are unsupported. A potential link opener `[` or `![` outside code must be a complete supported inline construct, one of the bounded literal forms under I2.6, or BLOCKED; unconsumed `]` outside code also BLOCKED unless escaped. Task-list markers `[ ]`, `[x]`, `[X]` immediately after a list marker plus space are recognized as non-link syntax. Reference-style links/definitions (including shortcuts), multiline links, link-containing HTML, explicit HTML anchors, comments and raw HTML blocks are unsupported, not skipped. Recognize `<http://...>` / `<https://...>` as external autolinks only (no whitespace, angle brackets inside or newline); other angle-tag-like constructs, including HTML comments/declarations, are BLOCKED. A bare HTTP(S) URL in prose is not an inline Markdown link under this contract; external fetching is never performed. Plain comparisons such as `a < b` are not HTML. Angle constructs starting with `<` immediately followed by ASCII letter, `/`, `!`, or `?`, or any URI/email-autolink-looking construct, must be recognized or BLOCKED. Unrecognized constructs that might alter interpretation of later lines (HTML blocks, nested/unclosed code contexts) make affected remainder uncertain and must mark affected checks BLOCKED, rather than invent definitive missing links/anchors. Continue independent safe checks/files. No interpreting link-like content in unsupported contexts as verified.
+
+Allow ordinary paragraphs, table cells, list/blockquote prose with same-line links if context is unambiguous. Except for the complete protocol-payload spans defined in I2.6, indented lines (4+ spaces or leading tab) or nested-container code/heading syntax that could alter link/anchor interpretation are BLOCKED when they contain link/anchor/code/HTML-significant tokens. Do not treat an indented code example as a verified link, or skip a potentially genuine nested link. Unsupported heading contexts (Setext underline immediately after nonblank prose, headings in blockquotes/lists, indented heading-like lines) mark that document's heading inventory uncertain. The conservative rules can block valid Markdown; report actual incompatibilities, not waive them. Blank lines and plain thematic breaks do not create anchors. Treat a Setext-looking line as unsupported when preceded by nonblank text not itself a recognized heading, fence or thematic break. No special table/list rendering is claimed.
+
+### Inline links and destinations
+
+Supported syntax is `[label](destination)` or `![label](destination)` on one line, no whitespace between `]` and `(`. Label may be empty for images only; nonempty otherwise. It may contain escaped punctuation, ordinary text, inline code, and paired simple emphasis `*text*`, `**text**`, `_text_`, `__text__`, `~~text~~` (nonempty, no nesting; underscores inside alphanumeric words literal). For link resolution label styling is immaterial; unescaped nested square brackets and nested links/images BLOCKED. Destination is either a nonempty bare token excluding whitespace, unescaped parentheses, angle brackets, quotes and backslash, or a nonempty `<...>` token excluding angle brackets, CR/LF and control characters. Angle destination may contain spaces. No unescaped balanced parentheses in bare destinations, no backslash escapes in destinations (use percent encoding), no optional title, no leading/trailing syntactic whitespace inside outer parentheses, no multi-line destination. Report unsupported alternatives, not partial destination success. Link/image label formatting that cannot be safely recognized is BLOCKED. HTML entities in destinations and heading/label text (named or numeric entity-looking sequences) are unsupported; no implicit entity decoding. Bare `&` not starting an entity-like sequence is literal.
+
+HTTP/HTTPS destinations with valid scheme spelling (case insensitive), nonempty authority and no controls/whitespace are classified external, NOT RUN for availability; do not resolve or fetch. Other schemes, protocol-relative `//`, absolute filesystem/repository-root `/`, query-bearing relative destinations and empty destinations are BLOCKED. Fragment-only `#fragment` resolves to source Markdown; a lone `#` or empty fragment is BLOCKED. Split a relative destination on the first literal `#` before decoding; a second literal `#`, any literal `?` in a relative destination, invalid percent triplet, or raw backslash is BLOCKED. Percent-decode path and fragment exactly once as strict UTF-8, never `+` as space. Reject decoded NUL/control, backslash, slash encoded as `%2F`, encoded `?`/`#`, and residual `%` (prevents double-decoding ambiguity); reject encoded dot-segments (`%2e` forms producing `.` or `..`). Literal `.` and `..` segments are allowed, provided traversal stays within candidate root. Empty interior path segments BLOCKED. Encoded spaces and Unicode are supported; exact case-sensitive paths, no Unicode normalization. A trailing slash denotes directory and cannot refer to a regular file. Resolve segment by segment against candidate tree and implicit directory prefixes, never filesystem. Root escape BLOCKED. Encountering any symlink path or symlink ancestor BLOCKED before processing further traversal. Missing path/prefix FAIL; a file used as ancestor FAIL. A directory with no fragment may resolve (including candidate root if reached by valid relative traversal); fragments on directories/non-Markdown files, or on image destinations, BLOCKED. No fragment means target inclusion only; no requirement to infer README landing pages. Exact decoded fragment compared to supported target anchor set, case-sensitive. Missing anchor FAIL only when target heading inventory is complete; otherwise BLOCKED. Locally present but absent from snapshot never counts as present.
+
+### Headings and anchor allocation
+
+Support top-level ATX headings with 0–3 leading spaces, 1–6 `#` followed by space/tab or end of line, optional closing run of `#` preceded by whitespace and followed only by whitespace. Strip opening and closing markers and surrounding ASCII space/tab. Heading text may contain ordinary Unicode text, escaped punctuation, the simple paired emphasis and inline code above, or supported inline links/images whose label plain text is used (image alt text); no nesting of formatting inside formatting. Unescaped unmatched formatting delimiters that could change anchor text, HTML/entity syntax, malformed inline links, and unsupported heading contexts BLOCKED for anchor inventory. Intraword underscores remain literal; unescaped asterisks used as ordinary punctuation that cannot be distinguished from formatting are conservatively unsupported. Empty heading text or empty resulting slug BLOCKED. All heading lines in a file contribute to collision allocation even if no link currently references them. An uncertain heading inventory cannot establish any fragment PASS for that file, and is itself a BLOCKED scan finding. Plain prose Unicode is supported; no claim of complete renderer equivalence.
+
+Slug algorithm: use Python Unicode `str.lower()` on visible heading text (not casefold; no NFC/NFKC normalization). Keep Unicode general categories L*, M*, N* plus ASCII `-` and `_`. Convert each ASCII space to one hyphen; map tab to one space first; remove Unicode punctuation/symbols (except the two retained ASCII characters). Other Unicode whitespace/control/format/separator characters are unsupported in heading text, not silently dropped. Do not collapse consecutive hyphens, trim generated hyphens or discard leading digits. Allocate in document order with a set of already allocated anchors: try base slug, then base + `-1`, `-2`, ... choosing first unused. This includes collisions with literal numbered headings. E.g. `Foo`, `Foo-1`, `Foo` → `foo`, `foo-1`, `foo-2`; `Foo`, `Foo`, `Foo-1` → `foo`, `foo-1`, `foo-1-1`. Report actual allocated values, record Python version via I1 verifier identity; Unicode database version in documentation evidence. This deterministic subset is the ratified repository contract, not universal GitHub slug compatibility. Unsupported constructs and material mismatches with repository expectations require return to design rather than being silently reclassified as supported.
+
+## I2.6 Bounded literal recognition and protocol payloads
+
+### Literal recognition precedence
+
+Apply the I2.5 escape, code-context and Markdown-context rules before literal-bracket recognition.
+
+Within nonexcluded content:
+
+1. Recognize supported inline links, images and other I2.5 constructs. Their normal validation remains mandatory regardless of whether their labels resemble a literal form.
+
+2. Unsupported reference syntax takes precedence over literal recognition. Reference definitions, full references, collapsed references, shortcut references with definitions, and malformed or unsupported link/reference-shaped constructs must not become literals merely because their contents match the exceptions below.
+
+3. Only after these checks may the bounded literal forms below be consumed as plain text.
+
+4. All remaining constructs retain their I2.5 classification, including BLOCKED for unrecognized bracket openers.
+
+A failed parse of an apparent link, image or reference must never fall back to literal recognition.
+
+### Reference protection
+
+Before concluding that bracket-shaped text is literal, establish that the document contains no unsupported reference definitions in nonexcluded content.
+
+Reference-definition candidates must be recognized before literal exemptions, including definitions appearing after their uses, with supported indentation or continuation forms. Unsupported or ambiguous definition-like contexts remain BLOCKED under I2.5.
+
+This is a document-level fail-closed rule: an unsupported definition prevents a successful document verification regardless of whether its corresponding use can be resolved.
+
+No reference-resolution implementation, label-normalization engine or general Markdown parser is introduced by these literal rules.
+
+An apparent reference/image opener or a closing bracket followed by link/reference continuation syntax must not qualify for a literal exception. Inspect adjacent syntax across physical line boundaries within the applicable Markdown context. An unsupported continuation remains BLOCKED rather than being treated as separate literal text.
+
+Do not join unrelated paragraphs or consume content across blank lines.
+
+### Literal numeric subscript
+
+Permit an unescaped bracket pair as literal text when:
+
+- Its opening bracket immediately follows an ASCII identifier matching `[A-Za-z_][A-Za-z0-9_]*`.
+- Its contents consist exclusively of one or more ASCII decimal digits.
+- The bracket pair is complete on the same physical line.
+- No image, link, reference, definition or unsupported continuation takes precedence under the recognition precedence or reference protection rules.
+
+Examples: `data[0]`, `data[1]`.
+
+Consume only the recognized bracket pair. Continue scanning surrounding content normally.
+
+Whitespace-separated, nested, escaped, negative, symbolic or otherwise unmatched subscripts receive no new exemption.
+
+### Literal protocol array
+
+Permit a standalone bracket-delimited array of at least two comma-separated ASCII identifiers.
+
+Identifier grammar: `[A-Za-z_][A-Za-z0-9_]*`.
+
+Array grammar:
+
+```text
+    "[" WS IDENT (WS "," WS IDENT)+ WS "]"
+```
+
+WS comprises zero or more ASCII spaces, tabs or normalized physical line breaks.
+
+Additional restrictions:
+
+- Only horizontal whitespace may precede the opening bracket on its first physical line or follow the closing bracket on its final physical line.
+- The complete array occupies one physical line or contiguous nonblank physical lines.
+- All intervening text must conform exactly to the array grammar.
+- The I2.5 context restrictions still apply.
+- No nesting, quoting, escaping, trailing commas, destinations, markup or arbitrary expressions are permitted.
+- The recognition precedence and reference protection rules take precedence.
+
+Consume only the complete recognized literal array. Resume normal scanning immediately afterward.
+
+Do not treat arbitrary balanced brackets as literal prose. Do not exempt paths or whole documents.
+
+### Literal half-open time interval
+
+After applying existing context, escape, link/image recognition and unsupported-reference precedence rules, permit an unescaped opening bracket to begin a literal half-open interval matching:
+
+```text
+    INTERVAL = "[" DIGITS HWS "s" HWS "," HWS DIGITS HWS "s" HWS ")"
+    DIGITS   = [0-9]+
+    HWS      = [ \t]*
+```
+
+The complete interval must occur on one physical line in nonexcluded prose.
+
+This grammar permits only unsigned ASCII decimal integers with the literal lowercase seconds unit. It does not support other units, decimal fractions, signs, arbitrary expressions, nested constructs or multiline intervals.
+
+No numerical ordering or mathematical validation is required.
+
+Existing formatting may surround the interval. Formatting inside the interval is not introduced by this exception.
+
+Recognize and consume only the exact interval span. Resume normal scanning immediately after its closing parenthesis.
+
+### Interval recognition and failure precedence
+
+Retain the link/reference protections above, including document-level unsupported-reference-definition detection.
+
+A supported inline link or image beginning at the same opener retains precedence over interval recognition, even when the label begins with an interval-shaped substring.
+
+An apparent but malformed or unsupported link, image or reference must not be reclassified as a literal interval after a failed parse.
+
+Do not allow the exception to consume an image opener, a nested bracket opener or an unmatched surrounding construct.
+
+An interval immediately followed by an unescaped closing square bracket, opening square bracket or opening parenthesis receives no automatic literal exemption. Apply the existing construct/unsupported-syntax rules.
+
+A subsequent independent link must remain visible to normal scanning. Do not suppress it or greedily associate unrelated prose with the interval.
+
+No changes to link destinations, reference handling, anchor calculation, Markdown contexts or other literal grammars are authorized.
+
+### Protocol lexical primitives
+
+```text
+    IDENT = [A-Za-z_][A-Za-z0-9_]*
+    UINT  = [0-9]+
+    HWS   = [ \t]*
+```
+
+Define a protocol word as exactly one of:
+
+```text
+    IDENT
+    UINT
+    IDENT HWS "(" HWS UINT HWS ")"
+    "(" HWS IDENT HWS "<<" HWS UINT HWS ")" HWS "|" HWS IDENT
+```
+
+These are lexical forms, not executable expressions. No evaluation, numerical range validation or protocol semantics are introduced.
+
+### Single-line payload layout
+
+Recognize a physical line consisting of:
+
+```text
+    INDENT "data" HWS "=" HWS "[" HWS WORD
+           (HWS "," HWS WORD)+ HWS "]" SUFFIX HWS
+```
+
+INDENT consists of at least four ASCII spaces.
+
+WORD is one of the forms defined under Protocol lexical primitives.
+
+SUFFIX consists of zero, one or two closing parentheses.
+
+The complete line must match. The displayed grammar line break does not represent a physical line break.
+
+No comments, trailing commas, arbitrary expressions, nested arrays, string literals, escaping or additional trailing content are permitted.
+
+### Multiline payload layout
+
+Recognize a contiguous sequence of physical lines with the following exact structure:
+
+1. Opening line: INDENT, literal `data`, optional horizontal whitespace, `=`, optional horizontal whitespace, `[`, optional trailing horizontal whitespace, then end of line.
+2. At least two word lines, each containing exactly one WORD and optional horizontal whitespace. Every nonfinal word line ends with a comma; the final word line has no comma.
+3. Closing line: exactly the opening line's indentation, `]`, zero to two closing parentheses, optional trailing horizontal whitespace, then end of line.
+
+The opening indentation consists of at least four ASCII spaces.
+
+Every word line begins with a common indentation consisting exclusively of ASCII spaces and strictly greater than the opening indentation.
+
+No intervening blank lines or unrelated content are permitted.
+
+Do not accept incomplete payloads or consume content while searching indefinitely for a closing delimiter.
+
+### Payload context and precedence
+
+Preserve the escape, excluded-code, inline-link/image and unsupported-reference rules in I2.5 and above.
+
+For nonexcluded content, the protocol-payload exception may override the I2.5 indentation restriction only for bracket spans belonging to complete payload layouts defined under Single-line payload layout or Multiline payload layout.
+
+Do not classify the surrounding lines or pseudocode block as excluded code.
+
+The indentation exception does not override other unsupported-context restrictions. In particular, ambiguous list/container contexts remain subject to the effective prior grammar.
+
+Complete recognition must precede literal consumption. A failed recognition attempt grants no partial exemption.
+
+Supported links and images retain their normal validation requirements. Unsupported references, reference definitions and malformed constructs retain their existing fail-closed treatment. These rules take precedence over the protocol-payload exception.
+
+Consume only the recognized bracket-delimited payload as literal prose. The `data =` prefix, surrounding pseudocode and closing-parenthesis suffix are not excluded from ordinary verification.
+
+No unrelated bracket construct, link, reference, line or document may become exempt because a nearby payload matches.
+
+## I2.7 Whitespace and compatibility requirements
+
+The real STATUS link to `plans/DR-W01-SPECIFICATION.md#12-final-acceptance-and-dr-w01-f-closeout--2026-11-26` resolves to the heading `12. Final acceptance and DR-W01-F closeout — 2026-11-26`: remove period and em dash but retain both adjacent spaces. The slug is exactly `12-final-acceptance-and-dr-w01-f-closeout--2026-11-26`; verify collision context. Additional required examples: `Résumé — Étape 2` → `résumé--étape-2`; formatted heading text consisting of bold `Result` followed by code `x_y` → `result-x_y`; `[**report**](report.md#result-x_y)` resolves normally; `[a](a%20b.md)` resolves to `a b.md`; `[a](a%2Fb.md)` and `[a](a%2520b.md)` are BLOCKED. Link-like text inside a matched code span or fenced block is excluded; an unclosed fence is BLOCKED. These are grammar expectations, not executed parser results.
+
+The complete effective grammar must support the historical numeric subscripts and single/multiline protocol arrays at `docs/DesktopRoomie-A00-M03.3-staged-implementation-roadmap.md:169–170` and `docs/DesktopRoomie-A00-M03.2-approved-implementation-plan.md:206, 212–213`; the exact formatted seconds intervals at `docs/A01-C1-C-B2-D2-C-ACCEPTANCE.md:117` and `experiments/gpu-worker/acceptance/README.md:253`; and the protocol request, response and ICCCM payloads at `docs/DesktopRoomie-A00-M03.2-approved-implementation-plan.md:226–232, 243–249, 402`, retaining surrounding context. These are source locations, not path exclusions.
+
+No historical documentation rewrite, path exclusion, broad literal exemption, general indented-code/arbitrary pseudocode parser, protocol implementation change or silent grammar expansion is authorized. Any additional material incompatibility or required grammar expansion must return as a concrete finding to the architect for independent review and owner ratification. The bounded rules add no expression evaluation, numerical range validation or protocol semantics.
+
+### Added-line whitespace
+
+Compare regular Markdown blob content against the same path at baseline; new or previously nonregular paths use empty baseline. Deleted paths have no candidate-line whitespace check. Unchanged blob paths are skipped for whitespace, not for link scan. Use deterministic `difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)` over raw physical lines (line endings retained); inspect candidate lines in insert/replace opcodes, not equal or delete. Check trailing ASCII space/tab before line ending or EOF and ASCII space immediately before tab anywhere in leading indentation; LF and CRLF accepted, no Markdown-hard-break exemption. New files cover every line. Report added blank lines at EOF (line payload empty or only spaces/tabs), not the normal single final line terminator. This is a specified added-line check, not a claim of identical Git diff alignment; mandatory separate `git diff --check` obligations remain unchanged. Unsupported encodings/line endings BLOCKED, no auto repair.
+
+## I2.8 Test inventory inputs and comparison
+
+### Identity model
+
+A test identity is an exact case-sensitive tuple `(configuration, target, test name)`. Do not normalize, shorten or infer names. Compare multisets, not sets: duplicate occurrences retain multiplicity. Identical names in different binaries/packages/configurations cannot compensate for each other. Equal counts can conceal lost identities.
+
+### Independent expectation matrix
+
+The matrix is a recording expectation, never an executable instruction. Do not execute argv. Strict schema v1:
+
+```json
+{
+  "schema_version": 1,
+  "configurations": [
+    {
+      "id": "verification-default",
+      "list_argv": ["example-list-command"],
+      "run_argv": ["example-test-command"],
+      "listing_only_reason": null,
+      "baseline_targets": [{"id": "verification-suite", "empty_reason": null}],
+      "candidate_targets": [{"id": "verification-suite", "empty_reason": null}]
+    }
+  ]
+}
+```
+
+Identifiers are opaque; targets must distinguish packages/binaries/harnesses where necessary. Both endpoints use the same configuration definitions. Additional candidate targets may be explicitly declared; removing a baseline target cannot produce preservation PASS. Example commands are illustrative recording values, not claims about a CLI or execution authority.
+
+### Recorded inventories
+
+Baseline and candidate use the same strict JSON schema. Example is schematic (real tree and argv must match verified endpoint and matrix):
+
+```json
+{
+  "schema_version": 1,
+  "tree": "FULL_TREE_ID",
+  "configurations": [
+    {
+      "id": "verification-default",
+      "listing": {"argv": ["example-list-command"], "state": "completed", "exit_code": 0},
+      "execution": {"argv": ["example-test-command"], "state": "completed", "exit_code": 0},
+      "targets": [
+        {
+          "id": "verification-suite",
+          "complete": true,
+          "count": 3,
+          "tests": ["test_alpha", "test_beta", "test_gamma"]
+        }
+      ]
+    }
+  ]
+}
+```
+
+- `tree`: full SHA-1 matching appropriate verified endpoint.
+- `configurations`: exactly expected configurations.
+- `listing`, `execution`: recorded invocation and outcome; exact argv match to matrix.
+- `targets`: exactly expected targets for that endpoint.
+- `complete`: explicit completeness declaration.
+- `count`: nonnegative integer matching number of entries.
+- `tests`: complete ordered recording of exact names, compared as a multiset.
+
+Command states: `completed`, `not_run`, `unavailable`. Completed requires recorded exit code; others require null exit code. Matrix may use `run_argv: null` for explicitly listing-only verification; execution must be null, classified NOT APPLICABLE. This cannot satisfy a separate mission's test execution requirement. Reuse strict keys, duplicate JSON-key rejection and type validation from I1.
+
+Matrix target entries are exact objects `{ "id": string, "empty_reason": string|null }`. Each configuration requires `listing_only_reason`, as shown above. Strict keys at every level, schema_version integer 1 (not bool), no duplicate JSON keys. IDs/test names exact Unicode strings, nonempty, not all whitespace, no leading/trailing whitespace or Unicode control characters (including NUL); no case or Unicode normalization. JSON strings containing lone surrogates BLOCKED. Argument arrays are nonempty lists of nonempty strings, not all whitespace, no NUL/control/lone surrogate; leading/trailing spaces within an argument retained, exact argv equality, never execute. Null run_argv requires nonempty human applicability reason in listing_only_reason; nonnull run_argv requires listing_only_reason null. Reasons are nonblank strings, no control/lone surrogate. Matrix origin/authority is externally established by assignment/owner; not proved by verifier.
+
+Matrix configurations must be nonempty and unique; baseline and candidate target lists each nonempty and unique within configuration. Same configuration IDs required at both endpoints. A target present in baseline but removed in candidate is FAIL even if its baseline test count was zero; never silently permit removal by redefining matrix. Candidate additions allowed. Endpoint inventory exact configuration and target sets must match that endpoint's matrix, independent of comparison. Missing/extra/duplicate records BLOCKED. Each target has exact keys id, complete, count, tests; complete must be literal true, count integer >=0 not bool and equal to list length. A zero count is authorized only by a nonnull independently declared empty_reason for that endpoint/target (nonblank); nonempty target requires null empty_reason. Both baseline and candidate must each have at least one recorded test occurrence across their complete matrices; entirely zero endpoints BLOCKED as non-applicable to preservation, not a vacuous PASS. A legitimate empty target can coexist with nonempty targets. A mission with no applicable tests should not invoke this command as proof of preservation; record N/A externally with approved reason. No empty matrix escape hatch.
+
+Listing required at both endpoints for every configuration. Required execution at both endpoints iff run_argv nonnull. Record object exactly `{argv,state,exit_code}` with state one of completed/not_run/unavailable; completed exit_code signed integer (not bool), zero PASS, nonzero FAIL; not_run/unavailable require null exit_code, individual outcome NOT RUN/BLOCKED respectively, and required aggregate category BLOCKED. No state/argv substitution. Listing nonzero yields FAIL for command outcome and BLOCKED for completeness of that endpoint/configuration; do not compare its names as authoritative. Required execution nonzero yields FAIL but does not invalidate independently complete successful listing. Listing-only execution must be literal null and command outcome NOT APPLICABLE with matrix reason. Wrong shape/state/argv or absent record BLOCKED, never inferred success. An inventory with invalid tree/shape, incomplete targets or invalid listing cannot establish global completeness. Compare only validated pairs; partial differences are labeled partial and cannot establish full preservation. Recorded names, counts, command states and reason declarations remain evidence assertions, not proof that commands executed or recording captured all names. No collector or removal suppression.
+
+### Comparison
+
+For each identity i with baseline multiplicity B(i) and candidate multiplicity C(i), lost = max(B(i) - C(i), 0), added = max(C(i) - B(i), 0). Standard-library `Counter` suffices. Produce sorted identity-level differences grouped by configuration and target and aggregate counts. Any lost identity is a mechanical preservation failure. Additions do not establish meaningful coverage. Intentional removals require a separate approved contract decision; no exception/suppression mechanism in I2.
+
+### Evidence boundary
+
+Verify internal consistency, completeness relative to independently established expectations and association with expected tree identities. The tool cannot independently establish that recorded commands ran, that collection captured every emitted test or that test bodies and semantics are preserved. These remain separate evidence and source-review obligations. Consume normalized recordings; retain raw listing/execution evidence locally. No framework-specific Cargo, Python or JS output adapters in I2. Automatic inventory collection is deferred.
+
+## I2.9 Results, evidence schemas and outcome reduction
+
+Preserve I1 common result schema: `schema_version`, `command`, `mission`, `derived`, `verifier`, `baseline`, `candidate_tree`, `checks`, `mechanical_outcome`, `evidence`, `limitations`. Existing check shape `{id, outcome, reason, evidence}`; baseline `{commit, tree}`; verifier `{version, schema_version, source_tree, source_paths, source_head, git, python}`. Actual schema is authoritative in I1.
+
+Both new commands use the CLI in I2.3 and common I1 result envelope, strict I1 inputs, independent expected tree, safe fresh output path and scope validation. Before scanning, require identity, baseline, snapshot, assignment compatibility and authorized changed paths using actual I1 foundation; no live worktree content used as candidate. Retain I1's existing identity/exclusion/write behavior. Do not change six I1 commands, existing check IDs or first-error handling for them. New commands use a dedicated reducer. Required check IDs for new commands, exactly once each in listed order in common `checks` (same I1 check shape):
+
+| ID | Applicability / proof |
+| --- | --- |
+| I2-IDENTITY | All shared identity/assignment/snapshot/verifier and scope preconditions; PASS only on successful validation |
+| I2-DOC-SCAN | Complete candidate Markdown path coverage, supported grammar/encoding; BLOCKED on incomplete/unsupported scan |
+| I2-DOC-WHITESPACE | All applicable added Markdown lines; FAIL on violations |
+| I2-DOC-TARGETS | All supported local link/image target inclusion checks; FAIL on missing target |
+| I2-DOC-ANCHORS | Complete referenced fragment checks; FAIL on definitive missing anchor |
+| I2-DOC-EXTERNAL | Always NOT RUN (external availability disabled); record discovered external links |
+| I2-TEST-MATRIX | Valid non-vacuous independently supplied matrix; BLOCKED on invalid shape/cardinality, FAIL on removal of baseline target |
+| I2-TEST-BASELINE | Baseline inventory tree, structure, expected target/configuration coverage and empty/count policy |
+| I2-TEST-CANDIDATE | Candidate equivalent |
+| I2-TEST-LISTING | Both endpoint listing outcomes for all configs |
+| I2-TEST-EXECUTION | Both endpoint execution outcomes for all configs; N/A only when all are explicitly listing-only |
+| I2-TEST-PRESERVATION | Target-qualified identity multiset comparison, including removed zero-test targets |
+
+The docs command has six required IDs total (I2-IDENTITY plus five DOC IDs); test-inventory has seven (I2-IDENTITY plus six TEST IDs). Do not emit checks for other command. If an I1 envelope requires additional universal metadata/checks, preserve that contract; do not use generic I1-OPERATION PASS to substitute a required I2 check. Reason field nonempty for every check; evidence uses existing I1 shape, references corresponding command-specific evidence file. A check with no applicable items (e.g. no changed Markdown, no local links, no fragment links) is N/A only after complete relevant scan establishes zero items; evidence includes zero counts and reason. Scan with zero Markdown files is N/A only after validated tree enumeration proves absence. No N/A based on missing inputs. If no applicable Markdown checks, result can PASS with explicit N/A coverage since absence is mechanically established; it does not assert checked links exist. For inventory all-empty configurations are never N/A PASS. Required checks not attempted because preconditions fail become BLOCKED with dependency reason (not N/A).
+
+### Evidence schema (v1)
+
+Use strict JSON objects with exactly the named fields, UTF-8 I1 jsonbytes and exclusive writes. Arrays use deterministic ordering (paths/IDs/names by Unicode code-point lexical order, source locations then kind/destination, endpoints baseline then candidate, configurations/targets sorted, check order above). Counters nonnegative integers, no bool. Outcomes use existing five exact spellings `PASS`, `FAIL`, `BLOCKED`, `NOT RUN`, `NOT APPLICABLE`. Every reason is nonempty. Evidence is derived, not acceptance. Both evidence files have shared keys:
+
+- `schema_version: 1`, `command: "docs"|"test-inventory"`, `mission: string|null`, `baseline: {commit,tree}|null`, `candidate_tree: full SHA-1|null`, `expected_tree: full SHA-1|null`, `complete: boolean`, `issues: array`.
+- Identity fields represent verified values only (except expected_tree, which is syntactically valid supplied identity); null where unavailable. Baseline object only when both identities verified. `complete` means all required categories have been determined (can include definitive FAIL); false for unresolved required BLOCKED/NOT RUN or incomplete scan/comparison. Deliberate external NOT RUN and authorized N/A do not make evidence incomplete.
+- Each `issues` element exactly `{check_id, outcome, reason, path, line, column, configuration, target, endpoint}`. Nullable context fields when inapplicable; endpoint baseline/candidate/null; path candidate-relative or null; no local absolute/private paths. Record all non-PASS item issues incl N/A/NOT RUN where meaningful; category zero-applicability reason also in common checks. No synthetic success from empty array. Any required category with BLOCKED and FAIL items retains both issues. Precondition errors can have null context; do not expose private file contents.
+
+`documentation.json` additional keys:
+
+- `unicode_version: string` (unicodedata.unidata_version).
+- `paths: [{path, mode, blob, scan_outcome, reason, heading_complete, whitespace_applicable, added_lines_checked}]` for every candidate Markdown entry (incl symlink with BLOCKED, false heading_complete, zero checked). `mode`, `blob` validated I1 values; `heading_complete`, `whitespace_applicable` booleans; added_lines_checked counts actual inspected candidate lines. Scan PASS means supported grammar scan, not successful target resolution.
+- `anchors: [{path,line,slug}]` for recognized allocated anchors; incomplete heading inventories may contain partial anchors but cannot establish fragment PASS.
+- `links: [{path,line,column,kind,destination,target,fragment,target_outcome,anchor_outcome,reason}]` for each recognized link/image/autolink, `kind` one of link/image/autolink, destination exact token contents (without angle delimiters), target normalized candidate path or null (root represented by empty string), fragment decoded string or null; outcomes target/anchor separately, external target NOT RUN and anchor N/A; no fragment anchor N/A; resolution uncertainty BLOCKED. Missing target FAIL and dependent anchor BLOCKED if fragment required. Unsupported constructs recorded in issues, not invented links.
+- `whitespace: [{path,line,column,rule}]` for each actual violation, rule `trailing-whitespace`, `space-before-tab`, `blank-at-eof`.
+- `counts: {markdown_paths,scanned_paths,added_lines_checked,local_links,external_links,fragment_links,anchors,whitespace_violations}`. Counts equal actual recorded items; scanned_paths counts PASS grammar scans; local_links counts recognized nonexternal destinations (including blocked relative/scheme ambiguity); fragment_links counts local links with nonnull decoded fragment; other counts correspond to respective arrays/sums. Malformed fragments recorded as issues, not treated as verified absent. Counts describe partial coverage if complete=false. Empty arrays plus validated coverage establish zero items, not omitted work.
+
+`test-inventory.json` additional keys:
+
+- `inputs: {matrix,baseline_inventory,candidate_inventory}` each SHA-256 lowercase hex of actual safely read raw input bytes, null if unreadable/unavailable. Do not execute any recorded argv. Raw inputs retained by caller; hashes bind evidence to exact inputs, not truth of recording.
+- `configurations: [{id,baseline_targets,candidate_targets,listing_only_reason}]` for validated matrix configurations; target lists are the exact validated `{id,empty_reason}` objects. Empty array only if matrix not validated, with BLOCKED issue; matrix removal FAIL does not prevent recording valid shape.
+- `commands: [{endpoint,configuration,kind,argv,state,exit_code,outcome,reason}]` for each expected endpoint/configuration listing/execution; kind listing/execution; argv/state/exit_code null when unavailable or N/A (validated record otherwise); malformed values not copied as verified; outcome BLOCKED with issue. Listing-only null values N/A. If matrix invalid no expected rows can be enumerated; issue records why.
+- `targets: [{endpoint,configuration,target,complete,count,outcome,reason}]` for each expected target; complete true only when record valid, successful listing and empty policy established; count valid recorded count or null; no invented counts. Invalid/absent target BLOCKED. Removed baseline targets represented in matrix and baseline target rows; no fictitious candidate record.
+- `comparisons: [{configuration,target,baseline_count,candidate_count,lost_count,added_count,outcome,reason}]` for each union target, nullable counts if unknown. Candidate-only target compares to baseline zero when independently absent from baseline matrix and candidate validated; removed baseline target compares to zero only when absence is explicitly matrix-declared and baseline validated, outcome FAIL even if count zero. Otherwise both endpoints need valid complete records to compare; BLOCKED if not. No inferred zero for missing expected record.
+- `differences: [{configuration,target,name,lost,added}]` for nonzero differences of validated comparisons, exact multiplicities. `counts: {baseline_tests,candidate_tests,lost,added,compared_targets,expected_targets}`; baseline/candidate sums over validated targets, lost/added over validated comparisons, compared_targets counts rows with definitive counts/outcome PASS or FAIL, expected_targets counts union pairs. Partial aggregates are explicitly partial through complete=false; no global PASS from them. Matrix validation failure may leave zero counts/empty arrays but mandatory BLOCKED issue.
+
+Input-validation failures and partial execution: when output path is safe and I1 envelope can honestly be created, emit common result and command evidence with known fields, nulls/empty arrays plus reasons for unperformed categories. Never fabricate identity or write into unsafe directory. If output cannot safely be created, preserve I1 refusal behavior (exit 2 and diagnostic, no output promise). If a later exclusive write fails, exit 2; partial files are not a complete result. No overwrite or cleanup of pre-existing evidence. Missing/invalid required evidence or check IDs prevents PASS. Generate evidence/checks consistently from actual recorded items; required IDs invariant validated before final result write.
+
+### Reduction
+
+Within each required category, retain item outcomes and reasons; BLOCKED (including a required NOT RUN item) takes precedence over FAIL, FAIL over PASS, N/A only if all items proven inapplicable. Retain FAIL items alongside BLOCKED in evidence; if one category has both, reason explicitly mentions both and counts. Overall exit 2 / mechanical_outcome BLOCKED if any required category BLOCKED, missing, invalid, incomplete or required NOT RUN. Otherwise exit 1 / FAIL if any required category FAIL. Otherwise exit 0 / PASS only when exact required check inventory present and all applicable required checks PASS, with authorized N/A and external NOT RUN permitted. Required IDs with invalid/missing evidence are BLOCKED. External NOT RUN never masks failure. Example: definitive missing link plus unsupported syntax elsewhere → both evidence findings, BLOCKED exit 2. Failed required test execution plus unavailable other endpoint → both findings, BLOCKED exit 2. A nonzero listing itself is FAIL and dependent incompleteness BLOCKED, aggregate exit 2. This follows binding I1.6 mixed precedence; no retrofit of I1's six operations. No semantic acceptance.
+
+## I2.10 Required verification and acceptance boundaries
+
+Preserve all 32 existing I1 test identities and bodies. New coverage driven by requirements, not an arbitrary test count.
+
+| Group | Required coverage |
+| --- | --- |
+| Documentation positives | Relative links, images, fragments, duplicate anchors, new files |
+| Documentation negatives | Broken links, deleted targets, removed anchors, whitespace |
+| Candidate isolation | Locally existing but excluded files, symlinks, root escapes |
+| Parser limitations | Unsupported syntax, malformed destinations, code spans and fences |
+| Inventory positives | Exact preservation, additions, reordered recordings |
+| Inventory negatives | Lost identities, equal-count substitution, lost multiplicities |
+| Configuration isolation | Identical names across targets/configurations |
+| Completeness | Missing configurations/targets, truncated recordings, inconsistent counts |
+| Command evidence | Failed, unavailable, unexecuted commands |
+| Safety | Invalid identities, duplicate keys, output collisions, no input mutation |
+| I1 regressions | All six CLI contracts and all 32 original tests |
+
+Independent implementation review must additionally use synthetic fixtures not supplied solely by implementation author. Preserve the separate portability gate. Cargo/native checks are inapplicable to the tooling-only checkpoint.
+
+### Grammar, inventory and evidence fixtures
+
+In addition to the coverage above, require fixtures for exact real em-dash anchor, Unicode text and punctuation, duplicate collisions in both orders, formatted labels/headings, inline code with differing run lengths, fence length/marker and unclosed/nested context, unsupported references/HTML/Setext, percent decode once and escapes, directory and symlink traversal, added-only whitespace and untouched historical lines. Confirm parser on representative repository Markdown and run a full candidate-wide scan in later implementation verification; disclose supported failures and BLOCKED syntax, do not edit historic docs or silently relax grammar to obtain PASS. If the ratified subset is practically unsuitable, return to design rather than implement additional syntax without approval.
+
+Inventory fixtures: empty matrix, empty endpoint target list, valid zero-test target with independently declared reason and nonzero other target, unauthorized empty target, all-zero endpoint, removed zero-test target, wrong/null/empty argv, required not_run, listing failure with incomplete comparison, listing-only reason, equal-count loss, target/configuration separation, multiplicity, missing/duplicate/extra records, malformed count/type/surrogate and mismatched tree. Evidence fixtures: successful zero applicable docs checks, exact ID inventory, missing required check/evidence fails closed, valid evidence with empty arrays, mixed FAIL/BLOCKED (same and different categories), per-endpoint recording results, partial output with input errors, no output on unsafe destination, identity mismatch, output collision/no mutation. Independent reviewer uses own synthetic cases at source review; I1 32 tests and six operations preserved. Exact counts not preordained. Cargo/native inapplicable, separate portability remains pending.
+
+### Literal numeric-subscript and array fixtures
+
+Retain all preceding fixture requirements and expectations, including the real STATUS anchor regression.
+
+Add separate fixtures covering:
+
+- The actual `data[0]` and `data[1]` historical prose.
+- The actual single-line protocol array.
+- The actual multiline protocol array.
+- A valid local inline link.
+- An inline link with a numeric or array-shaped label.
+- An array-shaped label linked to a nonexistent target.
+- A valid and a broken inline link on a line containing a numeric subscript.
+- An image with a numeric or array-shaped label, following existing image rules.
+- Full and collapsed references, including numeric or array-shaped labels.
+- Unsupported reference definitions before and after their uses.
+- Defined shortcut references with numeric and array-shaped labels.
+- Reference continuations spanning physical lines.
+- Malformed link/image/reference continuations that must not fall back to literal recognition.
+- Ordinary unknown bracketed prose, malformed arrays, nested arrays and symbolic subscripts, retaining BLOCKED where not otherwise supported by I2.5.
+- Existing escaped and code-context behavior.
+
+Literal fixtures must establish that the relevant bracket construct is accepted as prose, not that unrelated document checks are suppressed.
+
+Genuine supported links must reach normal destination validation. Unsupported reference fixtures must prevent PASS.
+
+### Interval fixtures
+
+Preserve all existing fixtures and expectations.
+
+Add positive fixtures covering:
+
+- The exact formatted occurrence of `[2 s, 12 s)` from docs/A01-C1-C-B2-D2-C-ACCEPTANCE.md:117.
+- The exact formatted occurrence of `[2s,12s)` from experiments/gpu-worker/acceptance/README.md:253.
+- An interval followed by ordinary prose.
+- An interval followed by an independent valid local link.
+- An interval followed by an independent broken local link.
+- A valid supported inline link whose label begins with an interval-shaped substring.
+- The corresponding link with a missing destination.
+
+Add negative or precedence fixtures covering:
+
+- `[2s,12s]` without another supported construct.
+- `[a,b)`.
+- `[-2s,12s)`.
+- `[2.5s,12s)`.
+- `[2ms,12ms)`.
+- An otherwise matching interval split across physical lines.
+- `![2s,12s)`.
+- `[[2s,12s)`.
+- Interval-like labels used in full/collapsed references and reference definitions.
+- An interval-like substring within a malformed link or image.
+- Immediate bracket/parenthesis continuations.
+- Existing escape and code-context behavior.
+
+Negative fixtures must retain BLOCKED where no other existing grammar rule supports the construct. Supported genuine links must reach normal destination validation, including detection of missing destinations.
+
+### Protocol-payload fixtures
+
+All preceding fixture requirements and expectations remain mandatory.
+
+Add fixtures for:
+
+- Each of the three actual historical examples, retaining surrounding context.
+- Both permitted layouts.
+- Missing closing bracket and incomplete payload.
+- Inconsistent or insufficient indentation.
+- Intervening blank lines.
+- Missing separators and trailing commas.
+- Unsupported expressions, nested arrays and quoted words.
+- Additional nonpermitted suffix content.
+- An indented valid or broken inline link outside a payload.
+- Link/image/reference-shaped syntax inside or appended to a purported payload.
+- A reference definition before or after a permitted payload.
+- A genuine valid or broken link immediately before or after a permitted multiline payload.
+- Ambiguous container/list context.
+- Existing escaped and excluded-code behavior.
+
+Cases outside the protocol-payload exception retain their classifications under the other rules above. Genuine links must be validated wherever supported by the effective grammar; unsupported link/reference contexts must not silently PASS.
+
+### Exclusions and gates
+
+No external link fetching, automatic fixes, arbitrary test command execution, framework-specific output adapters, general Markdown rendering, CI integration, Git publication automation or D3-C-I2 continuation. Python standard library and Git only. Reuse the I1 foundation and executable source identity. Automatic inventory collection remains deferred. The verifier cannot establish recording truth, completeness of captured emitted names, preservation of test bodies/semantics, semantic adequacy or exact GitHub renderer equivalence.
+
+New coverage is requirement-driven; no arbitrary new test count. Independent implementation/source review must use its own synthetic cases, preserve I1 regression coverage and actually exercise these positive/negative obligations. Run representative and full candidate-wide Markdown verification in the authorized implementation checkpoint, report actual FAIL/BLOCKED outcomes and return material incompatibilities to design. These requirements do not grant authority to change historical documents or relax the grammar. Preserve separate source review, meaningful technical verification, owner-native obligations when applicable, exact pushed-SHA/matching CI obligations when publication is separately authorized, and the final independent portability/cold-start gate in Part A. Mechanical PASS is limited to named inputs and operations; it does not grant semantic review PASS, technical acceptance, finding dismissal or mission advancement.
