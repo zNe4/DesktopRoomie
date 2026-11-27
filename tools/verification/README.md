@@ -1,0 +1,159 @@
+# Local verification toolkit — DR-W02 I1
+
+This standard-library Python CLI checks raw Git candidate identity, scope and patch
+reconstruction. Results are derived evidence, subordinate to the explicit assignment
+and [approved specification](../../docs/plans/DR-W02-SPECIFICATION.md).
+It cannot grant semantic review, acceptance or publication authority.
+
+Run from the repository root with Python 3.11+ and Git 2.43+ on Linux:
+
+```text
+python3 -B tools/verification/verify.py --help
+python3 -B tools/verification/verify.py status --repo ROOT --assignment FILE --out NEW_DIR [--remote]
+python3 -B tools/verification/verify.py freeze --repo ROOT --assignment FILE --label LABEL --out NEW_DIR
+python3 -B tools/verification/verify.py scope --repo ROOT --assignment FILE --snapshot DIR --tree FULL_TREE --out NEW_DIR
+python3 -B tools/verification/verify.py validate --repo ROOT --assignment FILE --snapshot DIR --tree FULL_TREE --out NEW_DIR [--live]
+python3 -B tools/verification/verify.py diff --from DIR --from-tree FULL_TREE --to DIR --to-tree FULL_TREE --out NEW_DIR
+python3 -B tools/verification/verify.py replay --from DIR --from-tree FULL_TREE --to DIR --to-tree FULL_TREE --patch FILE --out NEW_DIR
+```
+
+Each subcommand has `--help`. Invoke the ordinary source file directly; symlink
+entry points are rejected because they cannot identify the executed source as a link. There is no installation or network access except an
+explicit `status --remote`. Tests use controlled injected remote outcomes; they do
+not contact a live service. Only Python 3.14.10 / Git 2.56.1 on the current Linux
+host have been exercised during this implementation. Minimum-version compatibility
+is not established by version guards alone.
+
+## Assignment descriptor
+
+Create a JSON descriptor outside the repository from the authorized assignment.
+It is an invocation description, not authority. All fields are mandatory; unknown
+or duplicate keys and invalid types are rejected. Example with placeholder IDs:
+
+```json
+{
+  "schema_version": 1,
+  "mission": "EXAMPLE-I1",
+  "specification": {"path": "docs/plans/example.md", "revision": "approved-revision"},
+  "repository": {
+    "origin_url": "https://github.com/OWNER/REPO.git",
+    "branch": "example",
+    "base_commit": "0000000000000000000000000000000000000000"
+  },
+  "allowed_changes": ["exact/path"],
+  "required_changes": [],
+  "remote_required": false
+}
+```
+
+Paths are exact, case-sensitive repository-relative UTF-8 paths. No globs or
+recursive directory permissions are supported. Every other path is protected.
+Renames require separate authorization for deletion and addition. Required changes
+must be allowed and actually differ from the baseline. The specification must be
+an accessible ordinary file; the agent checks its approval/revision. The CLI does
+not interpret prose authority. Origin URLs must match the configured spelling
+exactly, including transport and suffix. Remote checking permits trusted SSH or
+HTTPS only, rejects URL rewrites and never fetches or synchronizes.
+
+## Operations and evidence
+
+- `status` checks branch, pinned HEAD, origin, supported layout, live index equality
+  to HEAD, raw contents/modes and full path inventory. Allowed worktree changes
+  are valid. It retains a report, not a candidate store. A required remote check
+  omitted or unavailable prevents PASS. An optional omitted remote is NOT RUN.
+- `freeze` internally checks local prerequisites, reconstructs the pinned base,
+  captures the full candidate, checks scope and repeats live enumeration before
+  completion. Keep the checkout quiescent; capture is not an atomic filesystem
+  snapshot. Freeze reports remote NOT RUN; retain separately authorized remote
+  observations when the assignment requires them.
+- `validate` reconstructs retained objects against an independently supplied full
+  expected candidate tree, checks metadata and binds the baseline to the explicit
+  source repository/assignment. `--live` also checks current branch/HEAD/index and
+  candidate parity. Offline validation does not establish current worktree parity.
+- `scope` recomputes the frozen change inventory from validated trees. It does not
+  inspect mutable working-tree parity.
+- `diff` validates both retained endpoints, emits `candidate.patch` and verifies it
+  by strict cached Git application in scratch storage. Select the pinned base
+  tree for a cumulative patch, or a prior reviewed tree for an incremental patch.
+- `replay` checks an explicit supplied patch by the same strict application and
+  full target-tree equality. Both operations require compatible pinned base and
+  repository metadata. Empty patches pass only for identical endpoint trees.
+  Endpoint checks are offline; review coverage and baseline authority come from
+  the assignment/review record.
+
+Every invocation needs a **new directory outside repositories and input evidence**,
+including outside Git metadata directories and bare repositories,
+whose parent already exists and contains no symlink components. Output directories
+are private (0700); report files are 0600. Git objects are protected by their enclosing
+private directory. Existing directories are never overwritten or resumed. Retain:
+
+```text
+FREEZE_DIR/
+  assignment.json
+  snapshot.json
+  objects.git/       # self-contained loose raw blobs/trees; no commits or alternates
+  result.json        # exclusive atomic completion marker; PASS required for reuse
+```
+
+A full tree ID, not a label, binds the complete path set, raw contents and Git modes.
+Supply expected IDs from a separate handoff/review record. Reusing a label in a
+separate directory cannot fool an expected-tree comparison; the CLI cannot discover
+arbitrary external label reuse. No separate checksum manifest or source archive is
+needed. Keep retained material accessible for authorized independent inspection.
+
+`result.json` includes schema/version, command, mission, derived marker, verifier
+source tree and actual Git/Python versions, baseline, established candidate tree,
+checks, outcome, evidence references and limitations. Inventory/change records
+include paths, modes and native blob IDs; they are not test counts or review claims.
+Exit 0 means the invoked mechanical operation passed; 1 is a contradicted
+expectation; 2 is blocked/unsupported/invalid/incomplete. Optional NOT RUN is never
+PASS. An unexpected exception/interruption exits nonzero without a successful
+completion record. Unsafe/unavailable initial inputs produce structured failure on
+stdout. Correct the cause and choose a new output directory; never repair evidence
+in place. Successful runs print a compact pointer, and diagnostics use stderr.
+
+## Supported representation and isolation
+
+I1 supports conventional non-bare, nonsparse SHA-1 repositories with an ordinary
+`.git` directory and an index exactly equal to HEAD. Unmerged/staged indexes,
+assume-unchanged/skip-worktree flags, linked worktrees, worktree configuration,
+partial/promisor clones, gitlinks/submodules, nested repositories, unsupported paths
+and special files block the affected operation. UTF-8 spaces and Unicode are supported;
+control characters, backslashes, traversal and `.git` path components are rejected.
+Ignored untracked data and empty directories are excluded; tracked ignored files
+remain included. Reports identify Git's configured ignore boundary. Required ignored
+additions cannot silently disappear. Metadata checks reject special files omitted
+by Git's untracked listing, without reading ignored contents.
+
+Regular files use actual raw filesystem bytes and owner-execute mode (`100644` or
+`100755`). Symlinks use literal target bytes and mode `120000`, including targets
+outside the repository; targets are never dereferenced. Directory-relative no-follow
+reads prevent ancestor escapes. Replacement of a tracked directory by a represented
+file/link can account for the deleted descendants. UID/GID, timestamps, ACLs,
+hard-link relationships and special permission bits are outside tree identity.
+
+Filters, normalization, text conversion, external diffs, hooks and filesystem
+monitors are not executed. Raw identity may differ from later owner staging; compare
+the actual staged/committed tree before claiming publication equivalence. Source
+Git operations are read-only, with optional locks disabled and repository/index
+ambient overrides removed. Source ignore configuration is deliberately observed.
+Isolated Git uses explicit private storage, no inherited system/global configuration,
+no alternates and no checkout. Only tool-owned temporary scratch under the new output
+is removed. The owner-controlled repository/configuration is the trust boundary;
+this tool is not a sandbox for executing arbitrary hostile Git configurations.
+
+## Verification
+
+```text
+python3 -B -m unittest discover -s tools/verification/tests -v
+```
+
+Tests use disposable synthetic repositories. Fixture setup may commit/stage only
+inside those fixtures. Independent temporary-index Git constructions establish
+expected trees; direct patch application checks reconstruction. Filesystem snapshots
+compare fixture files, index, refs, config, object database and ignored contents
+before and after operations. No test mutates the real checkout or uses private
+assets, application, Rust, GPU or X11 components. Test names map to specification
+categories I1-T01 through I1-T14, including injected failures and remote outcomes.
+These tests do not satisfy independent source review or the final DR-W02 portability
+exercise, and make no native desktop acceptance claim.
