@@ -1395,3 +1395,1136 @@ proceeds to independent documentation review. Publication remains a separate
 gate. I3 requires separate authorization. The mandatory
 [DR-W02 portability and cold-start exercise](#mandatory-portability-and-cold-start-exercise)
 remains pending. D3-C-I2 remains paused and technically unaccepted.
+
+# Part D — Ratified I3 interface
+
+## I3.1 Authority, provenance and checkpoints
+
+Part D defines the effective I3 interface for DesktopRoomie. The owner
+ratified the exact combined P, R1, R2 and R3 design on 2026-11-28, following
+the final independent design review. The consolidation requires its own
+independent fidelity review before implementation. Every later checkpoint
+requires a separate pinned assignment identifying the allowed paths, actions
+and verification. The following identities refer to the original retained
+design and review artifacts.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| DR-W02-I3-P.md | `914d36e20ce66f0958bddc48303041e6f6c863e700febee8f91044baa0cd2641` |
+| DR-W02-I3-P-R1.md | `88240fd1b6543c97b20d5fca31818a059b358605b840bcff31d9f5868986e264` |
+| DR-W02-I3-P-R2.md | `4ad392219ccd1a58e3414a2d7366ef42dc4ec376fb7e6c5ec00bb90bdf6de908` |
+| DR-W02-I3-P-R3.md | `09479abed9ecbb61c0592ffb30a2caedb74b0645bb47aabb6ac2bbd37d5bb97d` |
+| DR-W02-I3-P-R3-FINAL-INDEPENDENT-DESIGN-REVIEW.md | `50473d97b3721e19eabf20e51e78b0beed7a04eda9df8ef1a736921e20846a8f` |
+
+The design and consolidation baseline was branch `a01`, HEAD
+`8af65702f157b24b97322eb4fc4aa641874ab6d8`, tree
+`c2b71a41d25805b90833d8b518bd4838c33b15f8`, and sole parent
+`c56cc82d5b3ac6265835512d2c1d9490bc1ef90d`. The five-commit local lead is
+relative to the previously independently verified published anchor
+`84f29691fa2ceffa0c35c2b333c6d22421603d94`. The preceding specification
+has SHA-256
+`13c4a74e030e937c64e5f48b736f7a01a093819403ab12e139552719361a78cb`.
+
+The final independent design review by Codex returned **PASS**, closed
+I3-P-F01 through I3-P-F07 at design level, and reported no new findings.
+The closures cover patch-byte and endpoint identity, producer profiles and
+partial evidence, listing-only execution nullability, prior assignment and
+anchor identity, output isolation and actual route feasibility, operational
+policy and review gates, and external issue consistency, respectively.
+
+For F05, the reviewer assessed the diagnostic source and owner-reported
+capability output from the ordinary terminal with representative repository
+and retained-evidence inputs. Route A was unavailable in that observation.
+Route B was feasible using the authorized existing `/dev/shm` parent, a direct
+tmpfs with one mount presentation and a different device from the observed
+inputs. The reported probe created, opened, checked and removed one disposable
+private empty directory relative to the held parent descriptor. This evidence
+covers the observed workflow and location. Integrated I3 creation, writes,
+confinement, sealing and failure handling still require implementation
+verification. The managed session's write restriction at `/dev/shm` remains
+applicable. Route B is volatile. Keep durable evidence and reconstruction in
+approved durable storage.
+
+The trust and authority provisions in Part A, the accepted I1 contract with
+its later dispositions, and the effective I2 contract in Part C continue to
+apply. This includes R5, I2-B-F01, and all eight accepted operations
+(`status`, `freeze`, `scope`, `validate`, `diff`, `replay`, `docs` and
+`test-inventory`). Preserve all 91 accepted regression test identities and
+bodies, including all 32 original I1 tests. Apply AGENTS and WORKFLOW, load
+applicable context through STATUS and INDEX, and preserve ARCHITECTURE and
+INVARIANTS. Evidence identity, review-chain provenance and output isolation
+make this a High-risk interface.
+
+- **I3-A** implements the local `handoff` command, its tests and usage
+  documentation. Exact paths are `tools/verification/verify.py`,
+  `tools/verification/tests/test_verify.py` and `tools/verification/README.md`.
+  Keep the existing Python standard-library and Git-only executable on Linux,
+  with its source identity covering only `tools/verification/verify.py`.
+  Use the existing patch generation and replay operations. Do not add an
+  executable module, evidence database, test collector, general-purpose
+  workflow language or agent orchestrator. The sole producer schema addition
+  is specified in [I3.5](#i35-correction-linkage-and-patch-bytes).
+- **I3-B** integrates the approved permanent policy into `AGENTS.md`,
+  `docs/WORKFLOW.md` and `docs/INDEX.md`, subject to independent
+  documentation review and owner approval. The exact integration boundaries
+  are in [I3.9](#i39-permanent-operational-policy-integration).
+- **DR-W02-F** remains the mandatory practical validation, independent
+  portability and cold-start exercise, measured assessment, final acceptance
+  and closeout. D3-C-I2 remains paused and technically unaccepted.
+
+The separate I2-B-F reviewer-record reconciliation is pending. The reported
+prior independent documentation PASS is corroborated by the architect's
+account of a matching prior summary and by independently verified author
+evidence for the current tree `c2b71a41d25805b90833d8b518bd4838c33b15f8`
+and incremental patch blob `bb98d26413bb323b04ef451a8d246d4b0a62c9ad`,
+SHA-256 `11a2727eba9cee6f4ca675059899a6fc93c91590547d0458703b6f15661a9acf`,
+from the accepted R1 tree `07983cf7139b89f82f192734798678327b0f22ca`.
+The exact independent review record must be available and linked to its
+candidate, scope, verdict and limitations before reconciling STATUS or
+advancing past this prerequisite. Request that one record. A focused
+re-review, if genuinely needed, requires a separate owner assignment. Keep
+historical pending wording as a dated observation and preserve the accepted
+I2-B-R1 implementation and finding closure. No historical reconstruction
+or rerun is required by this consolidation.
+
+Canonical design persistence, executable work, policy integration and
+acceptance closeouts have separate authority. No automatic advancement,
+branch change, staging, commit or publication follows from Part D.
+
+### Exact limited supersessions
+
+| Prior requirement | Effective limit |
+| --- | --- |
+| DR-W01 section 6 and the former WORKFLOW paragraph on identifiable candidates | P01 and Part A section 5 replace only the routine patch/content-hash requirement for uncommitted snapshots. Mission-specific integrity, historical evidence and all other obligations survive. |
+| WORKFLOW routine delivery of both correction delta and cumulative diff, including the INDEX reviewer profile's routing | Make the delta, affected context and cumulative reconstruction accessible. Use direct authorized access first. Transfer only the minimum needed when direct access is unavailable. Keep the cumulative reconstruction locally accessible unless the recipient needs it. Preserve the review expansion, finding and publication rules. |
+| I1.5 and I1.6 and the general preservation of producer results | Add only the successful schema-v1 diff/replay `patch_blob` field. Preserve historic retained records and every other existing field, check, exit, strict replay and first-error guarantee. |
+| Initial I3 result projection and correction linkage | Use the exact accepted producer profiles and partial-result forms, explicit invocation identity, prior assignment binding and typed byte-linked delta in I3.4 through I3.7. Earlier contradiction rules keyed to common producer identity, current-assignment binding of the anchor and free-text patch pointers impose no additional condition. |
+| Initial I3 output path, rendering and Git-state requirements | Apply the complete preflight and private/transferable rules in I3.3 and I3.8, with separate reported publication authority and result. R3 replaces R2's ancestry-wide device refusal with the two write-mount routes and replaces the corresponding F05 fixtures only. |
+| Initial I2 companion projection and later listing-only and external refinements | Apply I3.7. R3 replaces R2's listing-only nullability scope and the corresponding F03 fixtures only. Nullability applies independently of outcome to all readable known listing-only execution rows. R2's external issue and contradictory-PASS guards and fixtures survive. |
+| Initial CLI-help exception, mandatory transition recommendations and I2-B-F chronology language | Preserve all existing test bodies and add a separate help test. Use role- and assignment-driven session advice. Keep I2-B-F reconciliation as the separately pending exact reviewer-record prerequisite described above. |
+
+## I3.2 Purpose and command
+
+The command assembles a compact local transfer text and a structured record.
+It checks frozen candidate and assignment compatibility, reports outcomes
+from explicitly selected producer records, attributes human statements, and
+identifies located references. A producer outcome describes its recorded
+operation. A human statement retains its attribution. Located evidence
+establishes safe existence and type only unless consumed under an explicit
+rule. The assembler never declares a mission ready or accepted.
+
+The trusted environment is owner-controlled. Detect mismatched or stale
+candidate identities, inconsistent consumed fields, unavailable required
+files and incomplete records in the supported envelope. Reviewer
+authentication, truth of reported execution and detection of arbitrary
+coherent edits to a result and all its dependencies remain outside that
+envelope. There is no universal additional hash, signature or archive
+requirement. Preserve mission-specific integrity requirements.
+
+```sh
+python3 -B tools/verification/verify.py handoff --repo ROOT --assignment FILE --snapshot DIR --tree FULL_TREE --record FILE --out NEW_DIR
+```
+
+All options are required. Repository, assignment, snapshot, full expected
+SHA-1 and output follow the I2 shared conventions, with I3 output preflight
+below. The explicit record JSON is a derived descriptor. Use existing strict
+JSON, no-follow, retained-object, assignment, scope and verifier
+preconditions. Bind the independently supplied current tree and pinned
+baseline offline once. Reuse validated stores in the invocation. Offline
+checking establishes neither live candidate parity nor current remote,
+test execution, staged or published identity. Do not rerun producers,
+generate patches, copy retained objects, discover historic evidence, use the
+network, evaluate shell input or execute recorded arguments.
+
+Manual handoff remains available for sparse or preparation states,
+postcommit or published candidates, changed bases, and unsuitable,
+inaccessible or disproportionately costly routes. Apply the same identity,
+review-chain and transfer discipline, including exact full commit/tree and
+tested-source identities where applicable. Routine checks and required gates
+still apply. The command is an efficiency aid. It does not require a
+mandatory automated invocation, human transcription form or full upload.
+
+## I3.3 Complete preflight and bounded output routes
+
+Strictly decode the descriptor using no-follow access before output
+creation. Enumerate every explicit input before writes, including the
+repository and Git metadata exclusions, current assignment, descriptor,
+current snapshot, selected producer directories and all generic file or
+directory references. This includes prior assignment, snapshot and review,
+delta patch, legacy binding and invocation references. No unknown
+exclusion set may proceed. An invalid descriptor that prevents complete
+enumeration yields structured refusal and exit 2 without writes.
+
+Validate raw absolute Linux descriptor path spellings before normalization.
+Reject root-only references, empty, dot and dot-dot components, NUL, control
+characters and lone surrogates. Do not expand home, environment, URI or glob
+spellings. Use directory-relative no-follow path component and type checks.
+Reject symlink ancestors and leaves for reads, traversal, special files,
+unsupported paths and bare repositories or unsupported worktrees per I1.
+Generic references receive metadata-only checks for existence and type.
+Never enumerate their contents. Open only explicitly authorized inputs or
+fixed recognized result/companion siblings for their specified typed
+consumption. Do not follow free text or producer-supplied paths.
+
+Enforce two-way lexical output overlap exclusions for all inputs, including
+missing optional input spellings, live repositories, Git metadata and bare
+Git destinations. Use no-follow device/inode identity checks where
+available for file and directory aliases. Reject duplicate producer objects,
+duplicate generic paths or references including hard-link aliases, and
+inconsistent roles or transfer instructions. Include recognized result and
+companion siblings selected as separate references in the alias checks.
+Shared inode identity does not authorize access. A current or anchor
+snapshot may also be the corresponding producer directory or required anchor
+reference with identical purpose and one local retention action. Legitimate
+input containment, such as the explicit delta patch within its diff
+directory, is supported. The typed patch uses one file reference and
+transfer action. A required identity check that cannot be established blocks
+assembly. Unsafe references always BLOCK. Optional missing references are
+unavailable. Required missing or wrong-type references BLOCK.
+
+The caller supplies an existing authorized non-symlink output parent. Apply
+the following Linux envelope only to `handoff`. A rejected parent yields
+refusal and has no automatic replacement.
+
+### Common output isolation checks
+
+Safely open each required existing input, other existing explicit inputs and
+the output parent with no-follow component traversal. For a missing optional
+reference, establish the nearest safely opened existing ancestor and
+validated missing suffix while keeping its lexical exclusion. Use actual
+descriptor `fstat` identities for components and output-parent ancestry
+through the namespace root. Compare directory identities against explicit
+directory input roots. Their common ancestors are not themselves input
+roots. Reject overlaps and inconsistent ancestry. Hold the output parent
+descriptor through creation.
+
+Use complete current mount-namespace topology from
+`/proc/self/mountinfo` and actual descriptor mount IDs from
+`/proc/self/fdinfo` field `mnt_id` or equivalent standard-library-accessible
+data. Parse mount IDs, parent IDs, major/minor devices, filesystem roots and
+decoded mountpoint paths, including mountinfo escapes. Correlate descriptor
+mount IDs and devices with the actual mount records. Determine all mounts
+strictly below each explicit directory input by decoded, component-boundary
+containment in the topology metadata. Do not traverse private directories.
+Include hidden or stacked descendant records conservatively. Refuse relevant
+malformed, ambiguous, hidden/stacked or inconsistent topology where the
+proof cannot be completed, as well as inaccessible topology or unsupported
+descriptor and mount representations.
+
+The write mount is the retained output-parent descriptor's actual mount.
+Check its device against the applicable route. Continue ancestor identity
+and lexical checks when reaching the parent crosses other mounts. Require
+exactly one mountinfo record on the write device in the complete namespace,
+matching the parent's descriptor mount ID and major/minor device, with
+filesystem root `/`. Reject any alternate presentation of that device,
+including bind or stacked mounts outside the input paths. Do not attempt
+coordinate mapping or a general alias resolver. All common and specific
+conditions of one route must hold.
+
+### Route A — ordinary single-mount workflow
+
+Every explicit existing input, applicable nearest existing missing-reference
+ancestor and the output parent must share the same supported direct local
+mount ID and device. The write filesystem must be ext4, XFS (mountinfo
+`xfs`) or tmpfs. Overlay, FUSE, subvolume, multiple-presentation and
+ambiguous layouts are outside the envelope. Refuse all mounts strictly below
+any explicit input directory or conservatively protected missing-reference
+ancestor. Within this envelope a disjoint sibling output is supported by the
+single mount presentation and the direct no-follow lexical and directory
+identity checks.
+
+### Route B — separate tmpfs scratch workflow
+
+Use a direct tmpfs write mount with root `/`, the single presentation above
+and an explicitly authorized existing parent. `/dev/shm` is a potential
+location when its actual mount, disjointness and write access qualify. Every
+explicit existing input and every nearest existing missing-reference
+ancestor must be on a different device from the write mount. No mount at
+or below an explicit directory input may present the write device. Each
+relevant input mount and all descendant mounts must be directly identified
+as ext4, xfs, btrfs or tmpfs. Refuse other, ambiguous and opaque overlay or
+FUSE presentations. Btrfs is supported here only as an input filesystem type,
+without any cross-subvolume equivalence claim. A nested input mount on
+another supported device or alternate presentation of an input device is
+permitted if all checks still hold. Shared or aliased input filesystems in
+the namespace-root ancestry do not alone disqualify distinct tmpfs.
+Scratch mounted under an explicit input is ineligible. Maintain both lexical
+and actual ancestry exclusions.
+
+Tmpfs keeps immediate derived assembly and private results and can disappear
+on reboot or unmount. Preserve raw evidence and reconstruction at their
+authorized durable locations. When durable I3 output is required, use a
+verified durable Route A or obtain explicit owner authorization for later
+retention with updated provenance and reference locations. Do not
+automatically copy, relocate, or introduce routine new transfers. Do not
+use a potentially loop-backed disk filesystem as a Route B write mount.
+
+### Creation and sealing
+
+Immediately before output creation, recheck relevant descriptor identities,
+ancestry, mount topology and exclusive target absence. Use exclusive mkdir
+relative to the held parent descriptor, mode 0700, and open the new
+directory without following links. Keep subsequent writes confined to that
+descriptor, with exclusive private files (0600 per I1) and the final seal
+described in I3.8. No unchecked path fallback, overwrite, resume or
+cleanup of earlier evidence. Only tool-owned scratch within its designated
+safe root may be removed. Do not mutate input, repository or evidence.
+
+Ambiguity, conflicting observations, unsupported or inaccessible inputs or
+routes, and observed topology drift before creation yield BLOCKED/exit 2
+with a structured diagnostic on stdout/stderr before writes when detected
+in preflight. No output directory or file is promised on refusal. Creation
+failure cannot yield PASS. Require a quiescent owner-controlled filesystem
+and mount namespace. No atomic snapshot or adversarial isolation guarantee.
+Do not change mounts, elevate, enter another mount namespace, change system
+configuration or bypass agent access restrictions. Keep raw mount metadata out of transferable text. Disclose private paths
+only under I3.8. This route policy leaves I1/I2 unchanged.
+
+## I3.4 Exact input descriptor v1
+
+Required root keys are `schema_version`, `actor`, `results`,
+`references`, `review`, `observations`, `pending`, `next_gate`,
+`git_state` and `copy_authorized`. Require integer version 1 excluding
+boolean, literal true for `copy_authorized`, and exact keys at each I3-owned
+object. Reject duplicate JSON keys, wrong types, invalid UTF-8, lone
+surrogates, controls, nonfinite numbers and invalid enums. Human text is
+nonblank, single-line, with no leading or trailing whitespace. IDs are
+case-sensitive ASCII tokens matching `[A-Za-z0-9][A-Za-z0-9._-]*`. Paths
+and native identities have their own rules. Do not normalize IDs or content.
+Only explicitly permitted arrays may be empty. Throughout I3, full Git IDs
+are lowercase SHA-1 and inventory digests are lowercase SHA-256.
+
+`actor` has exact keys `id`, `role`, `overlap`, `risk`, `context`.
+The role is one of `architect`, `implementer`, `verifier`,
+`independent-reviewer`, `owner`, `investigator`. Risk is `Low`,
+`Moderate` or `High`. Overlap, applicable context and risk rationale are
+actor assertions. An independent-reviewer role claim requires external
+confirmation of independence. Actor role and next gate confer no authority.
+
+`observations` is an ordered array of exact objects with `kind`,
+`statement` and `reference`. Kinds are `local`, `ci`, `independent`,
+`injected`, `owner-native`, `owner-decision`, `limitation`, `other`.
+A reference is an existing result/reference ID or null. Null identifies a
+report without linked located evidence. `pending` is an ordered array of
+human text and `next_gate` is human text. Both observations and pending can
+be empty. An empty pending array renders "No pending items declared; verify
+against assignment". Report required unavailable checks in pending with
+reasons and do not represent them as successes. The assignment establishes
+necessary checks. Free text cannot alter mechanical outcomes.
+
+`git_state` has exact keys `branch`, `head`, `index`, `worktree`,
+`publication_authority`, `publication_result`. These are human statements,
+with branch and full HEAD matching the pinned branch/base for the v1
+precommit interface. A mismatch BLOCKS. Keep authority and actual result
+distinct. Use explicit, attributed observations to record actual commands
+and outcomes and evidence consumed versus located or retained, with
+references or explicit unavailable limitations where producer data
+does not establish them. There is no mandatory standalone invocation file
+for every ordinary observation.
+
+### Selected producer results
+
+`results` is ordered and may be empty. Every selected result is required
+for assembly. An empty list renders "No producer results selected" and can
+accompany an explicit preparation or incomplete state. Independent
+assignment checking still determines whether all required evidence is
+present. No suppression, incidental omitted work or optional selected PASS.
+
+| Exact key | Value |
+| --- | --- |
+| `id` | Unique result ID. |
+| `command` | `freeze`, `scope`, `validate`, `docs`, `test-inventory`, `diff` or `replay`. Report `status` as an observation with its invocation/result reference. |
+| `directory` | Exact authorized output directory selecting its fixed `result.json`. |
+| `verifier_tree` | Independently identified executable source tree for the producer, which may be an earlier accepted verifier. |
+| `from_tree` | Null for nonendpoint commands. Independently selected verified base tree or validated prior review anchor for diff/replay. Destination is always the expected current candidate. |
+| `inventory_inputs` | Exact object with `matrix`, `baseline_inventory`, `candidate_inventory` independently established digests for test-inventory, with the partial-evidence null allowance in I3.7. Null for other commands. |
+| `legacy_patch_binding` | Null except for the exact legacy endpoint byte binding in I3.5. |
+| `invocation` | Null or exact object with `id`, an opaque independently identified observation/invocation ID, and `reference`, a required file reference to attributable invocation evidence. |
+| `transfer` | `upload`, `retain` or `on-request`. Names the result and fixed companion as a unit, with no recursive directory transfer. |
+| `disclose_path` | Explicit literal boolean controlling exact path disclosure in transferable text. |
+
+Reject duplicate selected result directories and identical result paths as
+well as the aliases in I3.3. Multiple distinct observations of an operation
+are allowed. Compare verdicts and check command, identity, endpoint and
+input expectations for consistency within the same explicitly identified
+invocation ID. Inconsistency BLOCKS. Distinct or unknown IDs do not establish
+identical conditions. When an actor or receiver finds an unexplained
+contradiction, report it and stop for investigation. Do not select latest by
+label, time or path, or suppress a failure. Invocation selection is an actor
+assertion, without authentication by the assembler. Report live
+`validate --live`, remote, CI, `status` and publication as attributed
+observations with explicit invocation/result references. An offline PASS and
+later live FAIL can both remain visible as distinct observations. Producer
+identity comes from explicitly authorized material. Expected inventory digests
+may come from deterministic hashing of the intended recordings and must
+be independent of the selected result's editable companion. The assembler
+does not reread or execute recordings.
+
+### Generic references and prior review
+
+`references` is ordered and may be empty. Each has exact keys `id`, `path`,
+`kind`, `required`, `transfer`, `disclose_path`. The path is an exact
+authorized absolute path. Kind is `file` or `directory`. Required and
+disclose_path are literal booleans. Transfer uses the result selector
+values. Result and reference IDs share one globally unique namespace.
+Reject duplicate generic absolute paths and aliases. Directory references
+cannot be marked upload. An unavailable upload always BLOCKS. Optional
+missing alternatives are labeled unavailable and cannot support a required
+claim. Generic references can identify review reports, raw logs, recorded
+status, a verified patch or retained reconstruction without reading their
+contents. The human supplier attributes their association and scope except
+where an explicit mechanical rule checks them.
+
+`review` has exact keys `anchor`, `delta`, `observations`. Initial
+handoffs have null anchor and delta and assert no prior coverage. Otherwise,
+anchor has exact keys `tree` (full independently supplied prior-reviewed
+candidate, distinct from the current candidate), `mission`,
+`specification` (exact I1 path/revision object), `assignment_ref`
+(required file reference to the independently authorized prior assignment),
+`snapshot` (required prior-snapshot directory reference), `record`
+(required file reference to the actual independent review), and
+`findings` (ordered array of exact objects with `id`, `severity`,
+`status`, `statement`). Finding IDs are unique within the anchor.
+Severity and statement are human text and status is `open`, `closed`,
+`deferred` or `rejected`. An empty findings array is an actor declaration.
+
+Validate the prior descriptor with I1 rules and compare its mission and
+specification with the independently supplied anchor values. Validate the
+prior snapshot once and verify prior scope against that descriptor and its
+own retained assignment, requiring I1 descriptor equality. Match the
+anchor tree to the retained snapshot's declared and validated candidate
+tree. Being a selectable base endpoint is insufficient. Current and prior
+must share the exact configured origin, branch, object format, and pinned
+baseline commit/tree. They may differ in mission, specification revision,
+allowed or required scope and remote requirements. Do not relabel or
+re-scope prior material to the current assignment. Use manual handoff for a
+different base. Keep the prior ledger unchanged, including open findings
+when outputs fail or block. Anchor acceptance and review record contents
+remain human determinations. The receiver checks the actual record,
+applicability and ledger. A missing required review record or incompatible
+anchor BLOCKS.
+
+Review observations are an ordered, possibly empty array of exact
+`finding_id`, `statement`, `reference` objects. Finding ID is a valid
+ID. Reference is an existing result/reference ID or null. They can report
+correction evidence, newly identified findings or decisions without changing
+the carried ledger. Actual dispositions stay attributable to the independent
+reviewer or owner and their canonical records. No automatic closure,
+deferral, merge or review-chain PASS. An initial handoff may report new
+findings. Corrections require explicit prior identities and the typed
+selector in I3.5.
+
+## I3.5 Correction linkage and patch bytes
+
+When the anchor is present, `review.delta` is exactly
+`{result_id, patch_ref}`. The first ID selects a bound diff or replay
+PASS with `I1-REPLAY` PASS. Its independently selected source and recorded
+`from_tree` equal the validated prior candidate. Its recorded `to_tree`
+and `candidate_tree` equal the validated current candidate. The second ID
+selects a required generic file reference. Only this selector can establish
+correction linkage. Cumulative reconstruction remains accessible from the
+validated current base and candidate. A generated cumulative patch is
+optional unless required by assignment.
+
+For the selected successful delta, require diff common evidence exactly `["candidate.patch"]`.
+The explicit patch reference must equal the selected output directory plus
+that filename. For successful replay require common evidence consisting
+of one absolute path matching the authorized explicit patch spelling.
+Validate the spelling before normalization. Do not relocate a replay path
+or access an arbitrary producer-supplied path.
+
+New successful diff and replay results retain schema v1 and add
+`patch_blob`, the full SHA-1 Git blob ID of the exact buffer already
+applied by strict scratch replay. Compute it from that same buffer using
+Git's `blob <decimal byte length>\0` framing followed by the bytes, or
+equivalent Git plumbing without live writes. For diff, the emitted
+`candidate.patch` has exactly those bytes. An empty buffer may pass only
+for identical endpoint trees under I1.5. Use no second application,
+reread of a changed input, extra persistent store or independent archive.
+Emit the field only upon completed PASS, before the final seal. Failure or
+interruption cannot produce a successful result. Preserve other result
+fields, checks, exits, strict replay and first-error behavior. Existing
+retained records are preserved. Check actual consumers with exact key-set
+requirements and preserve compatibility with existing common-projection readers.
+
+For legacy endpoint evidence, a nonnull `legacy_patch_binding` has the
+exact keys `record_ref`, `source_kind`, `actor`, `command`, `from_tree`,
+`to_tree`, `patch_blob`. The required file reference selects an authorized
+production-time or independent evidence record binding the exact selected
+producer operation/invocation, endpoints and applied bytes. Source kind
+is `production` or `independent`, actor is nonblank attribution, command
+is diff or replay and the endpoint and blob IDs are full Git IDs. The
+supplier inspects the record, confirms its association with the exact
+selected result and records the consumed scope in an attributed observation.
+The assembler checks safe location, typed tuple and equality to the
+selected operation and endpoints. Interpreting arbitrary historic reports
+and authenticating attribution are outside its scope. A currently located
+patch's hash alone cannot supply the independent expected identity.
+A producer `patch_blob` requires null legacy binding. Reject conflicting
+selection. A legacy PASS may bind its common projection away from byte
+linkage with an explicit limitation. Absent independent byte identity,
+preserve its attributed outcome and block correction linkage. A separately
+authorized replay on that exact patch may establish fresh evidence through
+the successful field or independently recorded applied bytes. The assembler
+never runs that replay.
+
+Read the selected authorized delta once with no-follow regular-file safety.
+Hash its actual bytes and compare with the producer field or the explicit
+legacy expected ID. Record expected and observed IDs, their source, selector
+and linkage outcome as specified in I3.8. Mismatch or unavailability
+BLOCKS linkage and preserves the independent recorded producer outcome.
+Byte equality and the bound endpoint record establish only the limited
+linkage. There is no reapplication, generation or discovery of a latest patch.
+
+## I3.6 Accepted producer profiles and partial evidence
+
+Strictly decode recognized schema-v1 JSON, rejecting malformed JSON,
+duplicate keys, wrong consumed types, invalid IDs and invalid Unicode. Use
+the accepted common result rather than the I3 human-text grammar. Require
+`schema_version` (integer 1 excluding boolean), `derived` (literal true),
+`command` and `mission` (string or null), `verifier` (object or null),
+`baseline` (exact commit/tree pair of full Git IDs or null),
+`candidate_tree` (full Git ID or null), `checks` (array),
+`mechanical_outcome` (PASS, FAIL or BLOCKED), and `evidence` and
+`limitations` (string arrays). Known producer additions outside the
+consumed projection remain opaque, including freeze changes, inventory
+and ignore boundary and scope/validate changes. Consume endpoint keys and
+`patch_blob` only as specified. Do not infer other versions or operations.
+
+The verifier object has exact keys `version` (string), `schema_version`
+(integer 1 excluding boolean), `source_tree` (full Git ID), `source_paths`
+(string array exactly `["tools/verification/verify.py"]`),
+`source_head` (full Git ID or null), `git` and `python` (strings). Checks
+have exact keys `id`, `outcome`, `reason`, `evidence`, with unique
+recognized IDs, the five accepted outcomes in I2.9, nonempty string reasons
+and string-array evidence. Safely escape preserved data in private output.
+Producer text and paths are recorded data. Do not follow or execute them,
+treat them as instructions or reinterpret them as human decisions.
+
+Binding requires the selected command, current assignment mission,
+independently verified pinned baseline commit/tree and candidate, and the
+independently expected producer source tree. `bound` describes common
+identity and the consumed projection. Exact producer assignment revision,
+invocation mode, execution truth and present live state require separate
+evidence. Exact producer assignment or invocation claims require attributable
+invocation evidence or explicit validated snapshot association with
+qualified provenance. Compare a scope/validate snapshot path to the
+explicit authorized current snapshot when claiming that association.
+For a freeze association the selected output must be the explicit authorized
+current snapshot. Lexical path and common identity alone do not establish
+exact descriptor provenance.
+
+### I1 common result profiles
+
+A PASS requires exactly the listed PASS checks and `I1-REMOTE` with
+NOT RUN. The required check set has no new order constraint. I1 check
+evidence arrays are empty.
+
+| Command | Required PASS IDs | Common evidence on PASS |
+| --- | --- | --- |
+| freeze | I1-INPUT, I1-SCOPE, I1-STABILITY, I1-OPERATION | `assignment.json`, `snapshot.json`, `objects.git`, in canonical order |
+| scope | I1-INPUT, I1-RETAINED, I1-OPERATION | One explicit snapshot path |
+| validate | I1-INPUT, I1-RETAINED, I1-OPERATION | One explicit snapshot path |
+| diff | I1-INPUT, I1-REPLAY, I1-OPERATION | `candidate.patch` |
+| replay | I1-INPUT, I1-REPLAY, I1-OPERATION | One absolute recorded patch input |
+
+Endpoint PASS requires full recorded `from_tree` and `to_tree`,
+matching the independently selected source and current destination.
+`candidate_tree` equals the destination and is never null for endpoint
+PASS. `I1-OPERATION` must agree with the finalized overall outcome.
+A PASS cannot coexist with a FAIL or BLOCKED check.
+
+Accept legitimate non-PASS common forms with nullable identity, absent
+endpoint keys before establishment and subsets of recognized check IDs.
+Present endpoint keys are full IDs or null. Check present consumed values
+and reject unknown or repeated checks, impossible contradictions and
+inconsistent final records, including missing or disagreeing
+`I1-OPERATION`. Missing or mismatched required identities result in
+unbound evidence. The PASS-only check and evidence profile does not apply
+to partial results. Preserve actual I1 first-error semantics, including
+optional NOT RUN and authorized N/A. Do not re-reduce partial checks or
+replay producer-specific semantics.
+
+A missing final `result.json` leaves completion unavailable even when
+stdout, `result.pending` or other siblings exist. An invalid record
+contributes an error without a trusted projection. Continue independent
+safely readable records. Retain safely recognized non-PASS claims and
+definitive failures with attribution and explicit unbound limitations
+when identity, completion or consistency is unavailable. Unbound or
+malformed evidence cannot yield assembly PASS.
+
+## I3.7 Bounded I2 companion projection
+
+Require the exact ordered six docs or seven inventory check IDs of I2.9
+and the fixed sibling `documentation.json` or `test-inventory.json`.
+Common/check references must agree with that sibling. Each check cites
+the companion name. Common evidence includes the authorized snapshot
+path when established by the producer. Embedded paths remain data.
+This projection verifies consumed fields only. The producer continues to
+own the actual grammar, inventory validation, reducers, output schemas
+and detailed comparison semantics.
+
+Companions have these exact keys and top-level types:
+
+| Scope | Keys and types |
+| --- | --- |
+| Shared | `schema_version` (integer 1 excluding boolean), `command`, `mission`, `baseline`, `candidate_tree`, `expected_tree` (I2.9 header/identity types), `complete` (literal boolean), `issues` (array) |
+| Docs | `unicode_version` (string), `paths`, `anchors`, `links`, `whitespace` (arrays), `counts` (object) |
+| Inventory | `inputs` (object), `configurations`, `commands`, `targets`, `comparisons`, `differences` (arrays), `counts` (object) |
+
+Docs counts have exact keys `markdown_paths`, `scanned_paths`,
+`added_lines_checked`, `local_links`, `external_links`,
+`fragment_links`, `anchors`, `whitespace_violations`. Inventory counts
+have exact keys `baseline_tests`, `candidate_tests`, `lost`, `added`,
+`compared_targets`, `expected_targets`. All count values are nonnegative
+integers excluding booleans. These checks do not rederive counts or scan
+coverage. Inputs has exact keys `matrix`, `baseline_inventory` and
+`candidate_inventory`, each an inventory digest or null in a partial
+result. Apart from the required issue and execution projections, do not
+validate detailed array items or claim full payload integrity.
+
+### Identity, digests and completeness
+
+Bound PASS or FAIL requires complete=true, established matching common
+and companion identities, expected_tree equal to the independently
+supplied candidate, required outcomes consistent with the accepted reducer,
+and, for inventory, all digests populated and equal to the independently
+expected selector digests. Bound BLOCKED requires complete=false,
+established matching identities and consistent consumed categories.
+Null required identities, absence of the companion, inconsistent
+complete flag, mismatched populated identity or digest and invalid
+consumed shape prevent binding.
+
+For BLOCKED inventory compare each populated digest independently. A null
+actual digest can represent an unavailable input when its corresponding
+unreadable-input issue is present. That issue is BLOCKED with reason
+"Required input unreadable or unsafe", null source/target/configuration
+context, and the matching category and endpoint below.
+
+| Input | Check | Endpoint |
+| --- | --- | --- |
+| matrix | I2-TEST-MATRIX | null |
+| baseline_inventory | I2-TEST-BASELINE | baseline |
+| candidate_inventory | I2-TEST-CANDIDATE | candidate |
+
+Null is unavailability and leaves the identity projection unbound. An
+expected digest may also be null only for an intended unavailable input
+in partial evidence. A populated actual digest without an independently
+established expected digest is unbound. Keep readable attributed outcomes
+in all these cases. No raw inventory input is read by the assembler.
+
+### Checks, issues and reduction
+
+- `I2-IDENTITY` permits PASS, FAIL and BLOCKED. Complete bound PASS/FAIL
+  requires it to be PASS.
+- `I2-DOC-SCAN`, `I2-DOC-WHITESPACE`, `I2-DOC-TARGETS` and
+  `I2-DOC-ANCHORS` permit PASS, FAIL, BLOCKED and N/A only where accepted
+  I2.9 semantics permit them. Unsupported scan is BLOCKED and there is no
+  definitive grammar FAIL. Do not rederive zero coverage.
+- `I2-DOC-EXTERNAL` is always NOT RUN. Each issue in this category must
+  be exactly NOT RUN. Zero issues are permitted. Any other outcome in
+  this category is inconsistent. Do not rederive external-link coverage.
+- Inventory matrix, baseline, candidate, listing and preservation permit
+  PASS, FAIL and BLOCKED per I2.9. Execution additionally permits N/A
+  under the applicability rules below. Required recorded NOT RUN items
+  induce BLOCKED categories.
+
+Each issue has exact keys `check_id`, `outcome`, `reason`, `path`,
+`line`, `column`, `configuration`, `target`, `endpoint`. The ID is for
+this command. Allowed issue outcomes are FAIL, BLOCKED, NOT RUN and
+NOT APPLICABLE, subject to category rules. Reason is a nonempty string.
+Path is a supported candidate-relative path or null, line and column are
+positive integers excluding booleans or null, configuration and target
+are accepted I2 identifiers or null, and endpoint is baseline, candidate
+or null. Apply accepted context rules. Docs issues have no inventory
+context. Inventory issues have no source path or coordinates. Dependency
+or precondition issues can have null context.
+
+Retain counts by outcome and category and the original companion reference.
+Malformed issues prevent binding. Preserve independently readable valid
+issues' attributed counts and mark partial status when appropriate. Any
+structurally readable definitive FAIL anywhere contradicts producer overall
+PASS before binding, even with an excluded category, mixed outcomes or
+another malformed issue. Keep that FAIL and its counts even if the
+category/outcome pairing is invalid. Retain the original reason privately
+and render a safe summary. Structurally unreadable rows yield malformed
+evidence, with no inferred findings. A contradiction gives unbound
+projection and required assembly BLOCKED while preserving the recorded
+outcome as an attributed claim. Counts alone do not establish completeness.
+
+Required BLOCKED or NOT RUN items imply a blocked category. BLOCKED
+issues imply overall BLOCKED. Dependency failure may block a category
+without a direct issue. A definitive FAIL cannot be hidden by PASS or N/A
+and remains visible in a blocked category. Deliberate external NOT RUN
+alone is nonblocking. Listing-only N/A issues may coexist with execution
+PASS, FAIL or BLOCKED for mixed configurations. Complete bound PASS/FAIL
+must agree with the accepted required-check reducer. Preserve recorded
+BLOCKED and all independently readable definitive failures. A failed
+consistency check leaves the projection unbound with attributable counts
+and results. Do not reclassify producer verdicts or rerun I2 checks.
+
+### Listing-only execution applicability
+
+Inspect the narrow configuration and execution projection for every
+selected inventory companion, including partial/BLOCKED evidence without
+any N/A claim. Use a known nonempty set of unique validated configuration
+IDs to establish applicability. Validate listing_only_reason as a
+nonnull accepted reason for listing-only or null otherwise. The reason
+is nonblank without control or surrogate characters. Preserve its bytes
+and legitimate surrounding whitespace. If the matrix or configuration
+identity is missing or malformed, leave affected binding unestablished,
+retain readable failures and blockers and do not infer applicability.
+
+Whenever a readable execution row belongs to a validated known
+listing-only configuration, require the keys `argv`, `state` and
+`exit_code` with literal JSON null in each. Apply this at both endpoints
+regardless of row/overall outcome, completeness or other issues,
+including partial BLOCKED rows. Any missing or nonnull field, including
+false, zero or empty data, is inconsistent/unbound. A valid partial
+BLOCKED row keeps its actual reason, which may differ from the
+listing-only reason. Do not manufacture a corresponding N/A issue.
+
+For a claimed execution N/A and for complete ordinary inventory even
+without N/A claims, require exactly one execution row for every known
+configuration at each endpoint, with valid endpoint, configuration, kind,
+outcome and reason. Each N/A row must be listing-only with verbatim
+reason equality to the declared reason and exactly one matching
+`I2-TEST-EXECUTION` N/A issue for that endpoint, configuration and reason,
+with null target and null source path and coordinates. Every execution N/A
+issue must correspond to such a row. Duplicates, unknown IDs, unmatched or
+contradictory rows and issues prevent binding. Complete bound evidence
+requires qualifying N/A execution rows at both endpoints for every
+listing-only configuration. Required execution configurations cannot
+qualify as N/A. For a complete known matrix, the execution category is
+NOT APPLICABLE if and only if every endpoint execution row qualifies.
+A recorded execution PASS when all endpoint execution rows qualify is
+contradictory and leaves the projection unbound. Partial missing or
+incomplete matrix cannot establish N/A. Preserve readable non-PASS and
+partial counts.
+Inspect only presence and nullability of the three fields in this
+projection. Do not interpret other argv/state/exit values, validate
+detailed target bodies, execute commands or repeat the full I2 validator.
+
+## I3.8 Output, outcome and transfer contract
+
+Use the existing I1 common result schema and exit conventions. In a fresh
+safe output create private `handoff.json` and `handoff.txt` before writing
+final `result.json` atomically and exclusively. Seal only after both
+outputs are written. Preserve completed failure evidence where possible.
+Interruption or write failure leaves no usable complete result, and an
+unsafe destination yields exit 2 with no output.
+
+Use exactly these checks in order:
+
+| ID | Meaning |
+| --- | --- |
+| I3-IDENTITY | Establish the current frozen candidate, assignment, baseline, scope and verifier source identity. |
+| I3-RECORD | Validate the descriptor, cross-references and explicit authority/pending boundaries. |
+| I3-REFERENCES | Safely locate required references and disclose optional unavailability. |
+| I3-ANCHOR | Check prior snapshot and correction linkage. N/A only for explicit null anchor. |
+| I3-PRODUCERS | Check selected recorded outcomes and consumed projection consistency. N/A only for explicit empty selection. |
+
+Any missing or unattempted required check becomes BLOCKED with a
+dependency reason. Missing input cannot establish N/A. Under
+`I3-PRODUCERS`, any required malformed, mismatched, incomplete,
+unbound, missing or BLOCKED record yields BLOCKED. Otherwise a bound
+recorded FAIL yields FAIL, and a nonempty selection of valid PASS
+records yields PASS. Preserve all independent FAIL observations alongside
+BLOCKED. An invalid descriptor prevents completion. Scope FAIL remains
+a mechanical FAIL unless a dependent required category is unresolved,
+which gives overall BLOCKED. Exit 2 for a required BLOCKED, NOT RUN
+or missing check, otherwise exit 1 for any FAIL, otherwise exit 0 for
+PASS or justified N/A. Exit 0 establishes successful assembly and no
+non-PASS in selected required producer records. Mission completeness,
+independent review, owner approval and checks outside selected evidence
+have their own gates and remain visible when pending.
+
+### Structured private output
+
+`handoff.json` v1 has exactly these root keys:
+
+| Keys | Values |
+| --- | --- |
+| `schema_version`, `command`, `derived` | Integer 1, `handoff`, literal true. |
+| `mission`, `specification`, `repository`, `baseline` | Validated assignment mission and exact I1 specification/repository objects, and established commit/tree pair. |
+| `candidate_tree`, `expected_tree`, `changed_paths` | Verified tree, syntactically valid supplied tree and actual complete I1-style path/mode/blob/classification inventory, respectively. Each is null if unestablished. Never fabricate an empty inventory. |
+| `actor`, `review`, `observations`, `pending`, `next_gate`, `git_state` | Exact validated descriptor values, attributed to the actor. Use null for unavailable objects, text or arrays when the descriptor is invalid. Keep the review ledger unchanged and use common checks for mechanical anchor binding. |
+| `results`, `references` | Ordered arrays specified below. Use null where unavailable because the whole descriptor is invalid, with failure reasons in the checks. |
+| `verifier`, `local_result`, `copy_authorized`, `delta_binding` | Actual common assembler verifier or null, own absolute `result.json` reference or null when unavailable, descriptor transfer authorization when established, and typed linkage projection below. |
+| `checks`, `mechanical_outcome`, `complete`, `limitations` | Same checks and outcome as common result. Complete means all required assembly categories are determined, including definitive FAIL, and is false for BLOCKED or incomplete evidence. |
+
+Limitations cover recorded versus executed outcomes, located versus
+inspected files, unvalidated detailed payload, applicability and mission
+completeness, offline versus live evidence, human authority and publication
+identity. Do not use raw candidate tree identity to stand for staged or
+published identity.
+
+Every result output row has exactly the nine selector keys of I3.4 and
+the following additional keys:
+
+| Exact key | Value |
+| --- | --- |
+| `binding` | `bound` or `unbound`. Invalid rows cannot masquerade as bound. |
+| `recorded_outcome` | Recognized producer outcome or null, never inferred from a file name. |
+| `checks` | Validated producer common checks or null. Preserve safely readable original reasons and check evidence privately. |
+| `issue_counts` | Exact aggregate map of the five outcome spellings to nonnegative counts from the consumed issues, or null when non-I2 or unavailable. |
+| `issue_counts_by_check` | Map of recognized check IDs to exact five-outcome counts, or null when unavailable. |
+| `issue_counts_partial` | Boolean, or null when there is no I2 projection. |
+| `companion` | Private exact fixed companion sibling path, or null. |
+| `patch_blob` | Recorded producer blob field, or null. |
+| `reason` | Nonempty explanation of projection/binding. |
+
+Retain references to original companion reasons privately. Do not copy
+raw companion arrays. Every reference output row has the exact descriptor
+reference keys plus `availability` (`located`, `unavailable`, `unsafe`)
+and a nonempty `reason`. Availability gives safe existence/type only.
+An unavailable required reference or upload is BLOCKED.
+
+`delta_binding` is null for initial handoffs or when an invalid
+descriptor leaves no selector established. Its exact keys otherwise are
+`result_id`, `patch_ref`, `expected_blob`, `observed_blob`, `source`,
+`outcome`, `reason`. The first two IDs preserve the selector. Blob IDs
+are full Git IDs or null where unestablished, source is `producer`,
+`legacy` or null, outcome is PASS or BLOCKED, and reason is nonempty.
+
+Use stable I1 JSON serialization. Sort changed paths and issue keys
+deterministically. Retain input order of human records and results and
+fixed assembler check order. No implicit timestamps, latest-path lookup
+or secret discovery. Keep diagnostics concise and safely escaped without
+disclosing unrelated contents.
+
+### Transferable plain text
+
+`copy_authorized` must explicitly authorize the intended recipient to
+receive human text, including findings, observations and gates, and
+repo-relative assignment and candidate metadata. Authorization does not
+include producer diagnostics, private paths or file contents. Use concise
+transfer-safe human statements and stable references in place of private
+paths, filenames and raw data. Render attributed human statements as
+supplied, without silently sanitizing or inventing findings. The tool does
+not interpret text as instructions or detect every secret in deliberately
+approved content. Recipient-specific authorization applies.
+
+Render only from structured output as UTF-8 plain text with LF in this
+fixed order:
+
+1. Mission, specification, actor, risk and applicable context.
+2. Baseline, candidate and scope, with path names and change types. Modes
+   and blobs stay in JSON.
+3. Actual assembler checks.
+4. Recorded producer outcomes and safe reasons for non-PASS.
+5. Review anchor, ledger and correction observations.
+6. Human observations, pending work and limitations.
+7. Final reported Git state and next authorized gate.
+8. Transfer instructions.
+
+Include full public identities and exact approved repo-relative path names.
+Include the verifier identity and a safe local-result label. Absolute
+private paths require explicit disclosure authority. Selector
+`disclose_path` true permits disclosure of its exact path to that
+recipient. False uses only a stable ID and safe role label, with the
+private JSON mapping available to the owner. An upload may use that stable
+ID without disclosing its path. Authorization to disclose a path is
+separate from authorization to upload. Fixed public artifact names can
+appear without private parents.
+
+Use fixed safe labels, check IDs, outcomes, category counts and reference
+IDs for mechanical explanations. Do not render arbitrary producer or
+exception details, raw logs or command arguments, full patches, test
+identity lists, all Markdown link rows, private paths, private filenames
+or raw data. Keep all recorded FAIL/BLOCKED checks, readable failure
+counts even when unbound, unresolved findings and pending gates visible.
+Use an explicit unavailable marker for unknown fields. Collapse empty
+categories where unambiguous. Attribute human statements and mark the
+text as derived and non-executable. It confers neither assignment authority
+nor review or acceptance. When the descriptor is invalid or copy
+authorization is missing, the output cannot provide usable transferable
+text. If private failure output can safely be created, write an explicit
+unavailable text and a non-PASS seal.
+
+Use direct authorized access first and these transfer actions:
+
+- **COPY** the generated transferable text.
+- **UPLOAD** only explicit authorized file selections. A producer row
+  covers its result and named I2 companion, and the typed patch transfers
+  only through its generic file reference. A directory reference cannot
+  be uploaded. Identify unavailable uploads as blockers. State explicitly
+  when no upload is required.
+- **RETAIN LOCALLY** current snapshot, prior snapshot if applicable,
+  reconstruction material, the input descriptor and selected retain rows.
+  Snapshot transfer requires separate specific owner authorization.
+- **AVAILABLE ON REQUEST** selected on-request rows. Reviewers can request
+  the minimum additional exact evidence needed.
+
+Keep all selected transfer actions visible. Identify every missing required
+reference individually as unavailable, including retain and on-request
+entries, even when the aggregate check is BLOCKED. Use its safe reference
+ID and role label unless exact path disclosure is explicitly authorized.
+
+Distinguish consumption from location and retention. A located reference
+alone does not warrant transfer. No automatic transmission, deletion,
+relocation or overwrite. Manual handoffs use the same transfer discipline
+without duplicate transfer prose.
+
+## I3.9 Permanent operational policy integration
+
+I3-B integrates these semantic amendments under the separately
+authorized paths in I3.1. Review final wording and
+placement independently. Preserve all other WORKFLOW, AGENTS and
+historical obligations, including exact pushed-SHA review, matching CI,
+owner-native checks where applicable, owner acceptance and separate
+publication authority.
+
+### Identifiable candidates and incremental review in WORKFLOW
+
+Replace the first paragraph under Identifiable candidates and incremental
+review with the following policy:
+
+> Use a full commit SHA or a frozen uncommitted snapshot bound to a pinned
+> full baseline commit, reproducible exact Git tree identity, complete
+> changed-path inventory including untracked additions, and locally retained
+> reconstruction material sufficient to reproduce that tree. Use the
+> independently supplied expected tree and the supported raw-byte, path and
+> mode contract. A mutable branch, descriptive label or editable snapshot
+> metadata alone is insufficient. DR-W02 P01 and section 5 supersede only
+> the routine patch/content hash requirement in DR-W01 section 6 and the
+> former paragraph here. Historical evidence and explicit mission-specific
+> integrity requirements remain binding. Separate tested code/build inputs
+> from later documentation/evidence and publication revisions.
+
+In the corrections paragraph, require accessible prior-reviewed-to-new
+delta, affected context and approved-baseline-to-new cumulative
+reconstruction. Prefer direct authorized repository or local access.
+Transfer only the minimum the receiver needs when that access is
+unavailable. Retain cumulative material locally and make it available
+when the receiver needs it. Preserve stable findings, applicable
+regressions, traceable coverage and the conditions for review expansion.
+A change that invalidates the existing review basis requires expanded
+review of affected scope. Mechanical checks cannot establish semantic
+coverage. Preserve exact publication-review obligations.
+
+### Assignments, sessions, evidence and handoffs in WORKFLOW
+
+Apply P02 through P05. Load applicable canonical context and identify
+missing access explicitly. Prefer, in order, direct repository access,
+direct local access, compact summaries, focused patches, individual
+files and, exceptionally, complete archives. Let the receiver determine
+additional evidence needed. Every assignment identifies authority,
+mission, approved specification, baseline, scope, required checks,
+exclusions, stopping gate and publication restrictions. The descriptor
+and generated report remain derived and confer no authority.
+
+At useful transitions give role- and assignment-driven advice on
+continuing or using a fresh session and suitable reasoning effort when
+it helps. Prefer fresh sessions for distinct missions or checkpoints and
+where independence is needed. Focused corrections may retain context
+when prior coverage is traceable. Before resetting, make decisions,
+identities, unresolved findings and evidence anchors durably accessible.
+Provide one self-contained continuation referencing accessible canonical
+material without reliance on prior conversations. Keep independence and
+explicit assignment requirements. Do not impose automatic or
+message-count resets, provider-specific rules or reduced mandatory
+reasoning and verification for token savings.
+
+Every inter-agent assignment and handoff identifies COPY, UPLOAD, RETAIN
+LOCALLY and AVAILABLE ON REQUEST. Collapse empty categories when actions
+remain unambiguous and state explicitly when no upload is required.
+Provide one self-contained transfer unit whenever practical if necessary
+specifications are inaccessible. Prefer deterministic toolkit results to
+repeated manual inventories, hashes or logs. Record actual actors,
+commands, outcomes, capability limitations and evidence consumed
+separately from evidence merely located or retained, where producer
+records do not establish them. Distinguish actual Git and publication
+results from authorization. Preserve the manual handoff alternative.
+Derived assembly supplies mechanical records and attributed statements
+without semantic review, acceptance, authority, finding dismissal or
+publication. Prohibit automatic transfer or deletion of historical
+reconstruction material.
+
+Only after exact I3-A acceptance, update WORKFLOW's Automation boundary
+to route to the ratified DR-W02 contract and toolkit and clarify that
+DR-W01's prerequisite is satisfied for the approved toolkit scope.
+Preserve the ban on unauthorized execution, orchestration, publication
+and acceptance.
+
+### Bootstrap, navigation and closeout boundaries
+
+Add a short AGENTS bootstrap pointer to DR-W02 and applicable WORKFLOW
+context, transfer and identity provisions. Add or update INDEX navigation
+for the effective I3 contract, toolkit and operational WORKFLOW. The
+independent-review profile must route to the prior review anchor, focused
+delta and locally accessible cumulative reconstruction. Avoid implying
+universal upload. Keep DR-W01 discoverable as a historical record.
+Preserve canonical homes of policies.
+
+Do not rewrite DR-W01 section 6, historical acceptance records,
+ARCHITECTURE, INVARIANTS, application/runtime, CI, the Rust verification
+skill, private material or paused work. STATUS and specification closeout
+updates require separate authorization and exact ratification, review
+and accepted executable identities. I2-B-F reconciliation follows
+I3.1 and leaves the historical observation intact. I3-B does not
+establish final DR-W02 acceptance or portability. Within the I3-A
+README scope document actual accepted commands and limitations,
+including correction of the stale test-inventory deferral.
+
+## I3.10 Required verification and later gates
+
+I3-A must run the complete accepted and new standard-library regression
+suite and all nine CLI help paths. Add a distinct I3 help test. The
+existing help tests cover individual commands and require no changes.
+Use actual producer-to-handoff synthetic integration, independent
+negative fixtures and expectations, direct Git reconstruction, scoped
+whitespace, complete authorized scope, full candidate-wide docs and
+nonmutation checks. Include real, correct and failed/incomplete producer
+forms. Report unsupported cases and unavailable or unexercised
+capabilities honestly. A modified verifier cannot be the sole proof of
+its correctness. Independent source review must inspect actual outputs,
+the integrated create/write/seal path and the narrow changed I1 code,
+and check producer compatibility including strict old readers. Minimum
+Git/Python toolchain compatibility remains unestablished until verified.
+Cargo and native desktop checks are outside this tooling and
+documentation scope unless a stronger applicable obligation requires them.
+
+### Base fixture obligations
+
+| ID | Coverage |
+| --- | --- |
+| I3-T01 | Initial assembly with exact frozen identity and changed paths against a direct Git oracle, deterministic bytes for identical inputs and recorded outcomes distinct from human claims. |
+| I3-T02 | Prior-reviewed anchor with open finding, compatible selected delta, local cumulative reconstruction, no implicit closure, coverage, acceptance or unnecessary upload. |
+| I3-T03 | Wrong mission, base, tree, endpoint, verifier revision, input binding, stale label and incompatible anchor, with visible unbound failures and no false PASS. |
+| I3-T04 | Missing/invalid result, duplicate IDs/keys, invalid enums/types/paths, companion absence, bad check inventory, contradictions, incomplete seal and optional missing references. |
+| I3-T05 | Actual positive and legitimate non-PASS forms from each machine-ingested command, mixed I2 FAIL/BLOCKED, listing-only, external NOT RUN and invalid required evidence without outcome upgrades. |
+| I3-T06 | Empty selection and explicit pending work, required producer failure, unavailable required evidence and human approval assertions unable to alter outcomes. |
+| I3-T07 | Unsafe symlink ancestor/leaf paths, evidence/output overlap, bare Git metadata, output collision, interruption and write failure, with no false final completion. |
+| I3-T08 | Independent before/after checks of input and live index/worktree/refs/object/config nonmutation, with no traversal, arbitrary execution, network, patch application during assembly or automatic upload. |
+| I3-T09 | All transfer actions, explicit no uploads, missing required upload, compact text with full exact identities and findings, no raw logs or huge lists. |
+| I3-T10 | Separate fresh process with an actual authorized correction/review record and explicit inputs. Demonstrate local reproduction without prior conversations and disclose limits. DR-W02-F remains separate. |
+
+### Additional finding-driven fixture obligations
+
+- **F01**. Compare new diff and replay applied-buffer IDs to a direct Git
+  oracle. Exercise an empty identical-tree patch, swapped bytes at the
+  expected path, unrelated adjacent patch, relocated replay input, wrong
+  direction/endpoint, invalid selector or legacy association, and missing
+  legacy expected identity. Verify no rerun or extra writes during
+  assembly.
+- **F02**. Exercise all actual accepted I1 PASS profiles and finalized
+  partial failures with absent endpoints and null identity, missing,
+  duplicate or unknown checks, null destination, missing final result
+  and mismatched I1-OPERATION. Keep offline PASS and later live FAIL
+  distinct. A contradiction in the same invocation BLOCKS.
+- **F03**. Exercise actual unreadable inventory and its populated other
+  digests, wrong or missing independent expectations, missing required
+  array, wrong counts shape, complete=true with BLOCKED, missing
+  companion, partial identity, mixed FAIL/BLOCKED, dependency-only
+  blocker and external NOT RUN. Cover ordinary, all-listing-only and mixed
+  inventory, duplicate, contradictory or unmatched applicability issues
+  and missing or duplicate execution rows. For complete all-listing-only
+  evidence, require execution NOT APPLICABLE and reject a substituted
+  execution PASS as unbound. For both endpoints cover valid known
+  listing-only N/A rows and actual partial BLOCKED forms. For each
+  of argv, state and exit_code independently omit it and set it nonnull,
+  including a completed argv/state/zero-exit triple. Show that a valid
+  blocker reason can differ from listing_only_reason without fabricated
+  N/A, N/A reasons match verbatim, and partial unknown/malformed
+  configuration identity cannot establish N/A. Preserve attributable
+  partial counts and readable outcomes. Contradictory projections cannot
+  bind. Use independent actual producer fixtures or probes for expected
+  partial behavior and preserve all I2-B-F01 tests.
+- **F04**. Validate distinct prior/current mission, specification and
+  allowed scope with one pinned base, using the prior's own descriptor.
+  Cover wrong retained descriptor, base selected as prior candidate,
+  different base/origin and a retained open finding. Use a real
+  authorized example or fresh synthetic equivalent with stated scope.
+- **F05 preflight**. Preserve lexical, symlink and hard-link alias,
+  missing optional and required reference, protected-path, collision
+  and nonmutation fixtures. Include unsafe raw spellings, output inside
+  each explicit input and reverse overlap, valid typed patch with one
+  transfer action and malformed descriptor with unknown exclusions
+  yielding no writes. Verify real no-follow descriptor ancestry,
+  mountinfo decoding, parent-relative exclusive creation, final
+  output confinement and seal interruption. Independently inject
+  unavailable, malformed or changed topology before create, unknown
+  nested mounts, stacked/hidden ambiguity and mountinfo/fd mount/device
+  mismatch. Test direct root ancestry overlap and reverse overlap.
+  Preflight refusals produce zero writes. Verify that every missing required
+  retain or on-request reference appears individually as unavailable in
+  transferable text by safe ID when path disclosure is false.
+- **F05 routes**. Test disjoint sibling Route A and refusal for an
+  alternate write-device bind presentation even outside inputs, a nested
+  input mount, a different input mount and unsupported filesystem type.
+  Test positive Route B topology with distinct uniquely presented tmpfs,
+  shared or aliased input filesystem in the namespace-root ancestry and
+  multiple nested inputs on other supported devices. Refuse a write-device
+  alias anywhere, a nested write-device mount, scratch below an input,
+  a same-device input, a missing optional ancestor on scratch, an opaque
+  input/descendant filesystem and unavailable output capability. Verify
+  evidence nonmutation, no second producer execution and no private
+  diagnostic, path or retained filename in text without authorization.
+  Distinguish injected topology from real observed route and host
+  capability. Do not create mounts or seek privileges.
+- **F06**. Test first use of direct access, manual alternative, actual
+  actor, provenance and command statements, separate publication
+  authority/results and policy traceability with preserved final gates.
+- **F07**. Valid external NOT RUN, including zero issues, remains
+  nonblocking. External FAIL under external NOT RUN and overall PASS
+  blocks with the FAIL retained. Reject external BLOCKED and N/A.
+  A readable definitive FAIL anywhere beside recorded PASS blocks even
+  with malformed or excluded evidence. Keep legitimate mixed FAIL/BLOCKED
+  visible. Test private original reasons and safe count rendering.
+
+F05's design-level practical gate required evidence of at least one usable
+route with actual representative inputs. It covered complete exclusions,
+types, descriptor IDs, write-device presentation uniqueness, ancestry
+and nested mounts, plus a focused no-follow capability probe where
+authorized. When a managed environment supports neither route or denies the probe,
+the design process reports the limitation and permits a minimal deterministic
+read-only topology/identity check and optional separately authorized
+scratch probe in the owner's terminal, or another already authorized
+compatible route. A reviewer must assess resulting evidence and scope the
+conclusion to the observed workflow, location and durability. Synthetic
+feasibility or an owner assertion alone cannot close the gate. The
+observed Route B evidence in I3.1 satisfied it at design level. Later
+implementation still requires real descriptor observations and verification
+of integrated creation, writes, confinement, sealing and failure paths.
+A real bind-mount test is optional only with separately authorized existing
+capability. Unsupported namespaces and untested cases must be reported.
+
+### Independent review, acceptance and final validation
+
+Independently verify consolidation fidelity and exact candidate identity
+before any pinned I3-A assignment. Review effective design against the
+ratified revisions, affected producer contracts and retained findings.
+Reuse traceable prior coverage and preserve I2-B-F's separate prerequisite.
+Independent I3-A review uses actual source and independent fixture
+expectations, verifies producer integration, and preserves existing
+accepted semantics and tests. I3-B requires scoped documentation checks,
+full candidate-wide docs, independent consistency review, P01–P05
+traceability, exact preservation of untouched files and technical and
+owner gates. Keep accepted historical Markdown coverage and grammar.
+Correct authorized new text or return consequential incompatibility to
+design. Approval requires resolution of blocking ambiguity, compatibility
+or false binding. No automatic finding closure or author approval.
+When separately authorized to publish, retain exact pushed-SHA review,
+matching CI, applicable owner-native checks, owner acceptance and normal
+publication restrictions.
+
+DR-W02-F remains pending and must demonstrate the representative
+documentation and Rust workflows, meaningful checks, incremental
+correction without unnecessary cumulative upload, stale/invalid/incomplete
+evidence detection, nonmutation, independent source review, practical
+validation and owner acceptance required by Part A. The independent
+fresh-session exercise uses only the exact repository candidate, explicit
+assignment and identified authorized evidence. It must reconstruct
+authority, identify the candidate, selectively discover context, carry an
+unresolved finding, detect conflicts, and disclose unavailable tools or
+evidence without relying on prior conversations. Use a different
+provider/model or materially different access profile. Record actual
+inputs, capabilities, consumed material, outcomes, limitations and
+corrections. Rerun affected cases. The author cannot award this gate.
+
+Measure reductions in bespoke scripts, repeated mechanical checks,
+transfer count and bytes where available, cumulative material consumed
+and context reconstruction. No numerical savings threshold or invented
+token reduction. Preserve verification depth, owner authority and
+publication restrictions. D3-C-I2 stays paused and technically unaccepted.
