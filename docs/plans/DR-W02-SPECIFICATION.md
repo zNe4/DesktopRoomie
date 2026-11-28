@@ -515,13 +515,40 @@ Independent reviewer assesses Part A consolidation fidelity against R1 + R2 and 
 
 ## I2.1 Authority, effective contract and gates
 
-The owner ratified the complete effective DR-W02-I2 interface on **2026-11-27**, following independent design review **PASS** in `DR-W02-I2-P-R4-INDEPENDENT-REVIEW.md`. This section consolidates the original I2 proposal Part B and amendments R1–R4 into the authoritative I2 interface. It is sufficient with the existing specification and repository policies for a fresh implementation assignment; historical proposals are not required execution context.
+The owner ratified the complete original DR-W02-I2 interface on **2026-11-27**, following independent design review **PASS** in `DR-W02-I2-P-R4-INDEPENDENT-REVIEW.md`, and explicitly ratified R5 on **2026-11-28** following independent design review **PASS, no new findings** in `DR-W02-I2-P-R5-INDEPENDENT-REVIEW.md`. The explicit DR-W02-I2-P-R5-C assignment authorizes this documentation-only consolidation. This Part C is the effective R1–R5 interface: a fresh implementation agent needs this canonical specification and applicable repository policies, not private historical proposals to reconstruct its normative requirements.
 
-R1 superseded conflicting or deferred original Part B §§4–7 details. R2 replaced only R1's universal bracket-opener restriction with two bounded literal forms and recognition/reference protections. R3 added only the bounded half-open seconds interval. R4 added only the bounded protocol-payload indentation exception. All unaffected requirements are preserved here. Historical evidence remains retained unchanged outside the repository.
+R1 superseded conflicting or deferred original Part B §§4–7 details. R2 replaced only R1's universal bracket-opener restriction with two bounded literal forms and recognition/reference protections. R3 added only the bounded half-open seconds interval. R4 added only the bounded protocol-payload indentation exception. R5 adds only bounded leading flat metadata, exact inline `<br>`, multiline inline code in established top-level ordinary paragraphs, certified single top-level ordered-item continuation fences, and frozen non-Markdown text line fragments, together with their evidence interpretations and fixtures. All unaffected requirements are preserved. No new literal/reference/protocol grammar, general Markdown/YAML/HTML engine or dependency is introduced.
 
-Final amendment: `DR-W02-I2-P-R4.md`, SHA-256 `3e1cae579e3e7e814139f915418d66b4c67cdeb6c0c8e0a2558c921a2313508f`. Final independent review SHA-256: `9d9d14b20baa7de373e9daa19f7fd91d60559057219bdc3e9914f0a8d0f52eda`. I2-P-F01, I2-P-F02 and I2-P-F03 are CLOSED at design level; no new findings or known blocking corrections remain.
+### Ratification and independent design-review provenance
 
-This is approved design, **unimplemented behavior**. Design PASS does not establish parser execution, exhaustive corpus/rendering compatibility, exact GitHub rendering equivalence, valid repository links/anchors or absence of implementation defects. The consolidation itself awaits independent consolidation review; author mechanical verification is not independent approval. Implementation requires a separate explicit pinned assignment with approved interfaces, allowed paths, checks and stopping conditions. No commit, push, merge, branch change, implementation or publication is authorized by this section. Independent implementation/source review, executed fixtures, the separate portability/cold-start exercise and owner acceptance remain required. D3-C-I2 remains paused and technically unaccepted.
+- Original R4 amendment: `DR-W02-I2-P-R4.md`, SHA-256 `3e1cae579e3e7e814139f915418d66b4c67cdeb6c0c8e0a2558c921a2313508f`; independent review SHA-256 `9d9d14b20baa7de373e9daa19f7fd91d60559057219bdc3e9914f0a8d0f52eda`. I2-P-F01, I2-P-F02 and I2-P-F03 remain CLOSED at design level.
+- Exact ratified R5 amendment: `DR-W02-I2-P-R5.md`, SHA-256 `ba311cdf21cd14680a2b68ef7ee5621b6b6229d90e52914c101f3aa8c8eb72bc`.
+- R5 independent review: `DR-W02-I2-P-R5-INDEPENDENT-REVIEW.md`, SHA-256 `c350fdb9d8f1468a92dc0e36ec47d5c5121be4b7922e0d8f2edb4f271bf64d55`; reviewer Codex, separate review session, **2026-11-28 — PASS, no new material design findings**. This is design review, not amended-parser execution or independent consolidation approval.
+- The owner explicitly ratified that exact R5 on 2026-11-28 and authorized only canonical documentation consolidation in the R5-C assignment. This records that supplied authority; it does not independently recreate prior review or owner sessions. Private review artifacts remain retained outside the public repository; the effective rules are consolidated here.
+
+### Findings, implementation and authorization boundaries
+
+**I2-A-F01 and I2-A-F02 remain independently CLOSED. I2-COMP-F01 remains OPEN.** R5 design approval does not close the compatibility finding. The preserved I2-A-R2 candidate is tree `3b8c263438efcca88708ec0e19d4937fd74b964c`, over `a01` HEAD `1505e267a96ec3221189ed5ca932ae36cab9507e`, HEAD tree `6eabade49d30ce09ca90ab23b82a78cc36810de1`; the published anchor is `84f29691fa2ceffa0c35c2b333c6d22421603d94`. The three existing verification-tool modifications are preserved candidate material. Compatibility implementation and actual complete candidate-wide verification remain pending; **I2-A technical acceptance is pending**. The pre-R5 R2 documentation verifier's limitations are not an amended implementation result.
+
+Design PASS does not establish parser execution, exhaustive corpus/rendering compatibility, exact GitHub rendering equivalence, valid repository links/anchors or absence of implementation defects. This consolidation itself awaits independent consolidation review. It grants no executable implementation, I2-B/test-inventory implementation, I3 or D3-C-I2 continuation, staging, documentation commit, push, merge, branch change or publication authority. Every later implementation requires its own explicit pinned assignment, allowed paths, checks and stopping gate. Independent implementation/source review, independent synthetic fixtures, the separate portability/cold-start exercise and owner acceptance remain required. D3-C-I2 remains paused and technically unaccepted. Anticipated 76 supported scans/removal of thirty compatibility blockers are design objectives, not executed results or forced PASS criteria.
+
+### Exact limited supersessions
+
+R5 replaces only these conflicting prior Part C requirements; its detailed effective rules appear in the sections below. All other requirements, including the inherited I1 guarantees, remain binding.
+
+| Prior requirement | Effective limited replacement |
+| --- | --- |
+| I2.4 referenced-Markdown-only anchor scope | Referenced Markdown heading anchors and supported non-Markdown text line fragments. |
+| I2.5 nested/list fences unsupported | Only complete certified single ordered-item continuation fences gain support; all other unsupported containers remain unsupported. |
+| I2.5 same-line-only code/apparent multiline spans BLOCKED | Only the established top-level ordinary-paragraph form gains multiline support; headings, labels, links and other contexts stay physical-line-only. |
+| I2.5 rejection of other angle-tag-like constructs | Only exact `<br>` in established inline prose/table context gains support. |
+| I2.5 indentation/nested-context/Setext restrictions | Only complete leading metadata and certified ordered fences receive their stated exclusions; no general indentation or heading exemption. |
+| I2.5 initial thematic-break interpretation | Exact physical-line-1 `---` is reserved for metadata; malformed reserved envelopes BLOCK. The precise former positive expectation and retained displaced-thematic coverage are specified below. |
+| I2.5 non-Markdown fragment prohibition and universal heading-set comparison | Use the bounded target dispatch/text-envelope/line grammar below; image/directory exclusions and Markdown anchor semantics remain. |
+| I2.9 referenced-fragment applicability/reasons | Same IDs/order/schema/reducer; include supported source-line fragments and exact deterministic reasons. |
+| I2.10 existing fixture expectations | Add all R5 fixtures; supersede only the explicitly named initial-thematic positive. Every F02 negative remains required. |
+
+### Original R1–R4 consolidation baseline (historical)
 
 Consolidation baseline: branch `a01`, approved local I1 HEAD `bfbee253ccac654b5d389671fe36fa1ff9963fba`, tree `04d5b3e17fb100425e970037fc80a38e79270758`, direct parent/published anchor `84f29691fa2ceffa0c35c2b333c6d22421603d94`. The owner approved I1 on 2026-11-27 following independent source review PASS, closure of I1 F01–F03 and 32 locally and independently passed tests. These are retained I1 observations, not new test execution or publication claims. The architect's live published-anchor reconfirmation on 2026-11-27 is complementary remote evidence. Earlier proposal/pending labels in the preserved specification prefix describe their historical checkpoints; this section records I2 ratification without changing existing canonical requirements.
 
@@ -577,7 +604,7 @@ Only `status --remote` contacts the network. Existing six I1 command contracts a
 | --- | --- |
 | Whitespace | Added lines in changed Markdown files, including new files |
 | Markdown links | All Markdown files in candidate |
-| Anchors | Referenced Markdown targets |
+| Anchors | Referenced Markdown heading anchors and supported non-Markdown text line fragments |
 | Target inclusion | Exact candidate tree |
 | External URL availability | NOT RUN |
 
@@ -587,19 +614,168 @@ Candidate-wide link checking detects invalidation of unchanged inbound links whe
 
 The goal is a conservative, useful verifier for repository documentation, not full CommonMark/GFM rendering. A supported construct has the exact semantics below. The bounded literal and protocol-payload rules in I2.6 apply with their stated precedence. Unrecognized potentially meaningful link/anchor syntax is BLOCKED; it cannot silently vanish from verification. Ordinary prose outside link/heading/code contexts need not be rendered. Candidate-wide scan includes every regular `.md` or `.markdown` path (ASCII case-insensitive extension); a Markdown symlink is BLOCKED, not followed. Read raw candidate blobs, strict UTF-8, reject NUL and invalid encoding. LF and CRLF delimit lines, but bare CR is unsupported. Line positions are 1-based physical lines and 1-based Unicode code-point columns. Empty regular Markdown files are valid.
 
+### Leading bounded flat metadata
+
+#### Metadata grammar
+
+Validate raw candidate Markdown bytes under I2.5 first. Let a physical-line payload exclude its LF or CRLF terminator, if present. Delimiters are payloads exactly `---`: three ASCII hyphens, no indentation or trailing whitespace. The opener must be the first physical line at byte zero, without a preceding BOM, blank line or other prefix. The closer is the first subsequent exact delimiter line; its final line terminator is optional.
+
+Between opener and closer require one or more fields, each occupying exactly one complete physical line:
+
+```text
+FIELD = KEY ": " VALUE
+KEY   = [A-Za-z_][A-Za-z0-9_-]*
+VALUE = [A-Za-z0-9_][A-Za-z0-9 _.,;()/+_'-]*
+```
+
+These are ASCII classes; `": "` is one colon followed by exactly one ASCII space. VALUE's first character is not whitespace; its remaining alphabet includes ASCII space and the displayed punctuation, with hyphen literal. Keys are unique by exact case-sensitive spelling; no case/Unicode normalization. Field order is unrestricted. No blank lines, continuation lines, tabs, quoted values, nested/flow/block scalars, YAML directives, tags, anchors or aliases are recognized. No alternate `...` closer is recognized. This is a flat metadata subset, not YAML validation or value interpretation. **Explicit R5-A alphabet correction:** the actual description contains `project's`; the investigation's printed VALUE continuation alphabet omitted the literal apostrophe and therefore did not cover that actual value. R5 adds only that character to VALUE's continuation alphabet. An apostrophe cannot begin VALUE, does not delimit a quoted value, and has no escaping or quoting semantics. All other flat-field structure and exclusions are retained. This same-family correction was included in the independently reviewed and owner-ratified R5; no broader quoting semantics are introduced.
+
+#### Metadata precedence and failure
+
+An exact first-line delimiter reserves a metadata candidate before thematic-break, Setext, container, fence, inline or reference processing. Prove the complete grammar before exclusion. On success exclude only opener through closer from Markdown token/heading/reference interpretation, reset prior-paragraph/Setext state, then resume on the next original physical line. Original bytes and coordinates are unchanged; I2.7 whitespace still applies inside metadata.
+
+If fields are unsupported/malformed, a key repeats, no field exists or no exact closer exists, emit I2-DOC-SCAN BLOCKED at the opener with an explanatory reason. The heading inventory is incomplete and the document remainder is uncertain; do not fall back to ordinary thematic-break parsing or skip a guessed envelope. Continue independent safe checks/files. A nonexact or displaced opener receives no metadata exemption and is handled under existing Part C; metadata-like unsupported syntax must not be silently skipped.
+
+**Explicit behavior supersession:** a document consisting of initial `---`, or initial `---` followed by ordinary body content instead of valid flat metadata, could previously have a supported thematic break; it now BLOCKS. In `CompleteContainerCorrections.test_F02_R2_supported_neighboring_contexts_remain_supported`, the exact positive subcase `---\n  # Visible\n[ok](#visible)\n` must consequently have BLOCKED expectation under ratified R5. Preserve its coverage as the reservation regression; use a preceding blank line to retain the separate ordinary-thematic-break positive case. This supersedes that positive only, not any F02 negative or guarantee. No I1 test body/identity is superseded.
+
+Corpus verification finds exactly one first-line exact delimiter among all 76 candidate Markdown paths: `.agents/skills/desktoproomie-verify/SKILL.md:1`, with valid unique fields on 2–3 and exact closer on 4. Thus this intentional reservation has no additional incompatible corpus instance at the pinned candidate.
+
 ### Contexts and tokenization
 
-Process physical lines in order. Recognize top-level fenced code before inline parsing: opener has 0–3 spaces, at least three identical backticks or tildes; optional info string after the run (backtick opener info cannot contain a backtick). Closer has 0–3 spaces, same marker, run at least opener length, then only spaces/tabs. Everything between, including fence lines, is excluded from link/heading parsing. Unclosed fence BLOCKED, with opening location. Fence-looking lines in nested blockquotes/list contexts that cannot be established as this top-level grammar are unsupported. Do not mistake inline backtick runs for fences. Inline code spans begin/end with maximal backtick runs of equal length on the same physical line; different-length runs are literal inside; unmatched runs or apparent multiline spans BLOCKED. For link labels and headings, a code span contributes its content as text; replace internal whitespace runs by one ASCII space and strip one leading/trailing space when both are present and content is not all spaces. No links inside code spans. Tildes outside fences are not code delimiters.
+Process physical lines in order after the leading-metadata recognition above. Recognize top-level fenced code before inline parsing: opener has 0–3 spaces, at least three identical backticks or tildes; optional info string after the run (backtick opener info cannot contain a backtick). Closer has 0–3 spaces, same marker, run at least opener length, then only spaces/tabs. Everything between, including fence lines, is excluded from link/heading parsing. Unclosed fence BLOCKED, with opening location. Fence-looking lines in nested blockquotes/list contexts that cannot be established as this top-level grammar or the complete certified single ordered-item continuation-fence grammar below are unsupported. Do not mistake inline backtick runs for fences. Inline code spans begin/end with maximal backtick runs of equal length on the same physical line or within the established top-level ordinary-paragraph envelope specified below; different-length runs are literal inside. Unmatched runs or multiline spans outside that exact envelope are BLOCKED. The new envelope does not introduce multiline links, labels or headings. For link labels and headings, a code span contributes its content as text; replace internal whitespace runs by one ASCII space and strip one leading/trailing space when both are present and content is not all spaces. No links inside code spans. Tildes outside fences are not code delimiters.
 
-Outside code, a backslash escapes exactly one ASCII punctuation character (ASCII 0x21–0x2F, 0x3A–0x40, 0x5B–0x60, 0x7B–0x7E); escaped characters are literal, not syntax. Other backslashes are literal prose, but unsupported in destinations. Backslash escapes do not continue a link onto another line. A trailing backslash is ordinary prose outside a link. Unescaped link-significant tokens are processed left-to-right, consuming complete recognized constructs; nested link/image constructs are unsupported. A potential link opener `[` or `![` outside code must be a complete supported inline construct, one of the bounded literal forms under I2.6, or BLOCKED; unconsumed `]` outside code also BLOCKED unless escaped. Task-list markers `[ ]`, `[x]`, `[X]` immediately after a list marker plus space are recognized as non-link syntax. Reference-style links/definitions (including shortcuts), multiline links, link-containing HTML, explicit HTML anchors, comments and raw HTML blocks are unsupported, not skipped. Recognize `<http://...>` / `<https://...>` as external autolinks only (no whitespace, angle brackets inside or newline); other angle-tag-like constructs, including HTML comments/declarations, are BLOCKED. A bare HTTP(S) URL in prose is not an inline Markdown link under this contract; external fetching is never performed. Plain comparisons such as `a < b` are not HTML. Angle constructs starting with `<` immediately followed by ASCII letter, `/`, `!`, or `?`, or any URI/email-autolink-looking construct, must be recognized or BLOCKED. Unrecognized constructs that might alter interpretation of later lines (HTML blocks, nested/unclosed code contexts) make affected remainder uncertain and must mark affected checks BLOCKED, rather than invent definitive missing links/anchors. Continue independent safe checks/files. No interpreting link-like content in unsupported contexts as verified.
+Outside code, a backslash escapes exactly one ASCII punctuation character (ASCII 0x21–0x2F, 0x3A–0x40, 0x5B–0x60, 0x7B–0x7E); escaped characters are literal, not syntax. Other backslashes are literal prose, but unsupported in destinations. Backslash escapes do not continue a link onto another line. A trailing backslash is ordinary prose outside a link. Unescaped link-significant tokens are processed left-to-right, consuming complete recognized constructs; nested link/image constructs are unsupported. A potential link opener `[` or `![` outside code must be a complete supported inline construct, one of the bounded literal forms under I2.6, or BLOCKED; unconsumed `]` outside code also BLOCKED unless escaped. Task-list markers `[ ]`, `[x]`, `[X]` immediately after a list marker plus space are recognized as non-link syntax. Reference-style links/definitions (including shortcuts), multiline links, link-containing HTML, explicit HTML anchors, comments and raw HTML blocks are unsupported, not skipped. Recognize `<http://...>` / `<https://...>` as external autolinks only (no whitespace, angle brackets inside or newline); apart from the exact inline `<br>` rule below, other angle-tag-like constructs, including HTML comments/declarations, are BLOCKED. A bare HTTP(S) URL in prose is not an inline Markdown link under this contract; external fetching is never performed. Plain comparisons such as `a < b` are not HTML. Angle constructs starting with `<` immediately followed by ASCII letter, `/`, `!`, or `?`, or any URI/email-autolink-looking construct, must be recognized or BLOCKED. Unrecognized constructs that might alter interpretation of later lines (HTML blocks, nested/unclosed code contexts) make affected remainder uncertain and must mark affected checks BLOCKED, rather than invent definitive missing links/anchors. Continue independent safe checks/files. No interpreting link-like content in unsupported contexts as verified.
 
-Allow ordinary paragraphs, table cells, list/blockquote prose with same-line links if context is unambiguous. Except for the complete protocol-payload spans defined in I2.6, indented lines (4+ spaces or leading tab) or nested-container code/heading syntax that could alter link/anchor interpretation are BLOCKED when they contain link/anchor/code/HTML-significant tokens. Do not treat an indented code example as a verified link, or skip a potentially genuine nested link. Unsupported heading contexts (Setext underline immediately after nonblank prose, headings in blockquotes/lists, indented heading-like lines) mark that document's heading inventory uncertain. The conservative rules can block valid Markdown; report actual incompatibilities, not waive them. Blank lines and plain thematic breaks do not create anchors. Treat a Setext-looking line as unsupported when preceded by nonblank text not itself a recognized heading, fence or thematic break. No special table/list rendering is claimed.
+Allow ordinary paragraphs, table cells, list/blockquote prose with same-line links if context is unambiguous. Except for complete protocol-payload spans defined in I2.6 and complete certified ordered-fence code spans defined below, indented lines (4+ spaces or leading tab) or nested-container code/heading syntax that could alter link/anchor interpretation are BLOCKED when they contain link/anchor/code/HTML-significant tokens. Do not treat an indented code example as a verified link, or skip a potentially genuine nested link. Unsupported heading contexts (Setext underline immediately after nonblank prose, headings in blockquotes/lists, indented heading-like lines) mark that document's heading inventory uncertain. The conservative rules can block valid Markdown; report actual incompatibilities, not waive them. Blank lines and plain thematic breaks do not create anchors; an exact physical-line-1 `---` is instead the reserved metadata candidate above. Outside a successfully recognized metadata envelope, treat a Setext-looking line as unsupported when preceded by nonblank text not itself a recognized heading, fence or thematic break. No special table/list rendering is claimed.
+
+### Exact inline HTML break
+
+A break token is exactly the four ASCII characters `<br>`. It is eligible only in a physical line already established under I2.5 as unambiguous ordinary inline prose or table content, including otherwise-supported list/blockquote prose. The token must be outside code/metadata/fences, headings, link/image labels, destinations and reference syntax, and outside unsupported or uncertain contexts.
+
+Precisely, at least one earlier non-whitespace inline content unit on that same physical line must already have been consumed in its ordinary prose/table region. Ordinary characters other than ASCII space/tab and table separator `|`, an escape, or a complete supported inline code/link/image unit can establish that content. Indentation, container markers and table separators alone cannot establish it. A token at the first inline-content position, including a standalone/tag-only line, does not qualify; generic HTML-block/angle restrictions apply. Eligibility does not certify a surrounding table/container that was otherwise unsupported.
+
+At an eligible position recognize `<br>` before generic angle-tag rejection. Consume only its four original characters, then resume at the next physical column. Do not delete it from a concatenated input, join tokens across it, continue a link across a line or use it to rescue a failed construct. `[a]<br>(target)` remains an unsupported incomplete link; `[a](target)<br>[b](missing)` retains both link checks.
+
+Escapes/code exclusion retain precedence; supported autolinks retain their existing semantics. Unsupported reference definitions/references remain BLOCKED irrespective of nearby breaks. `<BR>`, `<br/>`, `<br />`, attributes, closing tags, comments, entities and arbitrary HTML receive no new support. A literal HTML break in a heading or label remains BLOCKED. Destination parsing is unchanged: a `<br>`-shaped angle destination is an angle destination containing the path token `br`, not a break; forbidden angle content in bare destinations remains forbidden. Unsupported HTML keeps its existing uncertainty propagation.
+
+### Multiline code in established top-level ordinary paragraphs
+
+#### Deterministic lexical paragraph envelope
+
+This envelope is only for the added multiline-code capability; it does not replace existing same-line parsing or add table/list rendering. A new envelope starts at a known top-level position: file start, after a recognized metadata/fenced block, heading/thematic break, or a blank separator followed by an ordinary top-level line. Inherited unsupported/ambiguous container state cannot establish such a start. When leaving list/quote prose after a blank, require an unindented ordinary line to establish top-level paragraph ownership for this addition.
+
+A blank line has an empty payload or only ASCII spaces/tabs. A candidate ordinary line is nonblank, has zero to three initial ASCII spaces and no tab in that indentation, and is not any stopping boundary below. It may contain existing supported same-line inline constructs. An envelope consists of consecutive such lines, stopping before the first nonmember or EOF. No unrelated paragraphs are joined.
+
+Stopping boundaries are determined from original physical line payloads before prospective multiline-code masking. They apply even if the line could contain a matching closer:
+
+- A blank line; leading tab or four or more initial spaces.
+- A top-level ATX-looking heading (one to six `#`, followed by ASCII space/tab or end), a Setext-looking line (only `=+` or `-+`, with permitted outer ASCII whitespace), or an existing thematic-break form.
+- A fence opener under existing top-level grammar: marker run at least three; backtick info must contain no backtick. A same-line inline backtick run disqualified as a fence by that info rule retains existing inline behavior.
+- A list/quote/container-looking start after up to three spaces: `>`, or a bullet/decimal-dot/decimal-right-parenthesis marker followed by horizontal whitespace or end, including marker-only, repeated/mixed and overlong decimal forms. Detection of unsupported containers has no newly introduced depth limit.
+- Any raw ASCII pipe `|` anywhere on the line. This deliberately excludes potential table rows/separators from the new capability, including ambiguous pipe-containing ordinary text; it does not alter existing same-line table/code support.
+- At the first nonindent position, an angle construct satisfying I2.5's HTML/URI/email-looking test, except an existing supported HTTP(S) autolink. Generic HTML/unsupported-context rules still apply.
+- Any pre-existing unsupported/uncertain block/context boundary.
+
+An apparent reference definition such as `[id]: destination` is **not by itself a stopping boundary**. If encountered within a prospective span on an otherwise member line, it can become excluded code only when a valid closer is proved within this same envelope. Outside a proven code span it remains subject to the document-wide unsupported-reference protection. Thus a definition-looking line does not prematurely end code, and a failed code attempt cannot hide a definition or authorize a literal fallback.
+
+#### Delimiters, shared decisions and failure
+
+Use existing left-to-right token/escape/construct precedence. A new multiline opener can occur only in ordinary paragraph content outside any supported or apparent link/image/reference label or destination. Existing physical-line-only recognition of those constructs wins; a failed apparent construct cannot borrow a later code closer. Same-line code remains supported in all existing contexts.
+
+A code delimiter is an entire maximal backtick run. Outside code, existing backslash-escape behavior applies. Inside code backslashes do not escape backticks. Match the first subsequent entire maximal run of equal length within the established envelope; different-length runs are literal content. If there is no same-line closer, look ahead only across member lines. Check each continuation line's boundary eligibility before using any token on it, including a possible closer. Fences/block-like starts are not swallowed as code merely because a closer occurs later on that line.
+
+On a complete match, exclude exactly opener through closer, including intervening physical line endings, from link/HTML/reference interpretation. Convert each internal physical line ending to one ASCII space. Replace each maximal run of characters satisfying Python `str.isspace()` with one ASCII space; then strip exactly one leading and one trailing ASCII space if both are present and the content is not all spaces, preserving I2.5's code normalization. This does not create multiline headings or labels. Resume immediately after the actual closer with original 1-based physical line/Unicode column positions; never scan a normalized concatenation for new surrounding links.
+
+All context, heading/link, literal-protection and reference-definition passes must derive and consume the **same proven exclusion intervals**. No raw line-local reference pre-scan may independently interpret a definition inside a proved multiline span. Conversely, masking must not extend into an apparent multiline link/label or erase an unsupported definition outside a matched span. Determine the shared context/code decisions before applying document-wide reference protection and before granting I2.6 literal exemptions; no speculative match grants PASS.
+
+If an opener cannot be closed before a boundary/EOF, emit I2-DOC-SCAN BLOCKED at the opener, mark the heading inventory incomplete and the remainder from that opener uncertain. Do not treat content after the failed opener as definitive verified links/headings or search across the boundary for recovery. Independent prior checks/files remain available. Multiline code in headings, labels/destinations, tables, lists/quotes and indented or ambiguous contexts remains BLOCKED. Multiline links/labels are not introduced.
+
+### Single top-level ordered-item continuation fences
+
+#### Ordered-item ownership
+
+Only this form can certify the new fence context:
+
+```text
+HEADER = N ". " BODY
+N      = [1-9][0-9]{0,8}
+W      = number of ASCII digits in N + 2
+```
+
+HEADER starts at physical column 1. The separator is exactly one ASCII space; BODY begins with a non-space/non-tab character and is nonempty. BODY must not start another container marker, heading or fence opener under the existing lexical tests. Its ordinary inline contents are still checked under Part C. No marker-only item, tab separator, `)` ordered marker, bullet, quote, nested/repeated/mixed prefix or other container is newly supported.
+
+Ownership can start at file/top-level block start or at a blank-separated unindented header; within an already certified item a valid column-1 header starts a sibling even without a blank. An inherited unsupported container without such a provable boundary cannot be promoted to this form. Keep existing unsupported-container detection before any interpretation as a top-level fence; a prefix such as `1. > -` is not a certified header.
+
+While an item is certified:
+
+- Blank physical lines retain the owner and set a blank-separator flag. They do not make an indented fence top-level.
+- Ordinary nonblank continuation prose at exactly W leading ASCII spaces retains the owner. Existing prose/indentation checks still apply; there is no new prose indentation exemption. A nested marker/heading or unsupported context cannot be treated as ordinary continuation.
+- A valid column-1 sibling starts a fresh certified item with its own W and clears the blank flag.
+- A nonindented top-level heading, thematic break or fence ends ownership under existing boundary semantics, including without a blank; preserve existing top-level positives.
+- Other nonindented ordinary text after a blank ends ownership and may establish top-level prose. Without a blank it is a lazy/ambiguous continuation: certification is lost, and a subsequent indented fence remains unsupported until a separately proved top-level boundary.
+- Other nonblank indentation or an unsupported container transition loses certification. A blank alone cannot clear an inherited ambiguous owner and authorize a later indented fence. A new unindented block after a blank or a definite existing top-level block boundary may establish a fresh context; never recover through a guessed fence closer.
+
+#### Ordered-fence recognition and payload
+
+A new fence opener must be on a continuation line at **exactly W leading ASCII spaces**, while ownership is certified and at least one blank physical line separates it from the preceding nonblank item content. There are no extra zero-to-three spaces relative to this margin. Use existing opener rules: at least three identical backticks or tildes; optional info; backtick info contains no backtick. Lines disqualified as fence openers by the info rule retain existing same-line inline treatment and gain no fence exemption.
+
+The closer must have exactly W initial ASCII spaces, the same marker with run length at least the opener length, and only ASCII spaces/tabs afterward. A physical payload line is permitted if blank as defined under Multiline code in established top-level ordinary paragraphs, or if its first W characters are ASCII spaces; remaining payload, including tabs after that margin, is literal code. Tabs cannot substitute for required margin spaces. A same-marker closer-shaped line of adequate length with a different space margin is unsupported, not an implicit container exit. Shorter/different-marker runs with valid payload indentation are literal code; they do not close the block.
+
+Prove the complete block and its indentation/closer before granting exclusion. Exclude only the certified opener, payload and closer from Markdown link/heading/reference parsing. Payload may contain apparent containers, headings, references or links as literal code. After closer, resume at the next original line with the same certified item, clearing the blank flag; another continuation fence needs a new blank separator. No metadata or inline interpretation runs inside the block. Whitespace still examines original lines.
+
+A dedented nonblank payload, wrong-margin adequate closer, missing closer or uncertain owner yields I2-DOC-SCAN BLOCKED at the opener (or at the unsupported fence when ownership was never certified), incomplete heading inventory and uncertain remainder. Do not parse an apparent suffix/closer as top-level recovery. Every existing F02 negative expectation remains BLOCKED: inherited bullet/quote fences/headings, marker-only cases, lazy continuations, repeated/mixed prefixes at arbitrary depth, and independent FAIL retention. Genuine top-level fences and existing same-line inline-run examples remain supported.
+
+#### Ordered-fence historical margins
+
+All three OPENBOX examples have a one-digit N, so W = 1 + 2 = **3 ASCII spaces**, with marker column 4, not a guessed generic 0–3-space top-level fence:
+
+| Header | Blank before opener | Opener / closer | Nonblank payload margin |
+| --- | --- | --- | --- |
+| `docs/host/OPENBOX.md:39`, `1. ` | 40 | 41 / 47 | Exactly three spaces on 42–46 |
+| `docs/host/OPENBOX.md:51`, `2. ` | 52 | 53 / 58 | Exactly three spaces on 54–57 |
+| `docs/host/OPENBOX.md:62`, `3. ` | 63 | 64 / 70 | Exactly three spaces on 65–69 |
+
+All delimiters are three backticks; opener info is `text`; closer tails are empty. The three-space prose continuations and blank-separated sibling transitions also fit the ownership rules.
 
 ### Inline links and destinations
 
 Supported syntax is `[label](destination)` or `![label](destination)` on one line, no whitespace between `]` and `(`. Label may be empty for images only; nonempty otherwise. It may contain escaped punctuation, ordinary text, inline code, and paired simple emphasis `*text*`, `**text**`, `_text_`, `__text__`, `~~text~~` (nonempty, no nesting; underscores inside alphanumeric words literal). For link resolution label styling is immaterial; unescaped nested square brackets and nested links/images BLOCKED. Destination is either a nonempty bare token excluding whitespace, unescaped parentheses, angle brackets, quotes and backslash, or a nonempty `<...>` token excluding angle brackets, CR/LF and control characters. Angle destination may contain spaces. No unescaped balanced parentheses in bare destinations, no backslash escapes in destinations (use percent encoding), no optional title, no leading/trailing syntactic whitespace inside outer parentheses, no multi-line destination. Report unsupported alternatives, not partial destination success. Link/image label formatting that cannot be safely recognized is BLOCKED. HTML entities in destinations and heading/label text (named or numeric entity-looking sequences) are unsupported; no implicit entity decoding. Bare `&` not starting an entity-like sequence is literal.
 
-HTTP/HTTPS destinations with valid scheme spelling (case insensitive), nonempty authority and no controls/whitespace are classified external, NOT RUN for availability; do not resolve or fetch. Other schemes, protocol-relative `//`, absolute filesystem/repository-root `/`, query-bearing relative destinations and empty destinations are BLOCKED. Fragment-only `#fragment` resolves to source Markdown; a lone `#` or empty fragment is BLOCKED. Split a relative destination on the first literal `#` before decoding; a second literal `#`, any literal `?` in a relative destination, invalid percent triplet, or raw backslash is BLOCKED. Percent-decode path and fragment exactly once as strict UTF-8, never `+` as space. Reject decoded NUL/control, backslash, slash encoded as `%2F`, encoded `?`/`#`, and residual `%` (prevents double-decoding ambiguity); reject encoded dot-segments (`%2e` forms producing `.` or `..`). Literal `.` and `..` segments are allowed, provided traversal stays within candidate root. Empty interior path segments BLOCKED. Encoded spaces and Unicode are supported; exact case-sensitive paths, no Unicode normalization. A trailing slash denotes directory and cannot refer to a regular file. Resolve segment by segment against candidate tree and implicit directory prefixes, never filesystem. Root escape BLOCKED. Encountering any symlink path or symlink ancestor BLOCKED before processing further traversal. Missing path/prefix FAIL; a file used as ancestor FAIL. A directory with no fragment may resolve (including candidate root if reached by valid relative traversal); fragments on directories/non-Markdown files, or on image destinations, BLOCKED. No fragment means target inclusion only; no requirement to infer README landing pages. Exact decoded fragment compared to supported target anchor set, case-sensitive. Missing anchor FAIL only when target heading inventory is complete; otherwise BLOCKED. Locally present but absent from snapshot never counts as present.
+HTTP/HTTPS destinations with valid scheme spelling (case insensitive), nonempty authority and no controls/whitespace are classified external, NOT RUN for availability; do not resolve or fetch. Other schemes, protocol-relative `//`, absolute filesystem/repository-root `/`, query-bearing relative destinations and empty destinations are BLOCKED. Fragment-only `#fragment` resolves to source Markdown; a lone `#` or empty fragment is BLOCKED. Split a relative destination on the first literal `#` before decoding; a second literal `#`, any literal `?` in a relative destination, invalid percent triplet, or raw backslash is BLOCKED. Percent-decode path and fragment exactly once as strict UTF-8, never `+` as space. Reject decoded NUL/control, backslash, slash encoded as `%2F`, encoded `?`/`#`, and residual `%` (prevents double-decoding ambiguity); reject encoded dot-segments (`%2e` forms producing `.` or `..`). Literal `.` and `..` segments are allowed, provided traversal stays within candidate root. Empty interior path segments BLOCKED. Encoded spaces and Unicode are supported; exact case-sensitive paths, no Unicode normalization. A trailing slash denotes directory and cannot refer to a regular file. Resolve segment by segment against candidate tree and implicit directory prefixes, never filesystem. Root escape BLOCKED. Encountering any symlink path or symlink ancestor BLOCKED before processing further traversal. Missing path/prefix FAIL; a file used as ancestor FAIL. A directory with no fragment may resolve (including candidate root if reached by valid relative traversal); fragments on directories or on image destinations remain BLOCKED. Ordinary links to regular non-Markdown blobs may use only the bounded text-envelope/source-line rules below. No fragment means target inclusion only; no requirement to infer README landing pages. For Markdown targets, compare the exact decoded fragment to the supported target anchor set, case-sensitive. Missing Markdown anchor is FAIL only when target heading inventory is complete; otherwise BLOCKED. Non-Markdown target dispatch and source-line outcomes follow the rules below. Locally present but absent from snapshot never counts as present.
+
+### Non-Markdown text line fragments
+
+#### Source target dispatch and text envelope
+
+Retain I2.5 destination recognition, external classification, once-only decoding and exact candidate-tree path traversal in their existing order. Resolve inclusion before dependent fragment semantics, subject to those decoding/path preconditions. Do not open the live filesystem target.
+
+For a destination with a nonempty decoded fragment:
+
+1. HTTP(S) remains external NOT RUN with anchor NOT APPLICABLE; no source-line interpretation/fetch.
+2. Images and directories remain BLOCKED for fragments. Symlink leaves/ancestors and unsupported representations retain inherited no-follow/I1 restrictions.
+3. Markdown targets, identified by the existing ASCII-case-insensitive `.md`/`.markdown` suffix rule, use existing heading inventory, exact fragment comparison and uncertainty rules. An L-shaped fragment does not bypass Markdown dispatch.
+4. An ordinary `link` to a regular non-Markdown blob, mode 100644 or 100755, may use the source-line grammar below. Other target forms receive no extension.
+
+The entire validated frozen target blob must decode as strict UTF-8, contain no NUL, and contain no bare CR (each CR must be immediately followed by LF). LF and CRLF may coexist. No extension allowlist, language parser or execution is needed. This is a **supported byte/text envelope**, not a general binary detector: some non-source data can satisfy it, and some textual formats can fall outside it. No claim about source-language validity or semantic citation accuracy follows. A no-fragment link still requires only existing target inclusion; do not impose this envelope on unrelated targets.
+
+#### Source fragment grammar and validation
+
+Match the complete once-decoded fragment, case-sensitive and ASCII:
+
+```text
+POS      = [1-9][0-9]*
+FRAGMENT = "L" POS | "L" POS "-L" POS
+```
+
+There is no leading zero, sign, whitespace, column suffix, alternate case, extra delimiter or implicit endpoint. `L1` means inclusive first=last=1; `L1-L1` is valid. `L0`, `L01`, `l1`, `L1-2`, `L1-`, `L-1`, `L+1`, `L1-L2-L3` and other nonmatches are unsupported BLOCKED, not definitive missing-anchor FAIL. Existing decoding rules precede this grammar: `%4C1` and `L1%2DL2` may decode to supported spellings; prohibited encoded separators, residual percent signs and double-decoding ambiguity remain BLOCKED.
+
+For a grammar match, validate the entire text envelope, then count original physical lines: empty bytes have count 0; each LF terminates one line (a preceding CR belongs to that same terminator); a nonempty unterminated final payload contributes one line; terminal LF adds no phantom line. Consecutive terminators represent actual empty lines. U+2028/U+2029 and other Unicode characters do not split physical lines. Examples: empty=0; `a`=1; `a\n`=1; `\n`=1; `a\n\n`=2.
+
+Require `1 <= first <= last <= total`. A reversed range is FAIL; otherwise an endpoint beyond total is FAIL. Target inclusion remains PASS for these definitive fragment failures. Validate reversal before out-of-range classification when both apply. A positive request against an empty supported blob is consequently out-of-range FAIL.
+
+No conversion of an arbitrarily long endpoint to an unbounded decimal integer is permitted. POS strings are canonical decimal, so compare their lengths then ASCII lexicographic order for reversal and comparison against the canonical decimal total. Only convert endpoints already proved within total if needed. No truncation, digit cap or interpreter conversion exception may turn a valid huge positive endpoint into BLOCKED or PASS. Preserve canonical strings in reasons without converting them.
+
+Malformed/unsupported fragment syntax or an unsupported text envelope is BLOCKED. Missing target remains target FAIL and dependent anchor BLOCKED when a fragment is required. Unavailable/corrupt snapshot/object identity remains under I1/I2 preconditions and cannot produce a line PASS. Live edits after freezing cannot affect results; a later frozen target shrink must invalidate unchanged inbound line references. No source anchor allocation or semantic/symbol validation is introduced.
 
 ### Headings and anchor allocation
 
@@ -795,11 +971,42 @@ The real STATUS link to `plans/DR-W01-SPECIFICATION.md#12-final-acceptance-and-d
 
 The complete effective grammar must support the historical numeric subscripts and single/multiline protocol arrays at `docs/DesktopRoomie-A00-M03.3-staged-implementation-roadmap.md:169–170` and `docs/DesktopRoomie-A00-M03.2-approved-implementation-plan.md:206, 212–213`; the exact formatted seconds intervals at `docs/A01-C1-C-B2-D2-C-ACCEPTANCE.md:117` and `experiments/gpu-worker/acceptance/README.md:253`; and the protocol request, response and ICCCM payloads at `docs/DesktopRoomie-A00-M03.2-approved-implementation-plan.md:226–232, 243–249, 402`, retaining surrounding context. These are source locations, not path exclusions.
 
-No historical documentation rewrite, path exclusion, broad literal exemption, general indented-code/arbitrary pseudocode parser, protocol implementation change or silent grammar expansion is authorized. Any additional material incompatibility or required grammar expansion must return as a concrete finding to the architect for independent review and owner ratification. The bounded rules add no expression evaluation, numerical range validation or protocol semantics.
+No historical documentation rewrite, path exclusion, broad literal exemption, general indented-code/arbitrary pseudocode parser, protocol implementation change or silent grammar expansion is authorized. Any additional material incompatibility or required grammar expansion must return as a concrete finding to the architect for independent review and owner ratification. The bounded literal, interval and protocol-payload rules add no expression evaluation, numerical range validation or protocol semantics. The separately ratified non-Markdown source-line rules in I2.5 perform only their specified line-order/bounds validation; they add no protocol or source-language semantics.
+
+### R5 compatibility corpus and limitations
+
+The R5-A existing-contract execution has 76 Markdown paths, 71 supported scans, 30 BLOCKED issues, 557 local links, 275 external links, 93 local fragments and 912 anchors. Identity/whitespace PASS; scan/targets/anchors BLOCKED; external NOT RUN. It checked 95 added lines with zero whitespace violations. These are retained **executed old-contract** results, not results for implemented R5.
+
+| Family | Actual source instances reviewed against final rules |
+| --- | --- |
+| Flat metadata | One envelope with two valid fields, skill file lines 1–4; only exact initial delimiter in all 76 files. |
+| Inline break | Twenty exact tokens: eighteen in `docs/A01-C1-C-B2-D3-A-ACCEPTANCE.md` lines 162–185, two in `experiments/desktop-probe/ACCEPTANCE.md:16`. Every token follows already established table content/code; none occurs in a heading/label/destination or as standalone HTML. |
+| Multiline code | One span, `experiments/gpu-worker/vulkan/README.md:205:21` through closer at `206:23`. Its top-level ordinary paragraph starts at 203; lines 203–211 are member lines and 212 is blank. The closer is on a member line, with no pipe/block/reference boundary conflict. |
+| Ordered fences | Three blocks with exact ownership/margins listed in I2.5 under Ordered-fence historical margins; sixty other fences retain top-level rules. |
+| Source fragments | Seven links in `docs/DesktopRoomie-A01-C1-B-implementation-plan.md` lines 36, 83–85: six range occurrences and one single-line occurrence, six distinct destinations/four regular text blobs. All satisfy grammar/envelope/bounds. |
+
+| Frozen target | Exact referenced fragments | Physical lines |
+| --- | --- | --- |
+| `experiments/desktop-probe/src/x11/window.rs` | `L243-L250` | 1503 |
+| `experiments/desktop-probe/src/lib.rs` | `L330-L358`, `L3-L8`, `L384` | 6794 |
+| `experiments/desktop-probe/src/x11/render.rs` | `L111-L130` | 896 |
+| `experiments/desktop-probe/src/geometry.rs` | `L5-L78` twice | 891 |
+
+All four are mode 100644, strict UTF-8, LF-only, no NUL/bare CR, with final LF. Complete occurrence positions and frozen blob identities are in the identified investigation evidence. No source file or historical documentation is rewritten.
+
+The original thirty blockers comprise five first scan restrictions, seven non-Markdown fragments and eighteen dependent incomplete-heading findings. Inventory found twenty breaks and three list fences because old first-error suppression obscures later instances. All eighteen dependent anchors exist under unchanged slug/collision allocation: one D3-A, one M01, sixteen OPENBOX. No existing dependent blocker should remain solely because of its originating syntax restriction after complete recognition.
+
+The OPENBOX suffix contains twenty newly visible links: nine local (six inclusion-only, three fragments) resolve in investigation probes, and eleven external remain NOT RUN. Complete lexical inventory is 566 local/286 external links, 96 local fragments and 931 ATX anchors. These are investigation inventories, not amended-verifier output or acceptance thresholds to force through exemptions.
+
+**Design objectives only:** 76 supported scans and removal of all thirty existing compatibility blockers. A later approved implementation must execute the complete candidate-wide scan and disclose actual results/newly exposed findings. The final-rule review found the R5-A scalar-alphabet omission explicitly corrected in I2.5 under Leading bounded flat metadata; without that correction the actual frontmatter would remain BLOCKED. No sixth material syntax/resolution family or residual incompatible construct was found after that ratified correction. Additional material incompatibility must return to architecture; no unlisted grammar expansion is authorized.
+
+Historical source citations can drift while staying in bounds: `lib.rs#L384`, labelled Owner fatal handling, now contains `Box::new(flush)`, and the Owner startup range refers to changed surrounding helper code. Line-existence PASS does not validate semantic labels or recover historical source revisions. This is a disclosed limitation, not an implementation obligation or authority to rewrite history. No general renderer equivalence, binary detection, language validation, live remote verification, new CI/native/portability result or technical acceptance is claimed.
 
 ### Added-line whitespace
 
 Compare regular Markdown blob content against the same path at baseline; new or previously nonregular paths use empty baseline. Deleted paths have no candidate-line whitespace check. Unchanged blob paths are skipped for whitespace, not for link scan. Use deterministic `difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)` over raw physical lines (line endings retained); inspect candidate lines in insert/replace opcodes, not equal or delete. Check trailing ASCII space/tab before line ending or EOF and ASCII space immediately before tab anywhere in leading indentation; LF and CRLF accepted, no Markdown-hard-break exemption. New files cover every line. Report added blank lines at EOF (line payload empty or only spaces/tabs), not the normal single final line terminator. This is a specified added-line check, not a claim of identical Git diff alignment; mandatory separate `git diff --check` obligations remain unchanged. Unsupported encodings/line endings BLOCKED, no auto repair.
+
+All R5 exclusions affect grammar interpretation only. I2.7 whitespace operates on original physical bytes/lines, including metadata, multiline code, list-fence delimiters and payload. Do not join/reflow lines for whitespace, alter diff alignment, or excuse newly added trailing whitespace/blank EOF. Coordinates remain original 1-based physical lines and Unicode columns.
 
 ## I2.8 Test inventory inputs and comparison
 
@@ -891,7 +1098,7 @@ Both new commands use the CLI in I2.3 and common I1 result envelope, strict I1 i
 | I2-DOC-SCAN | Complete candidate Markdown path coverage, supported grammar/encoding; BLOCKED on incomplete/unsupported scan |
 | I2-DOC-WHITESPACE | All applicable added Markdown lines; FAIL on violations |
 | I2-DOC-TARGETS | All supported local link/image target inclusion checks; FAIL on missing target |
-| I2-DOC-ANCHORS | Complete referenced fragment checks; FAIL on definitive missing anchor |
+| I2-DOC-ANCHORS | Complete referenced Markdown heading-anchor and supported non-Markdown text line-fragment checks; FAIL on definitive missing anchor or reversed/out-of-range source lines |
 | I2-DOC-EXTERNAL | Always NOT RUN (external availability disabled); record discovered external links |
 | I2-TEST-MATRIX | Valid non-vacuous independently supplied matrix; BLOCKED on invalid shape/cardinality, FAIL on removal of baseline target |
 | I2-TEST-BASELINE | Baseline inventory tree, structure, expected target/configuration coverage and empty/count policy |
@@ -929,6 +1136,26 @@ Use strict JSON objects with exactly the named fields, UTF-8 I1 jsonbytes and ex
 - `differences: [{configuration,target,name,lost,added}]` for nonzero differences of validated comparisons, exact multiplicities. `counts: {baseline_tests,candidate_tests,lost,added,compared_targets,expected_targets}`; baseline/candidate sums over validated targets, lost/added over validated comparisons, compared_targets counts rows with definitive counts/outcome PASS or FAIL, expected_targets counts union pairs. Partial aggregates are explicitly partial through complete=false; no global PASS from them. Matrix validation failure may leave zero counts/empty arrays but mandatory BLOCKED issue.
 
 Input-validation failures and partial execution: when output path is safe and I1 envelope can honestly be created, emit common result and command evidence with known fields, nulls/empty arrays plus reasons for unperformed categories. Never fabricate identity or write into unsafe directory. If output cannot safely be created, preserve I1 refusal behavior (exit 2 and diagnostic, no output promise). If a later exclusive write fails, exit 2; partial files are not a complete result. No overwrite or cleanup of pre-existing evidence. Missing/invalid required evidence or check IDs prevents PASS. Generate evidence/checks consistently from actual recorded items; required IDs invariant validated before final result write.
+
+### Source-line fragment evidence and exclusion integrity
+
+Preserve every I2.9 schema key/type/version, check ID/order, evidence path rule, exclusive-write behavior and reduction rule. `I2-DOC-ANCHORS` now covers both Markdown heading anchors and I2.5 non-Markdown text line fragments. Keep `kind=link`; destination is the original token, fragment its once-decoded string, and target the exact normalized candidate path. The validated candidate tree plus target path binds its blob/mode. No new fields or source-anchor records are added. `anchors` and `counts.anchors` remain Markdown allocations; `fragment_links` includes every recorded nonnull decoded local fragment under existing counting rules. Source-envelope failure is a fragment-resolution BLOCKED finding, not a new Markdown source-path scan category.
+
+For an included regular non-Markdown target processed by I2.5's non-Markdown text line-fragment rules, use these exact `links.reason` templates; placeholders have no angle delimiters, OID is full lowercase validated blob SHA-1, T is canonical decimal total, and A/B are original canonical endpoint strings (single-line A=B):
+
+```text
+Source lines: blob=OID; first=A; last=B; total=T; result=in-range
+Source lines: blob=OID; first=A; last=B; total=T; result=reversed
+Source lines: blob=OID; first=A; last=B; total=T; result=out-of-range
+Source lines: blob=OID; result=unsupported-fragment
+Source lines: blob=OID; result=unsupported-text; cause=invalid-utf8
+Source lines: blob=OID; result=unsupported-text; cause=nul
+Source lines: blob=OID; result=unsupported-text; cause=bare-cr
+```
+
+The first template means target/anchor PASS; reversed/out-of-range mean target PASS/anchor FAIL; unsupported templates mean target PASS/anchor BLOCKED. Apply grammar before envelope validation. For the envelope, strict UTF-8 failure precedes NUL, which precedes bare CR; select the first applicable cause. For valid text check reversal before out-of-range. Emit corresponding non-PASS issues under I2-DOC-ANCHORS with the same reason. Inherited earlier failures (identity/read/path/image/directory/Markdown) retain their existing applicable reasons and dependency outcomes, rather than fabricating source totals or success. No private absolute path or raw target source is included in these reasons.
+
+Unsupported/failed recognition cannot grant a partial exemption or fragment PASS. An uncertain Markdown heading inventory remains incomplete for the entire document under I2.5, including already allocated anchors. Keep independent safe checks/files and all definitive FAILs alongside BLOCKED. Do not infer zero applicability from partial scans. I2.9's BLOCKED-over-FAIL reduction, completeness and exit codes are unchanged; external NOT RUN remains deliberate. Newly exposed links and headings require real validation in full collision context.
 
 ### Reduction
 
@@ -1039,6 +1266,23 @@ Add fixtures for:
 - Existing escaped and excluded-code behavior.
 
 Cases outside the protocol-payload exception retain their classifications under the other rules above. Genuine links must be validated wherever supported by the effective grammar; unsupported link/reference contexts must not silently PASS.
+
+### R5 compatibility fixtures and later verification
+
+Fixtures below supplement all unaffected Part C requirements. Actual historical examples mean exact original source material from the pinned candidate, retaining their surrounding contexts and complete target/collision inventory where relevant; they are not path exemptions. Synthetic fixtures may use copied bytes in isolated stores, without changing repository history. Positive grammar assertions must not suppress independent link/whitespace failures.
+
+| Area | Required positives | Focused negative/boundary coverage |
+| --- | --- | --- |
+| Metadata | Exact real skill envelope/body, including the literal apostrophe in `project's`; unique generic keys; LF/CRLF and unterminated final closer; body link immediately after closer with original coordinates; duplicate headings; whitespace violations inside otherwise valid metadata still detected. | Exact initial `---` alone; zero fields, missing/indented/alternate closer, duplicate exact keys, two separator spaces, tabs, blank/continuation lines, non-ASCII/quoted/nested/flow/block/tag/alias values; BOM-prefixed apparent envelope is not excluded; later prose plus Setext stays BLOCKED. Preserve displaced ordinary thematic breaks and explicitly reclassify the named initial-thematic positive as BLOCKED. |
+| Break | All twenty real tokens; multiple per line; code/escaped forms retain existing behavior; valid and missing links before/after and after the final tag. | First-content/standalone tokens, only container/table separators before token, attributes, case/self-closing/closing variants, comments/anchors/entities, heading/label breaks; angle destination remains destination; malformed `[a]<br>(target)` never joins/falls back; references before/after still block. |
+| Multiline code | Exact Vulkan paragraph/span; LF/CRLF; maximal runs of varied lengths with differing interior lengths; fake links/inline HTML/reference-definition-looking continuation lines inside a proven span; real links/definitions before and after with original coordinates; matching closer at an otherwise ordinary line start. | No closer; closer only across blank/fence/heading/Setext/thematic/list/quote/indent/pipe/HTML boundary; block-like continuation containing a closer still stops; a three-plus-backtick closer line that is itself a valid fence boundary is not swallowed; multiline heading/label/destination/table/list/quote cases; opener in apparent malformed label; code failure cannot hide a reference or permit literal fallback; outside-span definitions retain document-wide protection. Every pass agrees on exclusion. |
+| Ordered fence | All three exact OPENBOX items, intervening prose and complete suffix; both markers, longer compatible closers, valid info rules, blank payloads, tabs only after required payload margin, sequential sibling W changes, item exit, adjacent real good/broken links/headings and code-fake links/definitions. | All existing F02 negatives unchanged; bullet/quote/nested/repeated/mixed/marker-only/overlong or zero/leading-zero marker forms, `)` marker, extra/tab separator, no blank before fence, margin too small/large, tabs before margin, lazy continuation, ambiguous inherited ownership, dedented payload, wrong-margin adequate closer, missing closer, short/different-marker runs alone never close. Unsupported suffix cannot restore complete inventory. |
+| Source lines | All seven real links; single/equal/inclusive ranges, first/last lines, empty interior lines, LF/CRLF mixtures, unterminated final line, Unicode separators, executable text, once-decoded spelling; Markdown L-shaped fragments still use heading inventory; external source URL stays NOT RUN. | `L0`, leading zero, lowercase/sign/column/partial/multiple delimiters, reversal/out-of-range/empty blob; endpoint strings beyond Python integer conversion limits give correct definitive bounds/reversal outcomes; invalid UTF-8/NUL/bare CR cause ordering; supported envelope does not assert binary detection; image/directory/symlink/ancestor escape, excluded/missing target, corrupt/unavailable frozen object; live edits after freeze cannot affect checks; later frozen-source shrink invalidates unchanged inbound links. |
+| Evidence/safety | Existing exact six docs IDs/order/schema v1; deterministic reason templates/outcomes; source lines do not inflate anchors; all original physical whitespace/coordinates; repeated execution deterministic; no input/index/worktree mutation. | Identity mismatch, output collision, missing required evidence/ID, invalid decoding, partial scan, mixed FAIL/BLOCKED in one/across categories, target FAIL/dependent anchor BLOCKED, no false N/A or partial-inventory fragment PASS. |
+
+Retain all existing I1 test identities and bodies, all closed F01 precedence/regression coverage, every existing F02 negative expectation, literal/reference/protocol protections and unaffected supported top-level/container-prose examples. The single explicitly superseded initial-thematic positive expectation changes only as I2.5 under Leading bounded flat metadata states. No finding is reopened or reclosed by fixture design.
+
+A later separately authorized implementation must execute applicable complete regression coverage, independent synthetic fixtures not supplied solely by the implementation author, full candidate-wide docs verification, scope/whitespace/nonmutation checks and required source review. Report new counts from real evidence, not this inventory as a substituted expectation. Any residual incompatibility returns to design. The independent portability gate, owner acceptance and exact publication/CI obligations remain separate.
 
 ### Exclusions and gates
 
