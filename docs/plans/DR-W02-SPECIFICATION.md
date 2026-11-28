@@ -532,6 +532,12 @@ The owner approved I2-A technical acceptance on 2026-11-28. The
 [I2-A acceptance closeout](#i2-a-acceptance-closeout) records the accepted
 implementation, finding dispositions, evidence and remaining gates.
 
+### Current I2-B disposition
+
+The owner approved DR-W02-I2-B-R1 technical acceptance on 2026-11-28.
+The [I2-B acceptance closeout](#i2-b-acceptance-closeout) records the accepted
+implementation, the closed finding and the evidence for the decision.
+
 ### Findings, implementation and authorization boundaries
 
 This historical record describes the R5 consolidation checkpoint before
@@ -1330,8 +1336,62 @@ The documentation closeout records acceptance of that exact implementation.
   `5b9ab7d448519f0944b99f66cfcd9de7374a153f`. Full repository reconstruction
   and the complete local regression suite were not independently rerun by ChatGPT.
 
+The following gate summary records the I2-A-F checkpoint.
+
 I2-B, recorded test-inventory comparison, is the next eligible checkpoint and
 requires a separately authorized pinned assignment. The mandatory
 [DR-W02 portability and cold-start exercise](#mandatory-portability-and-cold-start-exercise)
 remains pending without a waiver. Publication remains a separate gate.
 D3-C-I2 remains paused and technically unaccepted.
+
+# I2-B acceptance closeout
+
+**DR-W02-I2-B-R1 — TECHNICALLY ACCEPTED — OWNER APPROVED, 2026-11-28.**
+The owner explicitly approved the corrected implementation after independent
+correction review **PASS**. I2-B-F01 is **CLOSED**. The review reported zero
+new findings.
+
+| Identity | Exact value |
+| --- | --- |
+| Branch and base commit | `a01` at `c56cc82d5b3ac6265835512d2c1d9490bc1ef90d` |
+| Base tree | `0c9e234560b9b8a8cc17f5e451b4e467307f571b` |
+| Initial reviewed implementation tree | `d655bdb5f5f632031935df36bae1b6e95a144249` |
+| Accepted R1 implementation tree | `07983cf7139b89f82f192734798678327b0f22ca` |
+| Pre-closeout specification SHA-256 | `6413c0a3be04787b55b1df5d43f21394a76d69effeee52d7228331f7c8354ca9` |
+| Initial implementation patch SHA-256 | `1bb460e686f59c836e8667cc8894876c14a05870ae95e43f19a52d4b640b4387` |
+| Incremental R1 patch SHA-256 | `d7960644917a2264766591f81f3a08201c5c4b3ee62515dc4b1b86b514d113de` |
+
+The accepted changes are confined to [the verifier](../../tools/verification/verify.py)
+and [its regression tests](../../tools/verification/tests/test_verify.py). The
+initial patch is relative to the base tree. The R1 patch is relative to the
+initial reviewed implementation tree.
+
+- **I2-B-F01 correction.** The retained inventory validator now accepts a
+  `NOT APPLICABLE` issue only for execution of a listing-only configuration
+  with an exactly matching execution record. It rejects contradictory,
+  duplicate or unmatched applicability issues. The original counterexample,
+  reproduced locally through the real I1 helpers, returned PASS on the
+  initial implementation and BLOCKED on R1.
+- **Local implementation verification.** All 91 regression tests passed.
+  All 88 preceding test identities and bodies were preserved exactly,
+  including all 32 original I1 tests. All six I1 operations were preserved.
+  The frozen implementation scan supported 76 of 76 Markdown paths with
+  zero blockers or definitive failures. Deterministic evidence, reconstruction,
+  scope, whitespace and nonmutation checks passed.
+- **Independent ChatGPT review.** The initial implementation and focused R1
+  correction were reviewed, and the incremental patch identities were
+  verified. Reviewer-authored isolated fixtures confirmed valid ordinary,
+  listing-only and mixed configurations, rejection of contradictory
+  applicability evidence and retained mixed FAIL/BLOCKED reduction. The
+  experiments used extracted implementation functions with substitutes for
+  unchanged I1 helpers. Full repository reconstruction and complete regression
+  execution were verified locally. The independent experiments established the
+  outcomes of the isolated fixtures.
+
+The review disposition and approval above were supplied by the owner. The
+retained local I2-B and I2-B-R1 evidence supports the implementation verification.
+DR-W02-I2-B-F is the documentation closeout for the accepted R1 tree and
+proceeds to independent documentation review. Publication remains a separate
+gate. I3 requires separate authorization. The mandatory
+[DR-W02 portability and cold-start exercise](#mandatory-portability-and-cold-start-exercise)
+remains pending. D3-C-I2 remains paused and technically unaccepted.

@@ -1,5 +1,7 @@
 """Synthetic I1 contract tests. Independent Git index/tree and filesystem oracles."""
 import contextlib
+from copy import deepcopy
+import hashlib
 import importlib.util
 import io
 import json
@@ -1121,6 +1123,10 @@ class DocumentationCLI(unittest.TestCase):
         self.assertEqual(p.returncode, 0)
         self.assertIn(b'--snapshot', p.stdout)
         p = subprocess.run([sys.executable, '-B', str(SCRIPT), 'test-inventory', '--help'], capture_output=True)
+        self.assertEqual(p.returncode, 0)
+        for option in (b'--matrix', b'--baseline-inventory', b'--candidate-inventory'):
+            self.assertIn(option, p.stdout)
+        p = subprocess.run([sys.executable, '-B', str(SCRIPT), 'test-inventory'], capture_output=True)
         self.assertEqual(p.returncode, 2)
 
 
@@ -1686,6 +1692,405 @@ class R5CompatibilityCLI(unittest.TestCase):
             self.assertFalse(e["complete"])
             self.assertEqual(e["links"], [])
         self.assertEqual(before, self.filesystem())
+
+
+class TestInventoryCLI(unittest.TestCase):
+    setUp = Contract.setUp
+    tearDown = Contract.tearDown
+    git = Contract.git
+    save_assignment = Contract.save_assignment
+    output = Contract.output
+    run_cli = Contract.run_cli
+    freeze = Contract.freeze
+    oracle_tree = Contract.oracle_tree
+    filesystem = Contract.filesystem
+
+    ids = ["I2-IDENTITY", "I2-TEST-MATRIX", "I2-TEST-BASELINE", "I2-TEST-CANDIDATE",
+           "I2-TEST-LISTING", "I2-TEST-EXECUTION", "I2-TEST-PRESERVATION"]
+
+    @staticmethod
+    def target(ident, names):
+        return dict(id=ident, complete=True, count=len(names), tests=names)
+
+    def config(self, ident, targets, execution=True):
+        argv = ["synthetic-list", " exact argument "]
+        run_argv = ["synthetic-run"] if execution else None
+        definition = dict(id=ident, list_argv=argv, run_argv=run_argv,
+                          listing_only_reason=None if execution else " Listing-only fixture ")
+        for endpoint in ("baseline", "candidate"):
+            definition[endpoint + "_targets"] = [dict(id=k, empty_reason=None if names else "Intentional empty target")
+                                                 for k, names in targets.items()]
+        record = dict(id=ident, listing=dict(argv=argv, state="completed", exit_code=0),
+                      execution=dict(argv=run_argv, state="completed", exit_code=0) if execution else None,
+                      targets=[self.target(k, names) for k, names in targets.items()])
+        return definition, record
+
+    def inputs(self, *configs):
+        if not hasattr(self, "snapshot"):
+            (self.repo / "one").write_bytes(b"candidate\n")
+            self.snapshot, self.tree = self.freeze()
+            self.assertEqual(self.tree, self.oracle_tree())
+        pairs = [self.config(*x) for x in configs] or [self.config("default", {"suite": ["alpha", "beta"]})]
+        matrix, records = zip(*pairs)
+        self.paths = [self.root / name for name in ("matrix.json", "baseline.json", "candidate.json")]
+        return [dict(schema_version=1, configurations=deepcopy(list(matrix))),
+                dict(schema_version=1, tree=self.base_tree, configurations=deepcopy(list(records))),
+                dict(schema_version=1, tree=self.tree, configurations=deepcopy(list(records)))]
+
+    def invocation(self, tree=None, assignment_path=None):
+        return ("--repo", self.repo, "--assignment", assignment_path or self.ap,
+                "--snapshot", self.snapshot, "--tree", tree or self.tree,
+                "--matrix", self.paths[0], "--baseline-inventory", self.paths[1], "--candidate-inventory", self.paths[2])
+
+    def observe(self, values, expected=0, **kwargs):
+        for path, value in zip(self.paths, values):
+            path.write_bytes(value if isinstance(value, bytes) else json.dumps(value, ensure_ascii=True).encode())
+        out, result = self.run_cli("test-inventory", *self.invocation(), expected=expected, **kwargs)
+        evidence = json.loads((out / "test-inventory.json").read_bytes())
+        self.assertEqual([x["id"] for x in result["checks"]], self.ids)
+        self.assertTrue(all(x["evidence"] == ["test-inventory.json"] and x["reason"] for x in result["checks"]))
+        self.assertEqual(evidence["complete"], expected != 2)
+        self.assertEqual(evidence["inputs"], dict(zip(("matrix", "baseline_inventory", "candidate_inventory"),
+                                                    (hashlib.sha256(x.read_bytes()).hexdigest() for x in self.paths))))
+        return out, evidence, [x["outcome"] for x in result["checks"]]
+
+    def test_exact_schema_determinism_reordering_and_additions(self):
+        m, b, c = self.inputs(("é", {"z": ["雪"], "a": ["alpha", "é", "e\u0301"]}, True),
+                              ("A", {"q": ["alpha"]}, False))
+        c["configurations"].reverse()
+        c["configurations"][1]["targets"].reverse()
+        c["configurations"][1]["targets"][0]["tests"].reverse()
+        first, e, outcomes = self.observe((m, b, c), fresh=True)
+        second, _, _ = self.observe((m, b, c), fresh=True)
+        for name in ("result.json", "test-inventory.json"):
+            self.assertEqual((first / name).read_bytes(), (second / name).read_bytes())
+        self.assertEqual(outcomes, ["PASS"] * 7)
+        self.assertEqual(set(e), {"schema_version", "command", "mission", "baseline", "candidate_tree", "expected_tree",
+                                  "complete", "issues", "inputs", "configurations", "commands", "targets",
+                                  "comparisons", "differences", "counts"})
+        self.assertEqual(e["baseline"], {"commit": self.base, "tree": self.base_tree})
+        self.assertEqual(e["candidate_tree"], self.tree)
+        self.assertEqual([row["id"] for row in e["configurations"]], ["A", "é"])
+        self.assertEqual([(x["endpoint"], x["configuration"], x["kind"]) for x in e["commands"]],
+                         [(endpoint, config, kind) for endpoint in ("baseline", "candidate")
+                          for config in ("A", "é") for kind in ("listing", "execution")])
+        self.assertEqual(e["commands"][1], dict(endpoint="baseline", configuration="A", kind="execution",
+                                               argv=None, state=None, exit_code=None, outcome="NOT APPLICABLE",
+                                               reason=" Listing-only fixture "))
+        self.assertEqual(e["differences"], [])
+        self.assertEqual(e["counts"], dict(baseline_tests=5, candidate_tests=5, lost=0, added=0,
+                                           compared_targets=3, expected_targets=3))
+        m["configurations"][1]["candidate_targets"].append(dict(id="new", empty_reason=None))
+        c["configurations"][0]["targets"].append(self.target("new", ["extra", "extra"]))
+        _, e, _ = self.observe((m, b, c))
+        self.assertEqual(e["comparisons"][0]["baseline_count"], 0)
+        self.assertEqual(e["differences"], [dict(configuration="A", target="new", name="extra", lost=0, added=2)])
+
+    def test_equal_counts_qualification_exact_names_and_multiplicity(self):
+        m, b, c = self.inputs(("A", {"one": ["Name", "Name", "é"], "two": ["Name"]}, True),
+                              ("a", {"one": ["Name"]}, True))
+        c["configurations"][0]["targets"][0]["tests"] = ["Name", "name", "e\u0301"]
+        c["configurations"][0]["targets"][1] = self.target("two", ["Name", "Name"])
+        c["configurations"][1]["targets"][0] = self.target("one", ["Name", "é"])
+        _, e, outcomes = self.observe((m, b, c), expected=1)
+        self.assertEqual(outcomes, ["PASS"] * 6 + ["FAIL"])
+        self.assertEqual(e["differences"], [
+            dict(configuration="A", target="one", name="Name", lost=1, added=0),
+            dict(configuration="A", target="one", name="e\u0301", lost=0, added=1),
+            dict(configuration="A", target="one", name="name", lost=0, added=1),
+            dict(configuration="A", target="one", name="é", lost=1, added=0),
+            dict(configuration="A", target="two", name="Name", lost=0, added=1),
+            dict(configuration="a", target="one", name="é", lost=0, added=1)])
+        self.assertEqual((e["comparisons"][0]["baseline_count"], e["comparisons"][0]["candidate_count"]), (3, 3))
+
+    def test_empty_targets_entire_endpoints_and_removed_targets(self):
+        m, b, c = self.inputs(("default", {"empty": [], "suite": ["alpha"]}, True))
+        _, e, outcomes = self.observe((m, b, c))
+        self.assertEqual(outcomes, ["PASS"] * 7)
+        self.assertEqual(e["targets"][0]["count"], 0)
+        m["configurations"][0]["candidate_targets"].pop(0)
+        c["configurations"][0]["targets"].pop(0)
+        _, e, outcomes = self.observe((m, b, c), expected=1)
+        self.assertEqual(outcomes, ["PASS", "FAIL", "PASS", "PASS", "PASS", "PASS", "FAIL"])
+        self.assertEqual(e["comparisons"][0], dict(configuration="default", target="empty", baseline_count=0,
+                                                 candidate_count=0, lost_count=0, added_count=0,
+                                                 outcome="FAIL", reason="Baseline target removed"))
+        self.assertEqual(e["differences"], [])
+        self.assertEqual(len(e["targets"]), 3)
+        incomplete = deepcopy(b)
+        incomplete["configurations"][0]["targets"][0]["complete"] = False
+        _, e, outcomes = self.observe((m, incomplete, c), expected=2)
+        self.assertEqual(outcomes[1], "FAIL")
+        self.assertEqual(outcomes[-1], "BLOCKED")
+        self.assertIsNone(e["comparisons"][0]["candidate_count"])
+        m, b, c = self.inputs(("default", {"empty": [], "suite": ["alpha"]}, True))
+        m["configurations"][0]["candidate_targets"][0]["empty_reason"] = None
+        _, e, _ = self.observe((m, b, c), expected=2)
+        self.assertEqual(e["comparisons"][0]["candidate_count"], None)
+        m, b, c = self.inputs(("default", {"empty": []}, True))
+        _, e, outcomes = self.observe((m, b, c), expected=2)
+        self.assertEqual(outcomes[2:4], ["BLOCKED", "BLOCKED"])
+        self.assertEqual(e["counts"]["expected_targets"], 1)
+        self.assertEqual(e["counts"]["compared_targets"], 1)
+
+    def test_matrix_strict_types_fields_unique_and_applicability(self):
+        m, b, c = self.inputs()
+        for key, value in (("list_argv", []), ("list_argv", None), ("list_argv", "list"),
+                           ("list_argv", [""]), ("list_argv", ["\u0085command"]), ("list_argv", ["\ud800"]),
+                           ("list_argv", ["   "]), ("run_argv", []), ("run_argv", None),
+                           ("listing_only_reason", "incorrect"), ("baseline_targets", []), ("candidate_targets", []),
+                           ("id", " default"), ("id", 1), ("unexpected", None)):
+            with self.subTest(key=key, value=ascii(value)):
+                wrong = deepcopy(m)
+                wrong["configurations"][0][key] = value
+                _, e, outcomes = self.observe((wrong, b, c), expected=2)
+                self.assertEqual(outcomes, ["PASS"] + ["BLOCKED"] * 6)
+                self.assertEqual(e["commands"], [])
+        for wrong in (dict(schema_version=1, configurations=[]), dict(m, schema_version=True),
+                      dict(m, configurations=m["configurations"] * 2),
+                      b'{"schema_version":1,"schema_version":1,"configurations":[]}', b'\xff'):
+            with self.subTest(wrong=wrong):
+                _, e, _ = self.observe((wrong, b, c), expected=2)
+                self.assertEqual(e["configurations"], [])
+        for empty_reason in ("", " ", 2, "\udfff", "\n"):
+            wrong = deepcopy(m)
+            wrong["configurations"][0]["candidate_targets"][0]["empty_reason"] = empty_reason
+            self.observe((wrong, b, c), expected=2)
+        wrong = deepcopy(m)
+        wrong["configurations"][0]["baseline_targets"] *= 2
+        self.observe((wrong, b, c), expected=2)
+
+    def test_endpoint_schema_missing_duplicate_extra_and_partial_pairs(self):
+        m, b, c = self.inputs(("default", {"pair": ["keep"], "test": ["lost"]}, True),
+                              ("other", {"suite": ["old"]}, True))
+        c["configurations"][0]["targets"][1]["tests"] = ["new"]
+        for defect in ("missing", "duplicate", "extra", "invalid-shape"):
+            for level in ("configurations", "targets"):
+                with self.subTest(defect=defect, level=level):
+                    wrong = deepcopy(c)
+                    current = wrong if level == "configurations" else wrong["configurations"][1]
+                    exemplar = current[level][-1]
+                    if defect == "missing":
+                        current[level].pop()
+                    elif defect == "duplicate":
+                        current[level].append(exemplar)
+                    elif defect == "extra":
+                        current[level].append(dict(exemplar, id="extra"))
+                    else:
+                        current[level] = {}
+                    _, e, outcomes = self.observe((m, b, wrong), expected=2)
+                    self.assertEqual(outcomes[3], "BLOCKED")
+                    self.assertEqual(outcomes[-1], "BLOCKED")
+                    if (defect, level) != ("invalid-shape", "configurations"):
+                        self.assertEqual(e["counts"]["lost"], 1)
+                    self.assertIsNone(next((row["candidate_count"] for row in e["comparisons"]
+                                            if row["outcome"] == "BLOCKED"), None))
+        for wrong in (dict(c, tree=self.base_tree), dict(c, tree=self.tree[:8]), dict(c, schema_version=True),
+                      dict(c, unknown=True), b'{"tree":', b'{"outer":{"unknown":1,"unknown":2}}'):
+            _, e, _ = self.observe((m, b, wrong), expected=2)
+            self.assertTrue(all(row["argv"] is None for row in e["commands"] if row["endpoint"] == "candidate"))
+        for field, invalid in (("complete", False), ("complete", 1), ("count", -1), ("count", True), ("count", 2),
+                               ("count", 1.0), ("tests", "new"), ("tests", [1]), ("tests", ["new "]),
+                               ("tests", ["\ud800"]), ("tests", ["\x00"]), ("tests", ["\u0081"]),
+                               ("tests", [""]), ("tests", []), ("unknown", 1)):
+            with self.subTest(field=field, invalid=ascii(invalid)):
+                wrong = deepcopy(c)
+                wrong["configurations"][0]["targets"][1][field] = invalid
+                _, e, _ = self.observe((m, b, wrong), expected=2)
+                self.assertEqual(e["comparisons"][1]["outcome"], "BLOCKED")
+                self.assertIsNone(e["comparisons"][1]["added_count"])
+                self.assertEqual(e["counts"]["compared_targets"], 2)
+
+    def test_command_classification_and_mixed_precedence(self):
+        m, b, c = self.inputs(("default", {"suite": ["old"]}, True), ("other", {"suite": ["stay"]}, True))
+        b["configurations"][0]["listing"]["exit_code"] = -9
+        c["configurations"][0]["listing"].update(state="not_run", exit_code=None)
+        b["configurations"][1]["execution"]["exit_code"] = 17
+        c["configurations"][1]["execution"].update(state="unavailable", exit_code=None)
+        _, e, outcomes = self.observe((m, b, c), expected=2)
+        self.assertEqual(outcomes, ["PASS", "PASS"] + ["BLOCKED"] * 5)
+        self.assertEqual([x["outcome"] for x in e["commands"]],
+                         ["FAIL", "PASS", "PASS", "FAIL", "NOT RUN", "PASS", "PASS", "BLOCKED"])
+        self.assertFalse(e["targets"][0]["complete"])
+        self.assertEqual(e["targets"][0]["count"], 1)
+        self.assertIsNone(e["comparisons"][0]["baseline_count"])
+        self.assertEqual(e["comparisons"][1]["outcome"], "PASS")
+        for cid, recorded in (("I2-TEST-LISTING", {"FAIL", "NOT RUN"}),
+                              ("I2-TEST-EXECUTION", {"FAIL", "BLOCKED"})):
+            self.assertEqual({x["outcome"] for x in e["issues"] if x["check_id"] == cid}, recorded)
+            result = json.loads((self.root / ("out-" + str(self.serial)) / "result.json").read_bytes())
+            self.assertEqual(next(x["reason"] for x in result["checks"] if x["id"] == cid),
+                             "1 blocked/unperformed and 1 failed items")
+        m, b, c = self.inputs()
+        b["configurations"][0]["listing"]["exit_code"] = 3
+        _, e, outcomes = self.observe((m, b, c), expected=2)
+        self.assertEqual(outcomes[4], "FAIL")
+        self.assertEqual(e["counts"]["compared_targets"], 0)
+        m, b, c = self.inputs()
+        b["configurations"][0]["execution"]["exit_code"] = -3
+        _, e, outcomes = self.observe((m, b, c), expected=1)
+        self.assertEqual(outcomes, ["PASS"] * 5 + ["FAIL", "PASS"])
+        self.assertEqual(e["counts"]["compared_targets"], 1)
+        c["configurations"][0]["targets"] = []
+        _, e, outcomes = self.observe((m, b, c), expected=2)
+        self.assertEqual(outcomes[5], "FAIL")
+        self.assertEqual(outcomes[-1], "BLOCKED")
+
+    def test_invalid_commands_and_explicit_listing_only(self):
+        m, b, c = self.inputs()
+        for field, value in (("argv", ["different"]), ("argv", None), ("argv", []), ("exit_code", True),
+                             ("exit_code", None), ("exit_code", 0.0), ("state", "Completed"),
+                             ("state", "not_run"), ("state", "unavailable"), ("extra", None)):
+            with self.subTest(field=field, value=value):
+                wrong = deepcopy(c)
+                wrong["configurations"][0]["execution"][field] = value
+                _, e, outcomes = self.observe((m, b, wrong), expected=2)
+                self.assertEqual(outcomes[5:], ["BLOCKED", "PASS"])
+                command = e["commands"][-1]
+                self.assertEqual([command[k] for k in ("argv", "state", "exit_code")], [None] * 3)
+        m, b, c = self.inputs(("default", {"suite": ["listed"]}, False))
+        _, e, outcomes = self.observe((m, b, c))
+        self.assertEqual(outcomes[5], "NOT APPLICABLE")
+        self.assertEqual(e["commands"][3]["reason"], " Listing-only fixture ")
+        c["configurations"][0].pop("execution")
+        _, _, outcomes = self.observe((m, b, c), expected=2)
+        self.assertEqual(outcomes[5], "BLOCKED")
+        c["configurations"][0]["execution"] = dict(argv=["synthetic-run"], state="completed", exit_code=0)
+        _, _, outcomes = self.observe((m, b, c), expected=2)
+        self.assertEqual(outcomes[5], "BLOCKED")
+        for reason in (None, "", " ", "\x00", "\ud800"):
+            m["configurations"][0]["listing_only_reason"] = reason
+            self.observe((m, b, c), expected=2)
+
+    def test_evidence_missing_or_inconsistent_fails_closed(self):
+        out, e, _ = self.observe(self.inputs())
+        checks = json.loads((out / "result.json").read_bytes())["checks"]
+        self.assertEqual(v.reduce_test_inventory(checks, e), "PASS")
+        self.assertEqual(v.reduce_test_inventory(checks[:-1], e), "BLOCKED")
+        self.assertEqual(v.reduce_test_inventory(checks[::-1], e), "BLOCKED")
+        self.assertEqual(v.reduce_test_inventory(checks, e, evidence_present=False), "BLOCKED")
+        for key in ("inputs", "commands", "comparisons", "targets", "counts"):
+            with self.subTest(key=key):
+                invalid = deepcopy(e)
+                del invalid[key]
+                self.assertEqual(v.reduce_test_inventory(checks, invalid), "BLOCKED")
+        for invalid in (dict(e, commands=[]), dict(e, complete=False), dict(e, comparisons=[]),
+                        dict(e, counts=dict(e["counts"], compared_targets=True)),
+                        dict(e, differences=[dict(configuration="default", target="suite", name="alpha", added=1, lost=1)])):
+            self.assertEqual(v.reduce_test_inventory(checks, invalid), "BLOCKED")
+
+    def test_frozen_identity_input_hashes_nonexecution_and_nonmutation(self):
+        m, b, c = self.inputs()
+        sentinel = self.root / "command-executed"
+        argv = [sys.executable, "-c", f"open({str(sentinel)!r}, 'w').close()"]
+        m["configurations"][0]["list_argv"] = argv
+        b["configurations"][0]["listing"]["argv"] = argv
+        c["configurations"][0]["listing"]["argv"] = argv
+        # Live changes after freeze must not affect the frozen identity.
+        (self.repo / "one").write_bytes(b"live drift\n")
+        before = self.filesystem()
+        self.observe((m, b, c), fresh=True)
+        tracked_inputs = [self.ap, *self.paths, *(p for p in self.snapshot.rglob("*") if p.is_file())]
+        input_before = {p: p.read_bytes() for p in tracked_inputs}
+        for tree in ("f" * 40, self.base_tree, self.tree[:10]):
+            out, result = self.run_cli("test-inventory", *self.invocation(tree=tree), expected=2)
+            e = json.loads((out / "test-inventory.json").read_bytes())
+            self.assertIsNone(e["candidate_tree"])
+            self.assertEqual(e["baseline"], None if len(tree) != 40 else dict(commit=self.base, tree=self.base_tree))
+            self.assertEqual(e["configurations"], [])
+            self.assertEqual(result["checks"][0]["outcome"], "FAIL" if len(tree) == 40 else "BLOCKED")
+        bad_assignment = self.root / "other-assignment.json"
+        bad_assignment.write_text(json.dumps(dict(self.a, required_changes=["gone"])))
+        out, result = self.run_cli("test-inventory", *self.invocation(assignment_path=bad_assignment), expected=2)
+        self.assertEqual(result["checks"][0]["outcome"], "FAIL")
+        self.assertEqual(before, self.filesystem())
+        self.assertEqual(input_before, {p: p.read_bytes() for p in tracked_inputs})
+        self.assertFalse(sentinel.exists())
+
+    def test_unavailable_inputs_unsafe_outputs_and_interrupted_evidence_write(self):
+        first, _, _ = self.observe(self.inputs())
+        self.paths[2].unlink()
+        self.paths[2].symlink_to(self.paths[1])
+        out, _ = self.run_cli("test-inventory", *self.invocation(), expected=2)
+        e = json.loads((out / "test-inventory.json").read_bytes())
+        self.assertIsNone(e["inputs"]["candidate_inventory"])
+        self.assertEqual(e["counts"]["baseline_tests"], 2)
+        self.assertTrue(all(row["outcome"] == "BLOCKED" for row in e["commands"] if row["endpoint"] == "candidate"))
+        self.paths[2].unlink()
+        out, _ = self.run_cli("test-inventory", *self.invocation(), expected=2)
+        self.assertIsNone(json.loads((out / "test-inventory.json").read_bytes())["inputs"]["candidate_inventory"])
+        before = self.filesystem()
+        evidence_before = (first / "test-inventory.json").read_bytes()
+        for unsafe in (first, self.paths[0], self.repo / "unsafe", self.snapshot / "unsafe"):
+            self.run_cli("test-inventory", *self.invocation(), out=unsafe, expected=2)
+        alias = self.root / "snap-alias"
+        alias.symlink_to(self.snapshot, target_is_directory=True)
+        self.run_cli("test-inventory", *self.invocation(), out=alias / "unsafe", expected=2)
+        self.assertFalse((self.repo / "unsafe").exists())
+        self.assertFalse((self.snapshot / "unsafe").exists())
+        self.assertEqual((first / "test-inventory.json").read_bytes(), evidence_before)
+        with patch.object(v, "write", side_effect=OSError("injected evidence write failure")):
+            out, result = self.run_cli("test-inventory", *self.invocation(), expected=2)
+            self.assertFalse((out / "result.json").exists())
+            self.assertEqual(result["mechanical_outcome"], "BLOCKED")
+        self.assertEqual(before, self.filesystem())
+
+    def test_rejects_inapplicability_in_required_non_execution_categories(self):
+        out, evidence, _ = self.observe(self.inputs())
+        checks = json.loads((out / "result.json").read_bytes())["checks"]
+        self.assertEqual(v.reduce_test_inventory(checks, evidence), "PASS")
+        for cid in self.ids:
+            if cid == "I2-TEST-EXECUTION":
+                continue
+            with self.subTest(category=cid):
+                invalid = deepcopy(evidence)
+                v.inventory_issue(invalid, cid, "NOT APPLICABLE", "Baseline was never examined")
+                self.assertEqual(v.reduce_test_inventory(checks, invalid), "BLOCKED")
+
+    def test_execution_applicability_issues_must_match_exactly_one_valid_row(self):
+        out, evidence, _ = self.observe(self.inputs(("listing", {"suite": ["one"]}, False),
+                                                    ("required", {"suite": ["two"]}, True)))
+        checks = json.loads((out / "result.json").read_bytes())["checks"]
+        self.assertEqual(v.reduce_test_inventory(checks, evidence), "PASS")
+        self.assertEqual(checks[5]["outcome"], "PASS")
+        legitimate = next(row for row in evidence["issues"] if row["endpoint"] == "baseline")
+        for overrides in ({}, {"configuration": "required"}, {"configuration": "unknown"},
+                          {"configuration": None}, {"endpoint": None},
+                          {"reason": "Different reason"}, {"target": "suite"}):
+            with self.subTest(issue=overrides):
+                invalid = deepcopy(evidence)
+                invalid["issues"].append(dict(legitimate, **overrides))
+                self.assertEqual(v.reduce_test_inventory(checks, invalid), "BLOCKED")
+        invalid = deepcopy(evidence)
+        invalid["issues"].remove(legitimate)
+        self.assertEqual(v.reduce_test_inventory(checks, invalid), "BLOCKED")
+        invalid = deepcopy(evidence)
+        required_command = next(row for row in invalid["commands"] if row["kind"] == "execution" and
+                                row["configuration"] == "required" and row["endpoint"] == "baseline")
+        required_command.update(argv=None, state=None, exit_code=None, outcome="NOT APPLICABLE",
+                                reason=legitimate["reason"])
+        invalid["issues"].append(dict(legitimate, configuration="required"))
+        self.assertEqual(v.reduce_test_inventory(checks, invalid), "BLOCKED")
+
+    def test_valid_listing_only_and_mixed_failure_blocker(self):
+        out, evidence, outcomes = self.observe(self.inputs(("listing", {"suite": ["one"]}, False)))
+        checks = json.loads((out / "result.json").read_bytes())["checks"]
+        self.assertEqual(outcomes[5], "NOT APPLICABLE")
+        self.assertEqual(v.reduce_test_inventory(checks, evidence), "PASS")
+        self.assertEqual([row["endpoint"] for row in evidence["issues"]], ["baseline", "candidate"])
+
+        matrix, baseline, candidate = self.inputs(("listing", {"suite": ["one"]}, False),
+                                                   ("required", {"suite": ["two"]}, True))
+        baseline["configurations"][1]["execution"]["exit_code"] = 7
+        candidate["configurations"][1]["execution"].update(state="unavailable", exit_code=None)
+        out, evidence, outcomes = self.observe((matrix, baseline, candidate), expected=2)
+        checks = json.loads((out / "result.json").read_bytes())["checks"]
+        v.validate_inventory_evidence(evidence)
+        self.assertEqual(outcomes[5], "BLOCKED")
+        self.assertEqual(checks[5]["reason"], "1 blocked/unperformed and 1 failed items")
+        self.assertEqual([row["outcome"] for row in evidence["issues"]],
+                         ["NOT APPLICABLE", "FAIL", "NOT APPLICABLE", "BLOCKED"])
+        self.assertEqual(v.reduce_test_inventory(checks, evidence), "BLOCKED")
 
 
 if __name__ == "__main__":

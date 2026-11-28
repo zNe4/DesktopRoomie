@@ -21,7 +21,8 @@ Source inspection: [implemented modules](../experiments/desktop-probe/src/). Hos
 - [D00-M01 accepted context layer](DesktopRoomie-D00-M01-documentation-context-hygiene.md): historical contract and acceptance.
 - [DR-W01 workflow/context contract](plans/DR-W01-SPECIFICATION.md): responsibility map, risk/review design, acceptance gates and DR-W02 boundary; [final acceptance record](plans/DR-W01-SPECIFICATION.md#12-final-acceptance-and-dr-w01-f-closeout--2026-11-26) for exact candidate and review provenance.
 - [DR-W02 deterministic verification contract](plans/DR-W02-SPECIFICATION.md) and
-  [I2-A acceptance closeout](plans/DR-W02-SPECIFICATION.md#i2-a-acceptance-closeout).
+  its [I2-A acceptance closeout](plans/DR-W02-SPECIFICATION.md#i2-a-acceptance-closeout)
+  and [I2-B acceptance closeout](plans/DR-W02-SPECIFICATION.md#i2-b-acceptance-closeout).
 - [WORKFLOW](WORKFLOW.md): assignments, risk, verification, independent review, evidence and publication.
 
 ## Context and mission contracts

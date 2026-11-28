@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""DR-W02 I1/I2-A: raw candidate and documentation verification. No acceptance authority."""
+"""DR-W02 I1/I2: raw candidate, documentation and test-inventory verification. No acceptance authority."""
 import argparse
+from collections import Counter
 import difflib
 import hashlib
 import json
@@ -1556,6 +1557,26 @@ def documentation_error(exc):
     return reason
 
 
+def i2_requirements():
+    require(sys.version_info >= (3, 11) and sys.platform == "linux", "Requires Python 3.11+ on Linux")
+    version = subprocess.run(["git", "--version"], capture_output=True, check=True).stdout.decode()
+    match = re.search(r"git version (\d+)\.(\d+)", version)
+    require(match and tuple(map(int, match.groups())) >= (2, 43), "Requires Git 2.43+")
+
+
+def i2_snapshot(snap, tree, store, a, base_tree, command):
+    s, saved, base, candidate = retained(snap, tree, store)
+    require(saved == a and s["baseline"] == {"commit": a["repository"]["base_commit"], "tree": base_tree},
+            "Snapshot assignment/base mismatch", "FAIL")
+    require(tree == s["candidate_tree"], command + " requires candidate identity", "FAIL")
+    return s["baseline"], base, candidate
+
+
+def i2_scope(a, base, candidate, actual_base):
+    require(actual_base == base, "Baseline contents mismatch", "FAIL")
+    scope_ok(a, changes(a, base, candidate))
+
+
 def execute_docs(args):
     result = dict(schema_version=1, command="docs", mission=None, derived=True, verifier=None,
                   baseline=None, candidate_tree=None, checks=[], mechanical_outcome="BLOCKED", evidence=[],
@@ -1569,24 +1590,16 @@ def execute_docs(args):
         out = newdir(args.out, [repo, snap, absolute(args.assignment)])
         try:
             e["expected_tree"] = oid(args.tree)
-            require(sys.version_info >= (3, 11) and sys.platform == "linux", "Requires Python 3.11+ on Linux")
-            version = subprocess.run(["git", "--version"], capture_output=True, check=True).stdout.decode()
-            match = re.search(r"git version (\d+)\.(\d+)", version)
-            require(match and tuple(map(int, match.groups())) >= (2, 43), "Requires Git 2.43+")
+            i2_requirements()
             a = assignment(args.assignment)
             e["mission"] = result["mission"] = a["mission"]
             base_tree = repo_check(repo, a, live=False)
             scratch_dir = Path(tempfile.mkdtemp(prefix="scratch-", dir=out))
             store = Store(scratch_dir / "objects.git", create=True)
             result["verifier"] = verifier(store)
-            s, saved, base, candidate = retained(snap, args.tree, store)
-            require(saved == a and s["baseline"] == {"commit": a["repository"]["base_commit"], "tree": base_tree},
-                    "Snapshot assignment/base mismatch", "FAIL")
-            require(args.tree == s["candidate_tree"], "docs requires candidate identity", "FAIL")
-            actual_base = base_entries(repo, a["repository"]["base_commit"], store)
-            require(actual_base == base, "Baseline contents mismatch", "FAIL")
-            scope_ok(a, changes(a, base, candidate))
-            e["baseline"] = result["baseline"] = s["baseline"]
+            baseline, base, candidate = i2_snapshot(snap, args.tree, store, a, base_tree, "docs")
+            i2_scope(a, base, candidate, base_entries(repo, a["repository"]["base_commit"], store))
+            e["baseline"] = result["baseline"] = baseline
             e["candidate_tree"] = result["candidate_tree"] = args.tree
             result["evidence"].append(str(snap))
         except (Problem, OSError, ValueError, UnicodeError, KeyError, TypeError) as exc:
@@ -1619,20 +1632,589 @@ def execute_docs(args):
             shutil.rmtree(scratch_dir)
 
 
+TEST_IDS = ("I2-IDENTITY", "I2-TEST-MATRIX", "I2-TEST-BASELINE", "I2-TEST-CANDIDATE",
+            "I2-TEST-LISTING", "I2-TEST-EXECUTION", "I2-TEST-PRESERVATION")
+IDENTITY, MATRIX, BASELINE, CANDIDATE, LISTING, EXECUTION, PRESERVATION = TEST_IDS
+TEST_ENDPOINTS = ("baseline", "candidate")
+TEST_COMMANDS = ("listing", "execution")
+TEST_INPUTS = {"matrix": MATRIX, "baseline_inventory": BASELINE, "candidate_inventory": CANDIDATE}
+TEST_EVIDENCE = "test-inventory.json"
+ABSENT = object()
+
+
+def inventory_evidence():
+    return dict(schema_version=1, command="test-inventory", mission=None, baseline=None, candidate_tree=None,
+                expected_tree=None, complete=False, issues=[], inputs=dict.fromkeys(TEST_INPUTS),
+                configurations=[], commands=[], targets=[], comparisons=[], differences=[],
+                counts=dict(baseline_tests=0, candidate_tests=0, lost=0, added=0,
+                            compared_targets=0, expected_targets=0))
+
+
+def inventory_issue(e, check_id, outcome, reason, configuration=None, target=None, endpoint=None):
+    e["issues"].append(dict(check_id=check_id, outcome=outcome, reason=reason, path=None, line=None, column=None,
+                            configuration=configuration, target=target, endpoint=endpoint))
+
+
+def inventory_json(data):
+    def invalid_constant(_):
+        raise Problem("Non-JSON numeric constant")
+
+    try:
+        return json.loads(data.decode("utf-8"), object_pairs_hook=unique, parse_constant=invalid_constant)
+    except Problem as exc:
+        # Duplicate key diagnostics must not copy arbitrary input field names into evidence.
+        raise Problem("Duplicate JSON key or invalid numeric constant") from exc
+    except (ValueError, RecursionError) as exc:
+        raise Problem("Malformed or unsupported UTF-8 JSON") from exc
+
+
+def inventory_text(value, label, trimmed=False):
+    require(type(value) is str and value.strip(), label + " must be a nonblank string")
+    require(not trimmed or value == value.strip(), label + " has surrounding whitespace")
+    require(not any(unicodedata.category(c) in ("Cc", "Cs") for c in value),
+            label + " contains a control character or lone surrogate")
+    return value
+
+
+def inventory_version(value):
+    require(type(value) is int and value == 1, "Expected integer schema version 1")
+
+
+def inventory_argv(value):
+    require(type(value) is list and value, "Expected a nonempty argv array")
+    for arg in value:
+        inventory_text(arg, "Argument")
+
+
+def inventory_nonnegative(value):
+    return type(value) is int and value >= 0
+
+
+def matrix_targets(value):
+    require(type(value) is list and value, "Expected a nonempty matrix target list")
+    targets = {}
+    for row in value:
+        keys(row, ("id", "empty_reason"))
+        target = inventory_text(row["id"], "Target ID", trimmed=True)
+        require(target not in targets, "Duplicate matrix target ID")
+        if row["empty_reason"] is not None:
+            inventory_text(row["empty_reason"], "Empty target reason")
+        targets[target] = row
+    return targets
+
+
+def inventory_matrix(value):
+    keys(value, ("schema_version", "configurations"))
+    inventory_version(value["schema_version"])
+    require(type(value["configurations"]) is list and value["configurations"],
+            "Expected a nonempty matrix configuration list")
+    matrix = {}
+    for row in value["configurations"]:
+        keys(row, ("id", "list_argv", "run_argv", "listing_only_reason", "baseline_targets", "candidate_targets"))
+        config = inventory_text(row["id"], "Configuration ID", trimmed=True)
+        require(config not in matrix, "Duplicate matrix configuration ID")
+        inventory_argv(row["list_argv"])
+        if row["run_argv"] is None:
+            inventory_text(row["listing_only_reason"], "Listing-only reason")
+        else:
+            inventory_argv(row["run_argv"])
+            require(row["listing_only_reason"] is None, "Execution requires a null listing-only reason")
+        matrix[config] = dict(row, **{field: matrix_targets(row[field])
+                                    for field in ("baseline_targets", "candidate_targets")})
+    return matrix
+
+
+def inventory_records(value, expected, label, report):
+    """Index only unambiguous records; a duplicate invalidates that ID."""
+    records, duplicates = {}, set()
+    if type(value) is not list:
+        report("Expected an array of " + label + " records")
+        return records
+    for row in value:
+        try:
+            require(type(row) is dict, "Expected a " + label + " record object")
+            ident = inventory_text(row.get("id"), label + " ID", trimmed=True)
+        except Problem as exc:
+            report(str(exc))
+            continue
+        if ident not in expected:
+            report("Unexpected " + label + " record")
+        elif ident in records:
+            duplicates.add(ident)
+            report("Duplicate " + label + " record", ident)
+        else:
+            records[ident] = row
+    for ident in duplicates:
+        del records[ident]
+    for ident in sorted(expected.keys() - records.keys() - duplicates):
+        report("Missing " + label + " record", ident)
+    return records
+
+
+def inventory_command(value, argv, reason):
+    if argv is None:
+        require(value is None, "Listing-only execution requires an explicit null record")
+        return "NOT APPLICABLE", reason
+    require(value is not ABSENT, "Required command record unavailable")
+    keys(value, ("argv", "state", "exit_code"))
+    inventory_argv(value["argv"])
+    require(value["argv"] == argv, "Recorded argv differs from matrix")
+    state, code = value["state"], value["exit_code"]
+    if state == "completed":
+        require(type(code) is int, "Completed command requires an integer exit code")
+        return ("FAIL", "Recorded command exited nonzero") if code else ("PASS", "Recorded command exited zero")
+    require(state in ("not_run", "unavailable") and code is None, "Invalid command state or exit code")
+    return ("NOT RUN", "Required command was not run") if state == "not_run" else (
+        "BLOCKED", "Required command outcome unavailable")
+
+
+def inventory_target_record(value):
+    require(value is not None, "Target record missing or ambiguous")
+    keys(value, ("id", "complete", "count", "tests"))
+    count, tests = value["count"], value["tests"]
+    require(inventory_nonnegative(count) and type(tests) is list and count == len(tests),
+            "Target count must be a nonnegative integer matching the test array")
+    return count, tests
+
+
+def scan_inventory_endpoint(e, endpoint, raw, tree, matrix):
+    check_id = BASELINE if endpoint == "baseline" else CANDIDATE
+    configs = {}
+    if raw is not None:
+        try:
+            value = inventory_json(raw)
+            keys(value, ("schema_version", "tree", "configurations"))
+            inventory_version(value["schema_version"])
+            require(oid(value["tree"]) == tree, "Inventory tree does not match the verified endpoint")
+            require(type(value["configurations"]) is list, "Inventory configurations must be an array")
+        except Problem as exc:
+            inventory_issue(e, check_id, "BLOCKED", str(exc), endpoint=endpoint)
+        else:
+            if matrix:
+                configs = inventory_records(value["configurations"], matrix, "configuration",
+                                            lambda reason, config=None: inventory_issue(
+                                                e, check_id, "BLOCKED", reason, config, endpoint=endpoint))
+    validated = {}
+    for config, expected in sorted(matrix.items()):
+        record = configs.get(config, {})
+        if record and set(record) != {"id", "listing", "execution", "targets"}:
+            inventory_issue(e, check_id, "BLOCKED", "Missing/unknown configuration fields", config, endpoint=endpoint)
+        listing_ok = False
+        for kind, cid, argv in (("listing", LISTING, expected["list_argv"]),
+                                ("execution", EXECUTION, expected["run_argv"])):
+            command = record.get(kind, ABSENT)
+            try:
+                outcome, reason = inventory_command(command, argv, expected["listing_only_reason"])
+            except Problem as exc:
+                outcome, reason, command = "BLOCKED", str(exc), None
+            e["commands"].append(dict(endpoint=endpoint, configuration=config, kind=kind, outcome=outcome,
+                                      reason=reason, **(command or dict.fromkeys(("argv", "state", "exit_code")))))
+            if outcome != "PASS":
+                inventory_issue(e, cid, outcome, reason, config, endpoint=endpoint)
+            if kind == "listing":
+                listing_ok = outcome == "PASS"
+        if not listing_ok:
+            inventory_issue(e, check_id, "BLOCKED", "Successful listing required for endpoint completeness",
+                            config, endpoint=endpoint)
+        expected_targets = expected[endpoint + "_targets"]
+        records = {}
+        if record:
+            records = inventory_records(record.get("targets"), expected_targets, "target",
+                                        lambda reason, target=None: inventory_issue(
+                                            e, check_id, "BLOCKED", reason, config, target, endpoint))
+        for target, expectation in sorted(expected_targets.items()):
+            count = None
+            record = records.get(target)
+            try:
+                count, tests = inventory_target_record(record)
+                require(record["complete"] is True, "Target completeness must be literal true")
+                for name in tests:
+                    inventory_text(name, "Test name", trimmed=True)
+                require((count == 0) == (expectation["empty_reason"] is not None),
+                        "Target count conflicts with the matrix empty-target policy")
+                require(listing_ok, "Target names lack a successful recorded listing")
+            except Problem as exc:
+                outcome, reason = "BLOCKED", str(exc)
+                inventory_issue(e, check_id, outcome, reason, config, target, endpoint)
+            else:
+                outcome, reason = "PASS", "Complete target recording and successful listing"
+                validated[config, target] = Counter(tests)
+            e["targets"].append(dict(endpoint=endpoint, configuration=config, target=target,
+                                     complete=outcome == "PASS", count=count, outcome=outcome, reason=reason))
+    if matrix and not any(x["check_id"] == check_id for x in e["issues"]):
+        require(bool(configs), "Internal error: missing endpoint coverage")
+        if not any(counts for counts in validated.values()):
+            inventory_issue(e, check_id, "BLOCKED", "Entire endpoint has zero recorded tests", endpoint=endpoint)
+    return validated
+
+
+def compare_inventories(e, matrix, baseline, candidate):
+    for config, row in sorted(matrix.items()):
+        old, new = row["baseline_targets"], row["candidate_targets"]
+        for target in sorted(old.keys() | new.keys()):
+            before, after = baseline.get((config, target)), candidate.get((config, target))
+            removed = target not in new
+            if removed:
+                inventory_issue(e, MATRIX, "FAIL", "Baseline target removed from candidate matrix", config, target)
+                inventory_issue(e, PRESERVATION, "FAIL", "Baseline target removed", config, target)
+                if before is not None:
+                    after = Counter()
+            elif target not in old and after is not None:
+                before = Counter()
+            old_count = before.total() if before is not None else None
+            new_count = after.total() if after is not None else None
+            lost_count = added_count = None
+            if before is None or after is None:
+                outcome, reason = "BLOCKED", "Comparison requires complete authoritative target recordings"
+                inventory_issue(e, PRESERVATION, outcome, reason, config, target)
+            else:
+                lost, added = before - after, after - before
+                lost_count, added_count = lost.total(), added.total()
+                for name in sorted(lost.keys() | added.keys()):
+                    e["differences"].append(dict(configuration=config, target=target, name=name,
+                                                 lost=lost[name], added=added[name]))
+                if removed:
+                    outcome, reason = "FAIL", "Baseline target removed"
+                elif lost:
+                    outcome, reason = "FAIL", "Baseline test occurrences lost"
+                    inventory_issue(e, PRESERVATION, outcome, reason, config, target)
+                else:
+                    outcome, reason = "PASS", "All baseline test occurrences preserved"
+            e["comparisons"].append(dict(configuration=config, target=target, baseline_count=old_count,
+                                         candidate_count=new_count, lost_count=lost_count, added_count=added_count,
+                                         outcome=outcome, reason=reason))
+
+
+def inventory_counts(e):
+    return dict(
+        baseline_tests=sum(x["count"] for x in e["targets"] if x["endpoint"] == "baseline" and x["complete"]),
+        candidate_tests=sum(x["count"] for x in e["targets"] if x["endpoint"] == "candidate" and x["complete"]),
+        lost=sum(x["lost"] for x in e["differences"]), added=sum(x["added"] for x in e["differences"]),
+        compared_targets=sum(x["outcome"] in ("PASS", "FAIL") for x in e["comparisons"]),
+        expected_targets=len(e["comparisons"]))
+
+
+def scan_test_inventories(e, raw):
+    matrix = {}
+    if raw["matrix"] is not None:
+        try:
+            matrix = inventory_matrix(inventory_json(raw["matrix"]))
+        except Problem as exc:
+            inventory_issue(e, MATRIX, "BLOCKED", str(exc))
+    for config, row in sorted(matrix.items()):
+        e["configurations"].append(dict(id=config, listing_only_reason=row["listing_only_reason"],
+                                        baseline_targets=sorted(row["baseline_targets"].values(), key=lambda x: x["id"]),
+                                        candidate_targets=sorted(row["candidate_targets"].values(), key=lambda x: x["id"])))
+    baseline = scan_inventory_endpoint(e, "baseline", raw["baseline_inventory"], e["baseline"]["tree"], matrix)
+    candidate = scan_inventory_endpoint(e, "candidate", raw["candidate_inventory"], e["candidate_tree"], matrix)
+    compare_inventories(e, matrix, baseline, candidate)
+    e["counts"] = inventory_counts(e)
+    if not matrix:
+        for cid in (BASELINE, CANDIDATE, LISTING, EXECUTION, PRESERVATION):
+            inventory_issue(e, cid, "BLOCKED", "Validated matrix unavailable; expected coverage cannot be determined")
+    elif any(row["check_id"] in (BASELINE, CANDIDATE) and row["outcome"] == "BLOCKED" for row in e["issues"]):
+        inventory_issue(e, PRESERVATION, "BLOCKED", "Incomplete endpoint evidence; comparison totals are partial")
+
+
+def test_inventory_checks(e):
+    issues = {cid: Counter() for cid in TEST_IDS}
+    for row in e["issues"]:
+        issues[row["check_id"]][row["outcome"]] += 1
+    checks = []
+    for cid, outcomes in issues.items():
+        blocked = outcomes["BLOCKED"] + outcomes["NOT RUN"]
+        failed = outcomes["FAIL"]
+        if blocked or failed:
+            outcome = "BLOCKED" if blocked else "FAIL"
+            reason = f"{blocked} blocked/unperformed and {failed} failed items"
+        elif cid == EXECUTION and all(row["outcome"] == "NOT APPLICABLE"
+                                      for row in e["commands"] if row["kind"] == "execution"):
+            outcome, reason = "NOT APPLICABLE", "All endpoint configurations are explicitly listing-only"
+        else:
+            outcome, reason = "PASS", "All required items validated"
+        checks.append(dict(id=cid, outcome=outcome, reason=reason, evidence=[TEST_EVIDENCE]))
+    return checks
+
+
+def validate_inventory_evidence(e):
+    """Check the required evidence inventory and its internal consistency before sealing."""
+    keys(e, ("schema_version", "command", "mission", "baseline", "candidate_tree", "expected_tree",
+             "complete", "issues", "inputs", "configurations", "commands", "targets", "comparisons",
+             "differences", "counts"))
+    inventory_version(e["schema_version"])
+    require(e["command"] == "test-inventory" and type(e["complete"]) is bool, "Invalid evidence command/completeness")
+    require(e["mission"] is None or type(e["mission"]) is str and e["mission"].strip(), "Invalid evidence mission")
+    for field in ("candidate_tree", "expected_tree"):
+        if e[field] is not None:
+            oid(e[field])
+    if e["baseline"] is not None:
+        keys(e["baseline"], ("commit", "tree"))
+        oid(e["baseline"]["commit"])
+        oid(e["baseline"]["tree"])
+    keys(e["inputs"], TEST_INPUTS)
+    for field in ("issues", "configurations", "commands", "targets", "comparisons", "differences"):
+        require(type(e[field]) is list, "Invalid evidence array")
+
+    issue_items = set()
+    unmatched_applicability = set()
+    for row in e["issues"]:
+        keys(row, ("check_id", "outcome", "reason", "path", "line", "column", "configuration", "target", "endpoint"))
+        require(row["check_id"] in TEST_IDS and row["outcome"] in OUTCOMES - {"PASS"} and
+                row["endpoint"] in (*TEST_ENDPOINTS, None) and all(row[k] is None for k in ("path", "line", "column")),
+                "Invalid inventory issue")
+        inventory_text(row["reason"], "Issue reason")
+        for field in ("configuration", "target"):
+            if row[field] is not None:
+                inventory_text(row[field], field, trimmed=True)
+        item = (row["check_id"], row["outcome"], row["reason"], row["endpoint"],
+                row["configuration"], row["target"])
+        if row["outcome"] == "NOT APPLICABLE":
+            require(row["check_id"] == EXECUTION and item not in issue_items,
+                    "Invalid or duplicate inventory applicability issue")
+            unmatched_applicability.add(item)
+        issue_items.add(item)
+
+    def has_issue(cid, outcomes):
+        return any(row["check_id"] == cid and row["outcome"] in outcomes for row in e["issues"])
+
+    def issue_for(row, cid):
+        if row["outcome"] != "PASS":
+            item = (cid, row["outcome"], row["reason"], row.get("endpoint"),
+                    row.get("configuration"), row.get("target"))
+            require(item in issue_items, "Missing non-PASS item issue")
+            unmatched_applicability.discard(item)
+
+    for field, cid in TEST_INPUTS.items():
+        digest = e["inputs"][field]
+        require(has_issue(cid, {"BLOCKED"}) if digest is None else
+                type(digest) is str and re.fullmatch(r"[0-9a-f]{64}", digest), "Invalid input hash")
+    if e["candidate_tree"] is None:
+        require(has_issue(IDENTITY, {"FAIL", "BLOCKED"}) and not e["configurations"] and
+                all(has_issue(cid, {"BLOCKED"}) for cid in TEST_IDS[1:]), "Missing identity dependency issues")
+    else:
+        require(e["baseline"] is not None and e["candidate_tree"] == e["expected_tree"] and e["mission"] is not None and
+                not has_issue(IDENTITY, OUTCOMES), "Conflicting evidence identity")
+    require(bool(e["configurations"]) != has_issue(MATRIX, {"BLOCKED"}), "Missing or inconsistent matrix evidence")
+    if not e["configurations"]:
+        require(all(has_issue(cid, {"BLOCKED"}) for cid in TEST_IDS[2:]), "Missing matrix dependency issues")
+    configs, expected_targets = {}, {endpoint: {} for endpoint in TEST_ENDPOINTS}
+    for row in e["configurations"]:
+        keys(row, ("id", "baseline_targets", "candidate_targets", "listing_only_reason"))
+        config = inventory_text(row["id"], "Configuration ID", trimmed=True)
+        require(config not in configs, "Duplicate configuration evidence")
+        configs[config] = row["listing_only_reason"]
+        if configs[config] is not None:
+            inventory_text(configs[config], "Listing-only reason")
+        for endpoint in TEST_ENDPOINTS:
+            targets = matrix_targets(row[endpoint + "_targets"])
+            require(list(targets) == sorted(targets), "Invalid matrix target ordering")
+            expected_targets[endpoint].update({(config, target): info["empty_reason"] for target, info in targets.items()})
+    require(list(configs) == sorted(configs), "Invalid evidence configuration ordering")
+
+    commands = []
+    listings = set()
+    for row in e["commands"]:
+        keys(row, ("endpoint", "configuration", "kind", "argv", "state", "exit_code", "outcome", "reason"))
+        endpoint, config, kind = row["endpoint"], row["configuration"], row["kind"]
+        require(kind in TEST_COMMANDS and config in configs, "Unexpected command evidence")
+        commands.append((endpoint, config, kind))
+        inventory_text(row["reason"], "Command reason")
+        listing_only = kind == "execution" and configs[config] is not None
+        if row["argv"] is None:
+            require(row["state"] is None and row["exit_code"] is None and
+                    (row["outcome"] == "BLOCKED" or listing_only and row["outcome"] == "NOT APPLICABLE" and
+                     row["reason"] == configs[config]), "Invalid absent command evidence")
+        else:
+            require(not listing_only, "Unexpected recorded execution for listing-only configuration")
+            record = {key: row[key] for key in ("argv", "state", "exit_code")}
+            require((row["outcome"], row["reason"]) == inventory_command(record, row["argv"], None),
+                    "Inconsistent command classification")
+        issue_for(row, LISTING if kind == "listing" else EXECUTION)
+        if kind == "listing" and row["outcome"] == "PASS":
+            listings.add((endpoint, config))
+    require(commands == [(endpoint, config, kind) for endpoint in TEST_ENDPOINTS
+                         for config in configs for kind in TEST_COMMANDS], "Incomplete command row inventory")
+    require(not unmatched_applicability, "Applicability issue lacks a matching listing-only execution record")
+
+    target_order, totals = [], {endpoint: {} for endpoint in TEST_ENDPOINTS}
+    for row in e["targets"]:
+        keys(row, ("endpoint", "configuration", "target", "complete", "count", "outcome", "reason"))
+        endpoint, key = row["endpoint"], (row["configuration"], row["target"])
+        target_order.append((endpoint, key))
+        require(key in expected_targets[endpoint], "Unexpected target evidence")
+        inventory_text(row["reason"], "Target reason")
+        require(type(row["complete"]) is bool and row["outcome"] == ("PASS" if row["complete"] else "BLOCKED"),
+                "Inconsistent target completeness")
+        count = row["count"]
+        if count is not None:
+            require(inventory_nonnegative(count), "Invalid recorded target count")
+        if row["complete"]:
+            require(count is not None and (count == 0) == (expected_targets[endpoint][key] is not None) and
+                    (endpoint, key[0]) in listings, "Complete target requires a successful listing and empty policy")
+            totals[endpoint][key] = count
+        issue_for(row, BASELINE if endpoint == "baseline" else CANDIDATE)
+    require(target_order == [(endpoint, key) for endpoint in TEST_ENDPOINTS
+                             for key in sorted(expected_targets[endpoint])], "Incomplete target row inventory")
+    if configs:
+        for endpoint, cid in zip(TEST_ENDPOINTS, (BASELINE, CANDIDATE)):
+            if not any(totals[endpoint].values()):
+                require(has_issue(cid, {"BLOCKED"}), "Zero-test endpoint lacks a blocker")
+
+    difference_order, lost, added = [], Counter(), Counter()
+    for row in e["differences"]:
+        keys(row, ("configuration", "target", "name", "lost", "added"))
+        key = (row["configuration"], row["target"])
+        name = inventory_text(row["name"], "Test name", trimmed=True)
+        difference_order.append((*key, name))
+        require(all(inventory_nonnegative(row[k]) for k in ("lost", "added")) and
+                (row["lost"] > 0) != (row["added"] > 0), "Invalid identity difference")
+        lost[key] += row["lost"]
+        added[key] += row["added"]
+    require(difference_order == sorted(set(difference_order)), "Invalid identity difference ordering")
+    comparisons, compared = [], set()
+    for row in e["comparisons"]:
+        keys(row, ("configuration", "target", "baseline_count", "candidate_count", "lost_count", "added_count",
+                   "outcome", "reason"))
+        key = (row["configuration"], row["target"])
+        comparisons.append(key)
+        inventory_text(row["reason"], "Comparison reason")
+        before, after = (totals[endpoint].get(key) for endpoint in TEST_ENDPOINTS)
+        removed = key not in expected_targets["candidate"]
+        if removed and before is not None:
+            after = 0
+        if key not in expected_targets["baseline"] and after is not None:
+            before = 0
+        for field in ("baseline_count", "candidate_count", "lost_count", "added_count"):
+            require(row[field] is None or inventory_nonnegative(row[field]), "Invalid comparison count")
+        require((row["baseline_count"], row["candidate_count"]) == (before, after), "Inconsistent comparison coverage")
+        if before is None or after is None:
+            require(row["outcome"] == "BLOCKED" and row["lost_count"] is None and row["added_count"] is None,
+                    "Incomplete comparison cannot report differences")
+        else:
+            compared.add(key)
+            require(lost[key] <= before and added[key] <= after and before - lost[key] == after - added[key] and
+                    (row["lost_count"], row["added_count"]) == (lost[key], added[key]) and
+                    row["outcome"] == ("FAIL" if removed or lost[key] else "PASS"), "Inconsistent comparison result")
+        issue_for(row, PRESERVATION)
+        if removed:
+            require((MATRIX, "FAIL", "Baseline target removed from candidate matrix", None, *key) in issue_items and
+                    (PRESERVATION, "FAIL", "Baseline target removed", None, *key) in issue_items,
+                    "Missing removal findings")
+    require(comparisons == sorted(expected_targets["baseline"].keys() | expected_targets["candidate"].keys())
+            and lost.keys() <= compared and added.keys() <= compared, "Incomplete comparison row inventory")
+    require(all(inventory_nonnegative(x) for x in e["counts"].values()) and e["counts"] == inventory_counts(e),
+            "Invalid inventory evidence totals")
+
+
+def reduce_test_inventory(checks, evidence, evidence_present=True):
+    """Only a complete, consistent check and evidence inventory can pass."""
+    try:
+        validate_inventory_evidence(evidence)
+        require(checks == test_inventory_checks(evidence) and [x["id"] for x in checks] == list(TEST_IDS),
+                "Invalid required check inventory")
+        require(evidence_present and evidence["complete"] and
+                all(x["outcome"] not in ("BLOCKED", "NOT RUN") for x in checks), "Required evidence incomplete")
+    except (Problem, ValueError, TypeError, KeyError, AttributeError):
+        return "BLOCKED"
+    return "FAIL" if any(x["outcome"] == "FAIL" for x in checks) else "PASS"
+
+
+def execute_test_inventory(args):
+    e = inventory_evidence()
+    result = dict(schema_version=1, command="test-inventory", mission=None, derived=True, verifier=None,
+                  baseline=None, candidate_tree=None, checks=[], mechanical_outcome="BLOCKED", evidence=[],
+                  limitations=["Mechanical comparison of recorded evidence only; argv is never executed.",
+                               "Recordings do not establish execution truth, collection completeness, test body "
+                               "or semantic preservation, or acceptance.",
+                               "Raw snapshot is not publication equivalence."])
+    scratch_dir = None
+    try:
+        repo, snap = absolute(args.repo), absolute(args.snapshot)
+        input_paths = {key: getattr(args, key) for key in TEST_INPUTS}
+        out = newdir(args.out, [repo, snap, absolute(args.assignment), *map(os.path.abspath, input_paths.values())])
+        phase = "Expected candidate tree"
+        try:
+            e["expected_tree"] = oid(args.tree)
+            phase = "Python/Git prerequisites"
+            i2_requirements()
+            phase = "Assignment input"
+            a = assignment(args.assignment)
+            e["mission"] = result["mission"] = a["mission"]
+            phase = "Repository baseline binding"
+            base_tree = repo_check(repo, a, live=False)
+            phase = "Verifier identity"
+            scratch_dir = Path(tempfile.mkdtemp(prefix="scratch-", dir=out))
+            store = Store(scratch_dir / "objects.git", create=True)
+            result["verifier"] = verifier(store)
+            phase = "Pinned baseline reconstruction"
+            commit = a["repository"]["base_commit"]
+            actual_base = base_entries(repo, commit, store)
+            require(store.tree(actual_base) == base_tree, "Baseline reconstruction mismatch", "FAIL")
+            e["baseline"] = result["baseline"] = dict(commit=commit, tree=base_tree)
+            phase = "Retained snapshot and authorized scope"
+            _, base, candidate = i2_snapshot(snap, args.tree, store, a, base_tree, "test-inventory")
+            i2_scope(a, base, candidate, actual_base)
+            e["candidate_tree"] = result["candidate_tree"] = args.tree
+            result["evidence"].append(str(snap))
+        except (Problem, OSError, ValueError, KeyError, TypeError, RecursionError, subprocess.SubprocessError) as exc:
+            outcome = exc.outcome if isinstance(exc, Problem) else "BLOCKED"
+            reason = phase + " unavailable or invalid"
+            if isinstance(exc, Problem) and outcome == "FAIL":
+                reason = str(exc)
+            inventory_issue(e, IDENTITY, outcome, reason)
+            for cid in TEST_IDS[1:]:
+                inventory_issue(e, cid, "BLOCKED", "Identity precondition unavailable; category not attempted")
+        raw = dict.fromkeys(TEST_INPUTS)
+        for key, path in input_paths.items():
+            try:
+                raw[key] = readfile(path)
+            except (Problem, OSError, ValueError) as exc:
+                endpoint = {"baseline_inventory": "baseline", "candidate_inventory": "candidate"}.get(key)
+                inventory_issue(e, TEST_INPUTS[key], "BLOCKED", "Required input unreadable or unsafe", endpoint=endpoint)
+                print(documentation_error(exc), file=sys.stderr)
+            else:
+                e["inputs"][key] = hashlib.sha256(raw[key]).hexdigest()
+        if e["candidate_tree"] is not None:
+            scan_test_inventories(e, raw)
+        e["issues"].sort(key=lambda x: (TEST_IDS.index(x["check_id"]),
+                                       (None, *TEST_ENDPOINTS).index(x["endpoint"]),
+                                       x["configuration"] or "", x["target"] or "", x["reason"]))
+        checks = test_inventory_checks(e)
+        e["complete"] = all(row["outcome"] not in ("BLOCKED", "NOT RUN") for row in checks)
+        validate_inventory_evidence(e)
+        payload = jsonbytes(e)
+        write(out / TEST_EVIDENCE, payload)
+        result["evidence"].append(TEST_EVIDENCE)
+        result["checks"] = checks
+        result["mechanical_outcome"] = reduce_test_inventory(checks, e, readfile(out / TEST_EVIDENCE) == payload)
+        write(out / "result.pending", jsonbytes(result))
+        os.link(out / "result.pending", out / "result.json", follow_symlinks=False)
+        os.unlink(out / "result.pending")
+        print(json.dumps(dict(result=str(out / "result.json"), mechanical_outcome=result["mechanical_outcome"])))
+        return {"PASS": 0, "FAIL": 1, "BLOCKED": 2}[result["mechanical_outcome"]]
+    except (Problem, OSError, ValueError, KeyError, TypeError) as exc:
+        print(str(exc), file=sys.stderr)
+        print(json.dumps(dict(command="test-inventory", mechanical_outcome="BLOCKED", reason=documentation_error(exc))))
+        return 2
+    finally:
+        if scratch_dir is not None:
+            shutil.rmtree(scratch_dir)
+
+
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     subs = p.add_subparsers(dest="command", required=True)
-    for command in ("status", "freeze", "scope", "validate", "diff", "replay", "docs"):
+    for command in ("status", "freeze", "scope", "validate", "diff", "replay", "docs", "test-inventory"):
         q = subs.add_parser(command)
         q.add_argument("--out", required=True)
-        if command in ("status", "freeze", "scope", "validate", "docs"):
+        if command in ("status", "freeze", "scope", "validate", "docs", "test-inventory"):
             q.add_argument("--repo", required=True)
             q.add_argument("--assignment", required=True)
         if command == "status":
             q.add_argument("--remote", action="store_true")
         if command == "freeze":
             q.add_argument("--label", required=True)
-        if command in ("scope", "validate", "docs"):
+        if command in ("scope", "validate", "docs", "test-inventory"):
             q.add_argument("--snapshot", required=True)
             q.add_argument("--tree", required=True)
         if command == "validate":
@@ -1644,12 +2226,18 @@ def parser():
             q.add_argument("--to-tree", required=True)
         if command == "replay":
             q.add_argument("--patch", required=True)
+        if command == "test-inventory":
+            q.add_argument("--matrix", required=True)
+            q.add_argument("--baseline-inventory", required=True)
+            q.add_argument("--candidate-inventory", required=True)
     return p
 
 
 def execute(args):
     if args.command == "docs":
         return execute_docs(args)
+    if args.command == "test-inventory":
+        return execute_test_inventory(args)
     result = {"schema_version": 1, "command": args.command, "mission": None, "derived": True,
               "verifier": None, "baseline": None, "candidate_tree": None, "checks": [],
               "mechanical_outcome": "BLOCKED", "evidence": [],
