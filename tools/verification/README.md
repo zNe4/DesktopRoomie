@@ -1,7 +1,7 @@
-# Local verification toolkit — DR-W02 I1
+# Local verification toolkit — DR-W02 I1 and I2-A
 
 This standard-library Python CLI checks raw Git candidate identity, scope and patch
-reconstruction. Results are derived evidence, subordinate to the explicit assignment
+reconstruction, plus documentation in a frozen candidate. Results are derived evidence, subordinate to the explicit assignment
 and [approved specification](../../docs/plans/DR-W02-SPECIFICATION.md).
 It cannot grant semantic review, acceptance or publication authority.
 
@@ -15,6 +15,7 @@ python3 -B tools/verification/verify.py scope --repo ROOT --assignment FILE --sn
 python3 -B tools/verification/verify.py validate --repo ROOT --assignment FILE --snapshot DIR --tree FULL_TREE --out NEW_DIR [--live]
 python3 -B tools/verification/verify.py diff --from DIR --from-tree FULL_TREE --to DIR --to-tree FULL_TREE --out NEW_DIR
 python3 -B tools/verification/verify.py replay --from DIR --from-tree FULL_TREE --to DIR --to-tree FULL_TREE --patch FILE --out NEW_DIR
+python3 -B tools/verification/verify.py docs --repo ROOT --assignment FILE --snapshot DIR --tree FULL_TREE --out NEW_DIR
 ```
 
 Each subcommand has `--help`. Invoke the ordinary source file directly; symlink
@@ -157,3 +158,111 @@ assets, application, Rust, GPU or X11 components. Test names map to specificatio
 categories I1-T01 through I1-T14, including injected failures and remote outcomes.
 These tests do not satisfy independent source review or the final DR-W02 portability
 exercise, and make no native desktop acceptance claim.
+
+
+## Documentation checkpoint (I2-A)
+
+`docs` validates the expected candidate, baseline, assignment compatibility and
+scope with the I1 foundation. It reads only retained blobs as documentation inputs;
+working files cannot satisfy a link missing from the snapshot. The six existing
+operations retain their interfaces, check IDs and first-error behavior.
+`test-inventory` is deferred to its separately authorized checkpoint.
+
+The authoritative grammar, exclusions and schemas are in
+[Part C of the specification](../../docs/plans/DR-W02-SPECIFICATION.md#part-c--ratified-i2-interface).
+The documentation scan covers every candidate path ending in `.md` or `.markdown`
+(ASCII case-insensitive), including unchanged inbound links. Markdown symlinks,
+invalid UTF-8, NUL and bare CR block scanning. LF and CRLF are supported. Locations
+are physical lines and Unicode code-point columns, both starting at one.
+
+Supported constructs include top-level fenced code, matched backtick spans,
+ASCII punctuation escapes, inline links/images, HTTP(S) autolinks and
+supported top-level ATX headings. Labels/headings allow the specified simple
+formatting; headings allocate collision-aware Unicode slugs using `str.lower()`
+and the Unicode database identified in evidence. Reference links, unsupported
+HTML, Setext/container headings, ambiguous code contexts and unsupported
+potential link syntax are BLOCKED. The exact bounded numeric subscripts,
+protocol arrays, seconds intervals and indented protocol payloads in Part C are
+literal prose with strict link/reference precedence. They do not exclude nearby
+links or entire files. This is a conservative contract, not a general Markdown
+renderer or a claim of exact GitHub equivalence.
+
+R5 reserves an exact first-line `---` for bounded flat metadata. The complete
+envelope must have unique ASCII keys, bounded unquoted values and an exact
+closing delimiter. A malformed reserved envelope blocks the scan. Exact
+`<br>` is allowed only after inline content on the same prose or table line.
+Links on either side are resolved separately. A matched backtick span may
+cross lines only within an established top-level ordinary paragraph. Scan and
+reference protection share its proved exclusion, and links retain physical
+coordinates. A single certified top-level ordered item may contain a
+blank-separated fence whose opener, payload and closer satisfy the prescribed
+item margin. Each exclusion must be proved in full before parsing resumes.
+
+Relative targets resolve segment by segment in the candidate tree, including
+implicit directories. Root escapes and symlink traversal block resolution.
+Percent escapes decode once as strict UTF-8; encoded separators, dot segments,
+controls and residual percent signs are rejected. Markdown fragments require
+a complete heading inventory. An ordinary link to a regular non-Markdown
+blob may cite an inclusive `L1` or `L1-L2` fragment in the supported UTF-8 text
+envelope. Bounds and line counts come from the frozen blob. A passing check
+establishes line existence and order. Definitive missing targets or anchors,
+reversed ranges and out-of-bounds lines fail. Source-line evidence keeps the
+existing schema and reports the frozen blob identity and resolution reason.
+External availability is always NOT RUN; no network request is made.
+
+Whitespace applies only to added candidate lines of changed regular Markdown
+blobs, selected by `difflib.SequenceMatcher` with `autojunk=False` over raw physical
+lines retaining endings. New files and former nonregular paths use an empty
+baseline. Trailing ASCII spaces/tabs, spaces immediately before indentation tabs
+and added blank lines at EOF fail. Historical unchanged lines are retained.
+There is no hard-break exception. Separate required `git diff --check` checks
+remain applicable.
+
+A safe new output contains `documentation.json` and the common `result.json`.
+The documentation schema records verified identities, coverage completeness,
+per-path scans, anchors, links with separate target/anchor outcomes, whitespace
+violations, issues and actual counts. Partial evidence uses null identities where
+unverified, preserves findings already determined and explains blocked categories.
+It contains no absolute input paths. The common result references the snapshot
+and command evidence. Unsafe destinations are refused; collisions never overwrite
+retained evidence. Interrupted/incomplete writes are not completed evidence.
+
+Exactly these ordered checks appear once each:
+
+1. `I2-IDENTITY`
+2. `I2-DOC-SCAN`
+3. `I2-DOC-WHITESPACE`
+4. `I2-DOC-TARGETS`
+5. `I2-DOC-ANCHORS`
+6. `I2-DOC-EXTERNAL`
+
+The dedicated reducer preserves all FAIL and BLOCKED items. Within categories
+and overall, required BLOCKED/incomplete/unperformed work takes precedence over
+FAIL (exit 2); definitive failure without blockers exits 1. Complete successful
+applicable coverage exits 0, allowing explicit zero-item NOT APPLICABLE and the
+deliberate external NOT RUN. A blocked grammar scan cannot establish complete link
+or fragment coverage. Both failure and blocking counts remain in category reasons.
+Mechanical PASS grants no source review, publication or acceptance.
+
+The new synthetic fixtures cover grammar precedence, actual historical literal
+forms, target isolation, added-only whitespace, exact evidence/check inventories,
+partial and mixed outcomes, frozen-input operation, exclusive output safety and
+nonmutation. All original 32 I1 test identities and bodies remain required.
+Full candidate-wide scans must also be run and actual FAIL/BLOCKED incompatibilities
+reported. This checkpoint does not repair historical documentation, implement
+inventory comparison, satisfy independent source review or complete DR-W02-I2.
+
+
+Inline links are checked before task-list markers, including labels `x`, `X` and
+space. A non-link task marker requires a whitespace or end-of-line boundary;
+malformed link/reference continuations remain unsupported. Inherited list and
+blockquote context is established before heading/fence recognition, so an
+indented container heading cannot allocate a supported anchor and a nested fence
+cannot silently exclude its contents as supported top-level code.
+
+
+Container prefixes use a shared lexical walk for repeated or mixed quote/list
+markers, including marker-only lines. That context applies to both fence and
+heading recognition. The walk preserves thematic breaks, escapes, matched inline
+code and top-level excluded fences; it adds no container rendering or grammar
+exemptions.

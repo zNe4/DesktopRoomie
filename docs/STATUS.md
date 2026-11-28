@@ -8,7 +8,15 @@
 
 ## Active work and next gate
 
-**DR-W01 — OWNER ACCEPTED, 2026-11-26; DR-W01-F closeout awaiting focused independent review.** The owner granted acceptance following DR-W01-D-R1 independent assessment PASS, including successful cold-start and incremental-review exercises. Exact accepted C-R1 cumulative patch SHA-256: `a6a6f20ddcc5330fd064e3a9c88741c935d817a2c7ad08c5e20f78fb22b5ea1b`, over `4dc65ca8a80d1b0bd29a88b29cb3724b78eaeeaa` on `dr-w01`. The [final acceptance record](plans/DR-W01-SPECIFICATION.md#12-final-acceptance-and-dr-w01-f-closeout--2026-11-26) owns candidate inventory, review provenance, preservation and limitations. F records acceptance in three authorized documents; it does not alter the accepted operational policies. Git publication remains separate: HEAD is unchanged and the F live remote check returned no `dr-w01` ref. No commit, push or merge is authorized here; stop for independent closeout review. No next mission or DR-W02 implementation is authorized.
+**DR-W02-I2-A — TECHNICALLY ACCEPTED — OWNER APPROVED, 2026-11-28.** The accepted
+raw implementation tree is `0578a8062f5f94da2da5774c676cdcea7536f1f0`.
+The [acceptance closeout](plans/DR-W02-SPECIFICATION.md#i2-a-acceptance-closeout)
+records the independent review, finding closures, local verification and evidence
+limits. DR-W02-I2-A-F proceeds to independent documentation review. I2-B is the
+next eligible checkpoint and requires separate authorization. The mandatory
+DR-W02 portability and cold-start exercise remains pending.
+
+**DR-W01 — OWNER ACCEPTED, 2026-11-26.** The owner granted acceptance following DR-W01-D-R1 independent assessment PASS, including successful cold-start and incremental-review exercises. Exact accepted C-R1 cumulative patch SHA-256: `a6a6f20ddcc5330fd064e3a9c88741c935d817a2c7ad08c5e20f78fb22b5ea1b`, over `4dc65ca8a80d1b0bd29a88b29cb3724b78eaeeaa` on `dr-w01`. The [final acceptance record](plans/DR-W01-SPECIFICATION.md#12-final-acceptance-and-dr-w01-f-closeout--2026-11-26) owns candidate inventory, review provenance, preservation and limitations. At the DR-W01-F checkpoint, the closeout awaited focused independent review and the live remote check returned no `dr-w01` ref.
 
 **D3-C-I2 — paused, preserved separately, technically unaccepted.** `checkpoint/d3c-i2` is locally and remotely `197126db36190cfe72f46febfed7ae31c947b8a7`. No continuation or acceptance is granted here. Detailed private review evidence/finding dispositions require an explicitly identified, owner-authorized handoff; preservation alone does not establish review PASS. Do not infer a clean finding ledger from its absence here.
 

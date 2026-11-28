@@ -669,6 +669,1024 @@ class Contract(unittest.TestCase):
             self.assertEqual(p.returncode, 0)
             self.assertIn(b"--out", p.stdout)
 
+class Documentation(unittest.TestCase):
+    """I2-A contract expectations, independent of the parser's own output."""
+
+    def scan(self, files, old=None):
+        data = {}
+        def entries(items):
+            result = {}
+            for path, value in items.items():
+                mode, raw = value if isinstance(value, tuple) else ("100644", value)
+                raw = raw.encode() if isinstance(raw, str) else raw
+                blob = __import__("hashlib").sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+                data[blob] = raw
+                result[path] = (mode, blob)
+            return result
+        baseline, candidate = entries(old or {}), entries(files)
+        class Blobs:
+            def get(self, blob, kind):
+                self_kind = kind
+                assert self_kind == "blob"
+                return data[blob]
+        e = v.documentation("fixture", "1" * 40)
+        e.update(baseline={"commit": "2" * 40, "tree": "3" * 40}, candidate_tree="1" * 40)
+        v.scan_documentation(e, baseline, candidate, Blobs())
+        checks = v.documentation_checks(e)
+        e["complete"] = not any(c["outcome"] == "BLOCKED" for c in checks)
+        return e, checks, v.reduce_docs(checks, e)
+
+    def assert_outcome(self, text, outcome="PASS", extra=None):
+        files = {"source.md": text, **(extra or {})}
+        e, checks, actual = self.scan(files)
+        self.assertEqual(actual, outcome, e["issues"])
+        self.assertEqual([c["id"] for c in checks], list(v.DOC_IDS))
+        return e
+
+    def test_I2_links_images_fragments_new_and_duplicates(self):
+        e = self.assert_outcome('[**report**](report.md#result-x_y) ![a](a%20b.png)\n'
+                                '[d](dir/) [root](./) [same](#here) <HTTPS://example.invalid/a>\n# Here\n',
+                                extra={"report.md": '# **Result** `x_y`\n', "a b.png": b"x", "dir/file": b"y"})
+        self.assertEqual(e["counts"]["local_links"], 5)
+        self.assertEqual(e["counts"]["external_links"], 1)
+        self.assertEqual(e["counts"]["fragment_links"], 2)
+        self.assertEqual(e["links"][0]["target"], "report.md")
+        self.assertEqual(e["links"][-1]["target_outcome"], "NOT RUN")
+        for headings, expected in (("# Foo\n# Foo-1\n# Foo\n", ["foo", "foo-1", "foo-2"]),
+                                   ("# Foo\n# Foo\n# Foo-1\n", ["foo", "foo-1", "foo-1-1"])):
+            e = self.assert_outcome(headings)
+            self.assertEqual([a["slug"] for a in e["anchors"]], expected)
+
+    def test_I2_real_status_unicode_slug_and_formatting(self):
+        e = self.assert_outcome('# 12. Final acceptance and DR-W01-F closeout — 2026-11-26\n'
+                                '[status](#12-final-acceptance-and-dr-w01-f-closeout--2026-11-26)\n'
+                                '# Résumé — Étape 2\n# **Result** `x_y`\n'
+                                '# [**Report**](report.md) ![Alt](picture)\n'
+                                '# *one* __two__ ~~three~~ a_b \\*literal\\*\n',
+                                extra={"report.md": "", "picture": b"x"})
+        self.assertEqual([a["slug"] for a in e["anchors"]], [
+            '12-final-acceptance-and-dr-w01-f-closeout--2026-11-26', 'résumé--étape-2',
+            'result-x_y', 'report-alt', 'one-two-three-a_b-literal'])
+        # str.lower, no normalization, no whitespace/hyphen collapsing.
+        e = self.assert_outcome('# İ A  B e\u0301\n')
+        self.assertEqual(e['anchors'][0]['slug'], 'i\u0307-a--b-e\u0301')
+
+    def test_I2_code_runs_fences_escape_context(self):
+        cases = ['`[missing](gone)`\n', '``a ` [x](gone)``\n',
+                 '~~~ lang\n[x](gone)\n~~~~\n', '````\n```\n[x](gone)\n````\n',
+                 '\\[escaped\\] \\!\\[literal\\] a < b\n',
+                 '- [x] task [ok](target)\n> [ok](target)\n',
+                 '```same line``` [ok](target)\n']
+        for text in cases:
+            with self.subTest(text=text):
+                self.assert_outcome(text, extra={"target": b"x"})
+        for text in ('`unmatched\n', '```\n[x](missing)\n', '~~~\n```\n',
+                     '> ```\n[x](missing)\n', '    ```\n[x](missing)\n'):
+            with self.subTest(text=text):
+                e = self.assert_outcome(text, "BLOCKED")
+                self.assertFalse(e['links'])
+        e = self.assert_outcome('``` a`\n', 'BLOCKED')
+        self.assertTrue(e['issues'])
+
+    def test_I2_unsupported_references_html_headings(self):
+        for text in ('[a][id]\n', '[a][]\n', '[id]\n[id]: target\n',
+                     '[id]: target\n[id]\n', 'name[0]\n[0]: target\n',
+                     '[a, b]\n[a, b]: target\n', '[a]\n(target)\n',
+                     '<a id="x">[bad](missing)</a>\n', '<!-- [bad](missing)\n# Hidden\n',
+                     '<person@example.invalid>\n', 'Text\n===\n',
+                     'Text\n---\n', '> # Nested\n', '- # Nested\n', '    # Indented\n',
+                     '# unpaired *text\n', '# **nested _style_**\n', '# &amp;\n', '# 🎉\n',
+                     '# a\u00a0b\n'):
+            with self.subTest(text=text):
+                self.assert_outcome(text, 'BLOCKED', extra={'target': b'x'})
+        e = self.assert_outcome('<div>\n[bad](missing)\n# Hidden\n', 'BLOCKED')
+        self.assertEqual(e['links'], [])
+        e = self.assert_outcome('[x](#good)\n# Good\nText\n===\n', 'BLOCKED')
+        self.assertEqual(e['links'][0]['anchor_outcome'], 'BLOCKED')
+
+    def test_I2_destination_encoding_and_resolution(self):
+        for dest in ('a%20b.md', '<a b.md>', 'r%C3%A9sum%C3%A9.md', 'folder/../a%20b.md', './a%20b.md'):
+            with self.subTest(dest=dest):
+                self.assert_outcome('[x](' + dest + ')\n', extra={
+                    'a b.md': '', 'résumé.md': '', 'folder/item': b'x'})
+        for dest in ('a%2Fb.md', 'a%2520b.md', '%2e/x', '%2E%2e/x', 'a%3fb', 'a%23b',
+                     'a%00b', 'a%7fb', 'a%5cb', 'a%xx', 'a%FF', '//host/x', '/root',
+                     'ftp://example/x', 'mailto:x@example', 'a?query', '#', '#a#b', '../escape',
+                     'a//b', 'a\\b', 'a(b)', 'a "title"', 'a&amp;b', '<a\\b>'):
+            with self.subTest(dest=dest):
+                self.assert_outcome('[x](' + dest + ')\n', 'BLOCKED')
+        for dest in ('absent', 'a/file', 'a/'):
+            self.assert_outcome('[x](' + dest + ')\n', 'FAIL', extra={'a': b'file'})
+        for dest in ('link', 'link/../a', 'link/child'):
+            self.assert_outcome('[x](' + dest + ')\n', 'BLOCKED', extra={'link': ('120000', '../outside'), 'a': b'x'})
+        for text in ('![x](source.md#x)\n# x\n', '[x](file#x)\n', '[x](dir/#x)\n'):
+            self.assert_outcome(text, 'BLOCKED', extra={'file': b'x', 'dir/item': b'x'})
+        self.assert_outcome('[x](source.md#missing)\n', 'FAIL')
+        self.assert_outcome('[x](#Case)\n# Case\n', 'FAIL')
+        self.assert_outcome('[x](#a%20b)\n# a b\n', 'FAIL')
+        self.assert_outcome('[x](#a+b)\n# a+b\n', 'FAIL')
+        self.assert_outcome('[x](#r%C3%A9sum%C3%A9)\n# Résumé\n')
+
+    def test_I2_candidate_symlink_encoding_physical_locations(self):
+        for raw in (b'\xff', b'a\0b', b'a\rb'):
+            e, _, outcome = self.scan({'s.md': raw})
+            self.assertEqual(outcome, 'BLOCKED')
+            self.assertEqual(e['paths'][0]['added_lines_checked'], 0)
+        e, _, outcome = self.scan({'s.MARKDOWN': ('120000', '/outside')})
+        self.assertEqual(outcome, 'BLOCKED')
+        self.assertFalse(e['paths'][0]['heading_complete'])
+        e = self.assert_outcome('é [x](missing)\r\n', 'FAIL')
+        self.assertEqual((e['links'][0]['line'], e['links'][0]['column']), (1, 3))
+        e = self.assert_outcome('a\u2028b [x](missing)\n', 'FAIL')
+        self.assertEqual(e['links'][0]['line'], 1)
+        self.assertEqual(e['links'][0]['column'], 5)
+
+    def test_I2_added_only_whitespace_exact_alignment(self):
+        old = '# Title  \nuntouched \t\nlast\n'
+        new = '# Title  \nuntouched \t\nlast\nnew \n \tindent\n\n'
+        e, checks, outcome = self.scan({'s.md': new}, {'s.md': old})
+        self.assertEqual(outcome, 'FAIL')
+        self.assertEqual(e['paths'][0]['added_lines_checked'], 3)
+        self.assertEqual([(w['line'], w['rule']) for w in e['whitespace']], [
+            (4, 'trailing-whitespace'), (5, 'space-before-tab'), (6, 'blank-at-eof')])
+        e, _, outcome = self.scan({'s.md': 'old  \nnew\n'}, {'s.md': 'old  \n'})
+        self.assertEqual(outcome, 'PASS')
+        self.assertEqual(e['whitespace'], [])
+        e, _, outcome = self.scan({'s.md': 'a\r\nb\r\n'}, {'s.md': 'a\r\n'})
+        self.assertEqual(outcome, 'PASS')
+        self.assertEqual(e['paths'][0]['added_lines_checked'], 1)
+        e, _, outcome = self.scan({'s.md': 'x\n'}, {'s.md': ('120000', 'elsewhere')})
+        self.assertEqual(e['paths'][0]['added_lines_checked'], 1)
+        e, checks, outcome = self.scan({'s.md': 'x\n'}, {'s.md': 'x\n', 'deleted.md': 'bad \n'})
+        self.assertEqual(outcome, 'PASS')
+        self.assertEqual(next(c['outcome'] for c in checks if c['id'] == 'I2-DOC-WHITESPACE'), 'NOT APPLICABLE')
+
+    def test_I2_numeric_and_literal_array_precedence(self):
+        for text in ('- data[0] = frozen destination;\n- data[1] = source indication 1;\n',
+                     '[magic, version, screen_num, control_xid, epoch, lifecycle, body_xid]\n',
+                     '[\n a,\n b\n]\n',
+                     '[magic, version, control_xid, epoch,\n request_id_low, request_id_high, command]\n',
+                     'data[0] [ok](target)\n', 'data[1] ![0](target)\n',
+                     '[0](target)\n', '[a, b](target)\n', '![a, b](target)\n',
+                     '`name[symbol]` \\[literal\\]\n'):
+            self.assert_outcome(text, extra={'target': b'x'})
+        for text in ('data[0] [x](missing)\n', '[a, b](missing)\n', '![0](missing)\n'):
+            self.assert_outcome(text, 'FAIL')
+        for text in ('name [0]\n', 'data[-1]\n', 'data[x]\n', '[unknown]\n',
+                     '[a, b,]\n', '[[a,b]]\n', '[a, "b"]\n', '[a,b]\n[ref]\n',
+                     'data[0](\n', 'data[0]\n(target)\n', 'data[0]\n[ref]\n',
+                     '[a,b][ref]\n', '![a,b]\n', '[a,b]: target\n', '[a,b]\n[a,b]: target\n',
+                     '[a,b]: target\n[a,b]\n', '[a,b]\n    [bad, context]\n',
+                     '[a,\n    b]\n', '[a,\n\nb]\n'):
+            self.assert_outcome(text, 'BLOCKED')
+
+    def test_I2_seconds_intervals_and_real_formatted_prose(self):
+        for text in ('measure over **[2 s, 12 s)**, so this does not establish strict readiness.\n',
+                     '- sample the monotonic interval `[2s,12s)`;\n',
+                     '**[2s,12s)** [ok](target)\n', '[2s,12s) ordinary prose\n',
+                     '[2s,12s) text](target)\n', '![2s,12s) label](target)\n',
+                     '[0 s , 0 s )\n', '\\[2s,12s) `![2s,12s)`\n'):
+            self.assert_outcome(text, extra={'target': b'x'})
+        self.assert_outcome('[2s,12s) [x](missing)\n', 'FAIL')
+        self.assert_outcome('[2s,12s) label](missing)\n', 'FAIL')
+        for text in ('[2s,12s]\n', '[a,b)\n', '[-2s,12s)\n', '[2.5s,12s)\n',
+                     '[2ms,12ms)\n', '[2s,\n12s)\n', '![2s,12s)\n', '[[2s,12s)\n',
+                     '[2s,12s)]\n', '[2s,12s)(target)\n', '[2s,12s)[ref]\n',
+                     '[2s,12s)][]\n', '[2s,12s)]: target\n', '[2s,12s) label](\n'):
+            self.assert_outcome(text, 'BLOCKED')
+
+    def test_I2_protocol_actual_payloads_and_surrounding_links(self):
+        request = ('SendEvent(false, control_xid, NO_EVENT,\n  ClientMessage(\n'
+                   '    window = control_xid,\n    type = _DESKTOPROOMIE_REQUEST,\n'
+                   '    format = 32,\n    data = [\n      (version << 16) | command,\n'
+                   '      request_id_low,\n      request_id_high,\n      reply_xid,\n      epoch\n    ]))\n')
+        response = request.replace('command,', 'status,').replace('reply_xid,\n      epoch', 'control_xid,\n      detail').replace('_REQUEST', '_REPLY')
+        icccm = ('SendEvent(\n  false,\n  body_root,\n  SUBSTRUCTURE_NOTIFY | SUBSTRUCTURE_REDIRECT,\n'
+                 '  ClientMessage(\n    window = body,\n    type = WM_CHANGE_STATE,\n'
+                 '    format = 32,\n    data = [IconicState(3), 0, 0, 0, 0]\n  )\n)\n')
+        for payload in (request, response, icccm,
+                        '    data = [a, 2, Call(3), (version << 16) | status]))\n',
+                        '    data = [\n       one,\n       two\n    ])\n',
+                        '    data = [\n      one,\n      two\n    ]\n'):
+            with self.subTest(payload=payload):
+                e = self.assert_outcome('[before](target)\n' + payload + '[after](target)\n', extra={'target': b'x'})
+                self.assertEqual(len(e['links']), 2)
+                self.assert_outcome(payload + '[after](missing)\n', 'FAIL')
+                self.assert_outcome('[before](missing)\n' + payload, 'FAIL')
+        # Independent indented links stay unsupported; only a complete bracket payload is exempt.
+        for text in ('    [ok](target)\n', '    [bad](missing)\n',
+                     '- container\n    data = [one, two]\n',
+                     '>     data = [one, two]\n',
+                     '    data = [one, two]\n[id]: target\n',
+                     '[id]: target\n    data = [one, two]\n'):
+            self.assert_outcome(text, 'BLOCKED', extra={'target': b'x'})
+
+    def test_I2_protocol_negative_layouts_no_partial_exemptions(self):
+        for text in ('    data = [a, b\n', '    data = [a, b,]\n', '    data = [a b]\n',
+                     '   data = [a, b]\n', '\tdata = [a,b]\n', '    data = [[a,b], c]\n',
+                     '    data = ["a", b]\n', '    data = [a + 1, b]\n', '    data = [a, b])))\n',
+                     '    data = [a,b] comment\n', '    data = [a,b](target)\n',
+                     '    data = [a,b][ref]\n', '    data = [[x](target), b]\n',
+                     '    data = [![x](target), b]\n', '    data = [a,b] [x](target)\n',
+                     '    data = [\n      a,\n     b\n    ]\n',
+                     '    data = [\n    a,\n    b\n    ]\n',
+                     '    data = [\n      a,\n\n      b\n    ]\n',
+                     '    data = [\n      a\n      b\n    ]\n',
+                     '    data = [\n      a,\n      b,\n    ]\n',
+                     '    data = [\n      a,\n      b\n     ]\n'):
+            with self.subTest(text=text):
+                self.assert_outcome(text, 'BLOCKED', extra={'target': b'x'})
+        self.assert_outcome('```\n    data = ["a", b]\n```\n')
+        self.assert_outcome('    data = \\[a,b\\]\n')
+
+    def test_I2_evidence_reducer_zero_mixed_and_missing(self):
+        e, checks, outcome = self.scan({'file': b'x'})
+        self.assertEqual(outcome, 'PASS')
+        self.assertTrue(e['complete'])
+        self.assertEqual([c['outcome'] for c in checks], ['PASS'] + ['NOT APPLICABLE']*4 + ['NOT RUN'])
+        self.assertEqual(v.reduce_docs(checks[:-1], e), 'BLOCKED')
+        self.assertEqual(v.reduce_docs(checks + checks[:1], e), 'BLOCKED')
+        self.assertEqual(v.reduce_docs(checks, e, evidence_present=False), 'BLOCKED')
+        checks[0]['evidence'] = []
+        self.assertEqual(v.reduce_docs(checks, e), 'BLOCKED')
+        e, checks, outcome = self.scan({'a.md': '[broken](missing)\n', 'b.md': '[unsupported]\n'})
+        self.assertEqual(outcome, 'BLOCKED')
+        self.assertTrue(any(i['outcome'] == 'FAIL' for i in e['issues']))
+        self.assertTrue(any(i['outcome'] == 'BLOCKED' for i in e['issues']))
+        targets = next(c for c in checks if c['id'] == 'I2-DOC-TARGETS')
+        self.assertIn('1 failed', targets['reason'])
+        self.assertIn('blocked', targets['reason'])
+        # Same category definitively fails one target and cannot resolve another.
+        e, checks, outcome = self.scan({'a.md': '[broken](missing) [blocked](/absolute)\n'})
+        self.assertEqual(outcome, 'BLOCKED')
+        issues = [i['outcome'] for i in e['issues'] if i['check_id'] == 'I2-DOC-TARGETS']
+        self.assertEqual(issues, ['FAIL', 'BLOCKED'])
+        e, checks, outcome = self.scan({'a.md': 'new \n', 'b.md': '[unknown]\n'})
+        self.assertEqual(outcome, 'BLOCKED')
+        self.assertTrue(any(c['outcome'] == 'FAIL' for c in checks))
+
+    def test_I2_evidence_schema_corruption_cannot_pass(self):
+        e, checks, outcome = self.scan({'a.md': '# Header\n'})
+        self.assertEqual(outcome, 'PASS')
+        for field in e:
+            altered = json.loads(json.dumps(e))
+            del altered[field]
+            self.assertEqual(v.reduce_docs(checks, altered), 'BLOCKED', field)
+        for field in e['counts']:
+            altered = json.loads(json.dumps(e))
+            altered['counts'][field] = True
+            self.assertEqual(v.reduce_docs(checks, altered), 'BLOCKED', field)
+        altered = json.loads(json.dumps(e))
+        altered['paths'][0]['reason'] = ''
+        self.assertEqual(v.reduce_docs(checks, altered), 'BLOCKED')
+        altered = json.loads(json.dumps(e))
+        altered['paths'][0]['scan_outcome'] = 'BLOCKED'
+        self.assertEqual(v.reduce_docs(checks, altered), 'BLOCKED')
+        e, checks, outcome = self.scan({'a.md': 'bad \n', 'b.md': 'fixed\n'}, {'b.md': b'\xff'})
+        self.assertEqual(outcome, 'BLOCKED')
+        whitespace = next(c for c in checks if c['id'] == 'I2-DOC-WHITESPACE')
+        self.assertIn('1 blocked/unperformed and 1 failed', whitespace['reason'])
+
+    def test_I2_continuations_and_uncertain_context_fail_closed(self):
+        for text in ('> ```same line``` [ok](target)\n', '- ``code ` text`` [ok](target)\n'):
+            self.assert_outcome(text, extra={'target': b'x'})
+        for text in ('prefix <!--\n[untrusted](missing)\n-->\n',
+                     'prefix `unclosed\n[untrusted](missing)\n',
+                     '[malformed](\n[untrusted](missing)\n'):
+            e = self.assert_outcome(text, 'BLOCKED')
+            self.assertEqual(e['links'], [])
+        for text in ('data[0]\n(target)\n', '[a, b]\n(target)\n',
+                     '[2s,12s)\n(target)\n', '[a, b]\n[ref]\n',
+                     '[2s,12s)]\n[ref]\n', '![a, b]\n(target)\n'):
+            self.assert_outcome(text, 'BLOCKED')
+        e = self.assert_outcome('[bad](missing/../target)\n', 'FAIL', extra={'target': b'x'})
+        v.validate_documentation(e)
+        self.assertIsNone(e['links'][0]['target'])
+
+
+
+class DocumentationCLI(unittest.TestCase):
+    setUp = Contract.setUp
+    tearDown = Contract.tearDown
+    git = Contract.git
+    save_assignment = Contract.save_assignment
+    output = Contract.output
+    run_cli = Contract.run_cli
+    freeze = Contract.freeze
+    filesystem = Contract.filesystem
+
+    def docs(self, snap, tree, expected=0, **kwargs):
+        return self.run_cli('docs', '--repo', self.repo, '--assignment', self.ap,
+                            '--snapshot', snap, '--tree', tree, expected=expected, **kwargs)
+
+    def add_doc(self, path, content):
+        (self.repo / path).write_text(content)
+        self.a['allowed_changes'].append(path)
+        self.save_assignment()
+
+    def test_I2_cli_frozen_only_and_full_evidence(self):
+        self.add_doc('new.md', '[authority](spec.md#synthetic-authority)\n')
+        snap, tree = self.freeze()
+        (self.repo / 'new.md').write_text('[drift](missing)\n')
+        before = self.filesystem()
+        out, r = self.docs(snap, tree, fresh=True)
+        self.assertEqual(before, self.filesystem())
+        e = json.loads((out / 'documentation.json').read_text())
+        self.assertEqual(e['candidate_tree'], tree)
+        self.assertEqual(e['expected_tree'], tree)
+        self.assertEqual(e['baseline'], {'commit': self.base, 'tree': self.base_tree})
+        self.assertTrue(e['complete'])
+        self.assertEqual([c['id'] for c in r['checks']], list(v.DOC_IDS))
+        self.assertEqual(e['counts']['markdown_paths'], 2)
+        expected = {'schema_version', 'command', 'mission', 'baseline', 'candidate_tree', 'expected_tree',
+                    'complete', 'issues', 'unicode_version', 'paths', 'anchors', 'links', 'whitespace', 'counts'}
+        self.assertEqual(set(e), expected)
+        self.assertEqual(set(e['links'][0]), {'path','line','column','kind','destination','target','fragment',
+                                            'target_outcome','anchor_outcome','reason'})
+        for c in r['checks']:
+            self.assertEqual(c['evidence'], ['documentation.json'])
+        # Repetition has deterministic evidence bytes and no local-path leakage in command evidence.
+        other, _ = self.docs(snap, tree)
+        self.assertEqual((other / 'documentation.json').read_bytes(), (out / 'documentation.json').read_bytes())
+        self.assertNotIn(str(self.root), (out / 'documentation.json').read_text())
+
+    def test_I2_cli_unchanged_inbound_deleted_target_and_removed_anchor(self):
+        (self.repo / 'inbound.md').write_text('[x](target.md#old)\n')
+        (self.repo / 'target.md').write_text('# Old\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'inbound fixture')
+        self.base = self.git('rev-parse', 'HEAD').strip().decode()
+        self.a['repository']['base_commit'] = self.base
+        self.a['allowed_changes'] = ['target.md']
+        self.save_assignment()
+        (self.repo / 'target.md').write_text('# New\n')
+        snap, tree = self.freeze()
+        out, _ = self.docs(snap, tree, expected=1)
+        e = json.loads((out / 'documentation.json').read_text())
+        self.assertEqual(e['links'][0]['anchor_outcome'], 'FAIL')
+        self.assertTrue(e['complete'])
+        (self.repo / 'target.md').unlink()
+        snap, tree = self.freeze()
+        out, _ = self.docs(snap, tree, expected=2)
+        e = json.loads((out / 'documentation.json').read_text())
+        self.assertEqual(e['links'][0]['target_outcome'], 'FAIL')
+        self.assertEqual(e['links'][0]['anchor_outcome'], 'BLOCKED')
+
+    def test_I2_cli_excluded_file_and_required_scope(self):
+        self.add_doc('new.md', '[local](ignored)\n')
+        (self.repo / 'ignored').write_text('exists only locally')
+        snap, tree = self.freeze()
+        before = self.filesystem()
+        out, _ = self.docs(snap, tree, expected=1)
+        self.assertEqual(before, self.filesystem())
+        self.assertEqual(json.loads((out / 'documentation.json').read_text())['links'][0]['target_outcome'], 'FAIL')
+        self.a['allowed_changes'].remove('new.md')
+        self.save_assignment()
+        out, r = self.docs(snap, tree, expected=2)
+        e = json.loads((out / 'documentation.json').read_text())
+        self.assertIsNone(e['candidate_tree'])
+        self.assertIsNone(e['baseline'])
+        self.assertFalse(e['complete'])
+        self.assertEqual(r['checks'][0]['outcome'], 'FAIL')
+
+    def test_I2_cli_partial_invalid_inputs_and_no_mutation(self):
+        snap, tree = self.freeze()
+        for bad in ('abbreviated', '0'*40):
+            before = self.filesystem()
+            out, r = self.docs(snap, bad, expected=2)
+            self.assertEqual(before, self.filesystem())
+            e = json.loads((out / 'documentation.json').read_text())
+            self.assertFalse(e['complete'])
+            self.assertIsNone(e['candidate_tree'])
+            self.assertIsNone(e['baseline'])
+            self.assertEqual(e['expected_tree'], None if bad == 'abbreviated' else bad)
+            self.assertEqual(len(r['checks']), 6)
+        missing_assignment = self.root / 'missing-assignment.json'
+        saved_ap, self.ap = self.ap, missing_assignment
+        out, _ = self.docs(snap, tree, expected=2)
+        self.assertNotIn(str(self.root), (out / 'documentation.json').read_text())
+        self.ap = saved_ap
+        original = self.ap.read_bytes()
+        self.ap.write_text('{"schema_version":1,"schema_version":1}')
+        out, _ = self.docs(snap, tree, expected=2)
+        self.assertTrue((out / 'documentation.json').exists())
+        self.ap.write_bytes(original)
+        (snap / 'result.json').unlink()
+        out, _ = self.docs(snap, tree, expected=2)
+        self.assertFalse(json.loads((out / 'documentation.json').read_text())['complete'])
+
+    def test_I2_cli_output_collision_unsafe_symlinks_and_interrupt(self):
+        snap, tree = self.freeze()
+        locations = [self.repo / 'forbidden', self.repo / '.git/forbidden', snap / 'forbidden']
+        out = self.output()
+        out.mkdir()
+        (out / 'keep').write_text('keep')
+        locations.append(out)
+        linked = self.root / 'linked'
+        linked.symlink_to(self.repo, target_is_directory=True)
+        locations.append(linked / 'forbidden')
+        before = self.filesystem()
+        for where in locations:
+            self.docs(snap, tree, expected=2, out=where)
+            self.assertFalse((where / 'result.json').exists())
+        self.assertEqual(before, self.filesystem())
+        self.assertEqual((out / 'keep').read_text(), 'keep')
+        interrupted = self.output()
+        with patch.object(v, 'scan_documentation', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.docs(snap, tree, out=interrupted)
+        self.assertFalse((interrupted / 'result.json').exists())
+        self.docs(snap, tree, expected=2, out=interrupted)
+        self.docs(snap, tree)
+
+    def test_I2_cli_validated_zero_markdown_coverage(self):
+        (self.repo / 'spec.md').rename(self.repo / 'spec.txt')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'zero Markdown fixture')
+        self.base = self.git('rev-parse', 'HEAD').strip().decode()
+        self.a['repository']['base_commit'] = self.base
+        self.a['specification']['path'] = 'spec.txt'
+        self.save_assignment()
+        snap, tree = self.freeze()
+        out, result = self.docs(snap, tree)
+        e = json.loads((out / 'documentation.json').read_text())
+        self.assertTrue(e['complete'])
+        self.assertEqual(e['counts']['markdown_paths'], 0)
+        self.assertEqual(e['paths'], [])
+        self.assertEqual([c['outcome'] for c in result['checks']],
+                         ['PASS'] + ['NOT APPLICABLE'] * 4 + ['NOT RUN'])
+
+    def test_I2_cli_help_and_no_premature_inventory(self):
+        p = subprocess.run([sys.executable, '-B', str(SCRIPT), 'docs', '--help'], capture_output=True)
+        self.assertEqual(p.returncode, 0)
+        self.assertIn(b'--snapshot', p.stdout)
+        p = subprocess.run([sys.executable, '-B', str(SCRIPT), 'test-inventory', '--help'], capture_output=True)
+        self.assertEqual(p.returncode, 2)
+
+
+class FocusedCorrections(unittest.TestCase):
+    scan = Documentation.scan
+    assert_outcome = Documentation.assert_outcome
+
+    def test_F01_inline_links_precede_task_shaped_labels(self):
+        for prefix in ('- ', '+ ', '* ', '1. ', '2) ', '> - '):
+            for label in ('x', 'X', ' '):
+                for destination, expected in (('target', 'PASS'), ('missing', 'FAIL')):
+                    with self.subTest(prefix=prefix, label=label, destination=destination):
+                        e = self.assert_outcome(prefix + '[' + label + '](' + destination + ')\n',
+                                                expected, extra={'target': b'x'})
+                        self.assertEqual(len(e['links']), 1)
+                        self.assertEqual(e['links'][0]['destination'], destination)
+                        self.assertEqual(e['links'][0]['target_outcome'], expected)
+
+    def test_F01_task_marker_boundaries_and_supported_following_links(self):
+        for text in ('- [ ] todo\n', '- [x] done\n', '- [X]\tfinished\n',
+                     '- [x]\n', '> - [X] quoted task\n', '1. [ ] task\n'):
+            e = self.assert_outcome(text)
+            self.assertEqual(e['links'], [])
+        for destination, expected in (('target', 'PASS'), ('missing', 'FAIL')):
+            e = self.assert_outcome('- [x] [link](' + destination + ')\n', expected,
+                                    extra={'target': b'x'})
+            self.assertEqual(len(e['links']), 1)
+        for text in ('- [x]text\n', '- [ ]text\n', '- [X]text\n', '- [x](\n',
+                     '- [x](missing\n', '- [x](target "title")\n', '- [x](a(b))\n'):
+            self.assert_outcome(text, 'BLOCKED', extra={'target': b'x'})
+
+    def test_F01_references_and_malformed_continuations_cannot_be_tasks(self):
+        for text in ('- [x][ref]\n', '- [x][]\n', '- [x]: target\n',
+                     '[x]: target\n- [x]\n', '- [x]\n[x]: target\n',
+                     '- [X]\n(target)\n', '- [ ]\n[ref]\n',
+                     '- [x]\n: target\n', '- [x](\nmissing)\n'):
+            self.assert_outcome(text, 'BLOCKED', extra={'target': b'x'})
+
+    def test_F02_inherited_container_headings_have_no_allocated_anchor(self):
+        cases = ['- item\n  # Hidden\n\n[link](#hidden)\n']
+        cases += ['- item\n' + ' '*indent + '# Hidden\n\n[link](#hidden)\n'
+                  for indent in (1, 2, 3)]
+        cases += ['- item\nlazy continuation\n  # Hidden\n\n[link](#hidden)\n',
+                  '> item\nlazy continuation\n  # Hidden\n\n[link](#hidden)\n',
+                  '- item\n\n  # Hidden\n\n[link](#hidden)\n',
+                  '> item\n  # Hidden\n\n[link](#hidden)\n',
+                  '- # Hidden\n\n[link](#hidden)\n']
+        for text in cases:
+            with self.subTest(text=text):
+                e = self.assert_outcome(text, 'BLOCKED')
+                self.assertFalse(e['paths'][0]['heading_complete'])
+                self.assertNotIn('hidden', [a['slug'] for a in e['anchors']])
+                self.assertEqual(e['links'][-1]['anchor_outcome'], 'BLOCKED')
+
+    def test_F02_inherited_nested_fences_never_exclude_links_as_supported_code(self):
+        exact = '\n- item\n  ```\n  [link](missing)\n  ```\n\n'
+        cases = [exact]
+        cases += ['- item\n' + ' '*indent + marker + '\n  [link](missing)\n' +
+                  ' '*indent + marker + '\n' for indent in (1, 2, 3) for marker in ('```', '~~~')]
+        cases += ['- item\nlazy continuation\n  ```\n  [link](missing)\n  ```\n',
+                  '> item\nlazy continuation\n  ~~~\n  [link](missing)\n  ~~~\n',
+                  '- item\n\n  ```\n  [link](missing)\n  ```\n',
+                  '> item\n  ```\n  [link](missing)\n  ```\n']
+        for text in cases:
+            with self.subTest(text=text):
+                # Unchanged historical lines isolate grammar from added EOF whitespace.
+                e, checks, outcome = self.scan({'source.md': text}, {'source.md': text})
+                self.assertEqual(outcome, 'BLOCKED')
+                self.assertEqual(e['paths'][0]['scan_outcome'], 'BLOCKED')
+                self.assertFalse(e['paths'][0]['heading_complete'])
+                self.assertTrue(any('fence context' in i['reason'] for i in e['issues']))
+                self.assertFalse(any(i['outcome'] == 'FAIL' for i in e['issues']))
+
+    def test_F02_supported_top_level_contexts_list_links_and_literal_payloads(self):
+        for indent in range(4):
+            text = ('Ordinary prose\n' + ' '*indent + '# Visible\n' +
+                    '[link](#visible)\n' + ' '*indent + '```\n[excluded](missing)\n' +
+                    ' '*indent + '```\n')
+            e = self.assert_outcome(text)
+            self.assertEqual([a['slug'] for a in e['anchors']], ['visible'])
+            self.assertEqual(len(e['links']), 1)
+        for text in ('- item\n\n# Visible\n[link](#visible)\n',
+                     '- item\n# Visible\n[link](#visible)\n',
+                     '- item\n\nNew paragraph\n  # Visible\n[link](#visible)\n',
+                     '- item\n\n```\n[excluded](missing)\n```\n',
+                     '- [link](target)\n  ordinary [link](target)\n',
+                     '> ```same line``` [link](target)\n',
+                     'SendEvent(\n  ClientMessage(\n    data = [IconicState(3), 0, 0, 0, 0]\n  )\n)\n',
+                     'SendEvent(\n  ClientMessage(\n    data = [\n      (version << 16) | command,\n'
+                     '      request_id_low,\n      epoch\n    ]))\n[link](target)\n'):
+            self.assert_outcome(text, extra={'target': b'x'})
+
+
+class FocusedCorrectionsCLI(unittest.TestCase):
+    setUp = Contract.setUp
+    tearDown = Contract.tearDown
+    git = Contract.git
+    save_assignment = Contract.save_assignment
+    output = Contract.output
+    run_cli = Contract.run_cli
+    freeze = Contract.freeze
+    docs = DocumentationCLI.docs
+    add_doc = DocumentationCLI.add_doc
+    filesystem = Contract.filesystem
+
+    def test_F01_F02_real_cli_regressions_and_nonmutation(self):
+        self.add_doc('correction.md', '')
+        cases = [('- [x](missing)\n', 1, 'FAIL'),
+                 ('- item\n  # Hidden\n\n[link](#hidden)\n', 2, 'BLOCKED'),
+                 ('\n- item\n  ```\n  [link](missing)\n  ```\n\n', 2, 'BLOCKED')]
+        for text, code, expected in cases:
+            (self.repo / 'correction.md').write_text(text)
+            snap, tree = self.freeze()
+            before = self.filesystem()
+            out, result = self.docs(snap, tree, expected=code, fresh=True)
+            self.assertEqual(before, self.filesystem())
+            self.assertEqual(result['mechanical_outcome'], expected)
+            e = json.loads((out / 'documentation.json').read_text())
+            if code == 1:
+                self.assertEqual(e['links'][0]['target_outcome'], 'FAIL')
+                self.assertEqual(e['counts']['local_links'], 1)
+            else:
+                entry = next(p for p in e['paths'] if p['path'] == 'correction.md')
+                self.assertEqual(entry['scan_outcome'], 'BLOCKED')
+                self.assertFalse(entry['heading_complete'])
+
+
+class CompleteContainerCorrections(unittest.TestCase):
+    scan = Documentation.scan
+    assert_outcome = Documentation.assert_outcome
+
+    def test_F02_R2_exact_reviewed_reproductions(self):
+        cases = ('> > ~~~\n> > ordinary text\n> > ~~~\n',
+                 '> - - ~~~\n>     ordinary text\n> - - ~~~\n',
+                 '-\n  # Hidden\n\n[link](#hidden)\n')
+        for text in cases:
+            with self.subTest(text=text):
+                e = self.assert_outcome(text, 'BLOCKED')
+                self.assertEqual(e['paths'][0]['scan_outcome'], 'BLOCKED')
+                self.assertFalse(e['paths'][0]['heading_complete'])
+                self.assertNotIn('hidden', [a['slug'] for a in e['anchors']])
+        self.assertEqual(e['links'][0]['anchor_outcome'], 'BLOCKED')
+
+    def test_F02_R2_repeated_mixed_fence_prefixes_without_a_depth_limit(self):
+        import itertools
+        tokens = ('>', '-', '+', '*', '1.', '2)')
+        prefixes = [''.join(token+' ' for token in combination)
+                    for length in (2, 3) for combination in itertools.product(tokens, repeat=length)]
+        prefixes += ['>'*32, '> - 1. > + 2) '*12, '  >\t> -\t1. ']
+        for prefix in prefixes:
+            for fence in ('~~~', '~~~~lang', '```', '````lang'):
+                with self.subTest(prefix=prefix, fence=fence):
+                    text = prefix+fence+'\n'+prefix+'ordinary text\n'+prefix+fence+'\n'
+                    e, _, outcome = self.scan({'source.md': text}, {'source.md': text})
+                    self.assertEqual(outcome, 'BLOCKED')
+                    issue = next(i for i in e['issues'] if 'fence context' in i['reason'])
+                    self.assertEqual((issue['line'], issue['column']), (1, len(prefix)+1))
+                    self.assertFalse(e['paths'][0]['heading_complete'])
+
+    def test_F02_R2_marker_only_and_composed_headings_are_unsupported(self):
+        markers = ('-', '+', '*', '1.', '2)', '>', '> >', '> -', '- -', '> 1. -', '1. > -')
+        for marker in markers:
+            cases = (marker+'\n  # Hidden\n\n[link](#hidden)\n',
+                     marker+'\n\n  # Hidden\n\n[link](#hidden)\n',
+                     marker+' # Hidden\n\n[link](#hidden)\n')
+            for text in cases:
+                with self.subTest(marker=marker, text=text):
+                    e = self.assert_outcome(text, 'BLOCKED')
+                    self.assertFalse(e['paths'][0]['heading_complete'])
+                    self.assertNotIn('hidden', [a['slug'] for a in e['anchors']])
+                    self.assertEqual(e['links'][0]['anchor_outcome'], 'BLOCKED')
+
+    def test_F02_R2_marker_only_containers_do_not_make_inherited_fences_top_level(self):
+        for marker in ('-', '+', '*', '1.', '2)', '>', '> >', '> - -', '1. >'):
+            for fence in ('~~~', '```'):
+                text = marker+'\n  '+fence+'\n  [uncertain](missing)\n  '+fence+'\n'
+                with self.subTest(marker=marker, fence=fence):
+                    e = self.assert_outcome(text, 'BLOCKED')
+                    self.assertTrue(any('fence context' in i['reason'] for i in e['issues']))
+                    self.assertEqual(e['links'], [])
+
+    def test_F02_R2_supported_neighboring_contexts_remain_supported(self):
+        for indent in range(4):
+            for fence in ('~~~', '```'):
+                text = (' '*indent+'# Visible\n[ok](#visible)\n'+' '*indent+fence+'\n'
+                        '> > ~~~\n> - - ```\n-\n  # Hidden\n'+' '*indent+fence+'\n')
+                e = self.assert_outcome(text)
+                self.assertEqual([a['slug'] for a in e['anchors']], ['visible'])
+                self.assertEqual(len(e['links']), 1)
+        for text in ('> > ordinary [link](target)\n', '> - - ordinary [link](target)\n',
+                     '> - - ```same line``` [link](target)\n', '> > - [x](target)\n',
+                     '`> > ~~~` and `> - - ~~~`\n', '\\> \\> ~~~\n',
+                     '-\\- ~~~\n', '* * *\n  # Visible\n[ok](#visible)\n',
+                     '- - -\n  # Visible\n[ok](#visible)\n',
+                     '\n---\n  # Visible\n[ok](#visible)\n',
+                     '-\n# Visible\n[ok](#visible)\n',
+                     '> -\n\nNew paragraph\n  # Visible\n[ok](#visible)\n',
+                     '> > ordinary\n\n~~~\n[excluded](missing)\n~~~\n',
+                     '## Request\n\nSendEvent(\n  ClientMessage(\n'
+                     '    data = [\n      (version << 16) | command,\n      epoch\n    ]))\n'
+                     '[ok](target)\n'):
+            with self.subTest(text=text):
+                self.assert_outcome(text, extra={'target': b'x'})
+        # Genuine task-shaped link labels still reach destination validation (F01 CLOSED).
+        self.assert_outcome('> > - [x](missing)\n', 'FAIL')
+        # R5 I2.5 reserves this exact physical-line-1 delimiter for metadata.
+        reserved = self.assert_outcome('---\n  # Visible\n[ok](#visible)\n', 'BLOCKED')
+        self.assertEqual(reserved['anchors'], [])
+        self.assertEqual(reserved['links'], [])
+
+    def test_F02_R2_uncertain_remainder_and_independent_checks(self):
+        for prefix in ('> > ', '> - - ', '1. > - '):
+            e, checks, outcome = self.scan({
+                'a.md': prefix+'~~~\n[uncertain](absent)\n# Hidden\n',
+                'b.md': '[definitive](missing)\n'})
+            self.assertEqual(outcome, 'BLOCKED')
+            self.assertEqual([x['path'] for x in e['links']], ['b.md'])
+            self.assertTrue(any(i['outcome']=='FAIL' and i['path']=='b.md' for i in e['issues']))
+            self.assertTrue(any(i['outcome']=='BLOCKED' and i['path']=='a.md' for i in e['issues']))
+            self.assertNotIn('hidden', [a['slug'] for a in e['anchors']])
+
+
+class CompleteContainerCorrectionsCLI(unittest.TestCase):
+    setUp = Contract.setUp
+    tearDown = Contract.tearDown
+    git = Contract.git
+    save_assignment = Contract.save_assignment
+    output = Contract.output
+    run_cli = Contract.run_cli
+    freeze = Contract.freeze
+    docs = DocumentationCLI.docs
+    add_doc = DocumentationCLI.add_doc
+    filesystem = Contract.filesystem
+
+    def test_F02_R2_cli_reproductions_and_nonmutation(self):
+        self.add_doc('correction.md', '')
+        for text in ('> > ~~~\n> > ordinary text\n> > ~~~\n',
+                     '> - - ~~~\n>     ordinary text\n> - - ~~~\n',
+                     '-\n  # Hidden\n\n[link](#hidden)\n'):
+            (self.repo/'correction.md').write_text(text)
+            snap, tree = self.freeze()
+            before = self.filesystem()
+            out, result = self.docs(snap, tree, expected=2, fresh=True)
+            self.assertEqual(before, self.filesystem())
+            e = json.loads((out/'documentation.json').read_text())
+            self.assertEqual(result['mechanical_outcome'], 'BLOCKED')
+            entry = next(x for x in e['paths'] if x['path']=='correction.md')
+            self.assertEqual(entry['scan_outcome'], 'BLOCKED')
+            self.assertFalse(entry['heading_complete'])
+
+
+
+class R5Compatibility(unittest.TestCase):
+    scan = Documentation.scan
+    assert_outcome = Documentation.assert_outcome
+
+    def test_metadata_exact_reservation_coordinates_and_whitespace(self):
+        for newline in ("\n", "\r\n"):
+            text = newline.join(("---", "name: Demo", "Name: The project's test (v1.0)+/a_b-c; ok",
+                                  "---", "[ok](#same-1)", "# Same", "# Same", ""))
+            e = self.assert_outcome(text)
+            self.assertEqual([(a["line"], a["slug"]) for a in e["anchors"]],
+                             [(6, "same"), (7, "same-1")])
+            self.assertEqual((e["links"][0]["line"], e["links"][0]["column"]), (5, 1))
+        self.assert_outcome("---\n_key-1: _\n---")
+        e = self.assert_outcome("---\nname: Demo \n---\n", "FAIL")
+        self.assertEqual(e["whitespace"], [
+            dict(path="source.md", line=2, column=11, rule="trailing-whitespace")])
+        for text in ("---", "---\n---", "---\nname: Value", "---\nname: Value\n ---",
+                     "---\nname: Value\n...", "---\na: A\na: B\n---"):
+            with self.subTest(text=text):
+                self.assert_outcome(text, "BLOCKED")
+        for field in ("key:  A", "key:\tA", "key: A\tB", "", " more", "key: é", 'key: "A"',
+                      "key: 'A'", "key: A: B", "key: [A]", "key: {A}", "key: |", "key: !A",
+                      "key: &A", "key: *A", "%YAML 1.2", "key: '"):
+            with self.subTest(field=field):
+                e = self.assert_outcome(f"---\n{field}\n---\n# Hidden\n", "BLOCKED")
+                self.assertEqual(e["anchors"], [])
+                self.assertEqual(e["issues"][0]["line"], 1)
+        for text in ("\ufeff---\nkey: value\n---\n", "Prose\n---\n"):
+            self.assert_outcome(text, "BLOCKED")
+
+    def test_breaks_require_preceding_inline_content_and_resume(self):
+        rows = ("| `cell`<br><br>[last](ok) |\n",
+                "> - content<br>[last](ok)\n",
+                "\\|<br>[last](ok)\n",
+                "`<br>` and \\<br> [last](ok)\n",
+                "[first](ok)<br>[last](ok)\n")
+        for row in rows:
+            with self.subTest(row=row):
+                e = self.assert_outcome(row, extra={"ok": b""})
+                self.assertEqual(e["links"][-1]["column"], row.index("[last]") + 1)
+        e = self.assert_outcome("[first](missing)<br>[middle](ok)<br>[last](absent)\n",
+                                "FAIL", {"ok": b""})
+        self.assertEqual([link["target_outcome"] for link in e["links"]], ["FAIL", "PASS", "FAIL"])
+        e = self.assert_outcome("[angle](<br>)\n", extra={"br": b""})
+        self.assertEqual(e["links"][0]["destination"], "br")
+        for row in ("<br>", "  <br>", "> - <br>", "|   | <br>", "- [x] <br>", "# A<br>",
+                    "> # A<br>", "[a<br>](ok)", "[a](prefix<br>)", "[a]<br>(ok)",
+                    "[a](ok)<br>[id]", "[id]: ok<br>", "A<br>[id]: ok",
+                    "A<BR>", "A<br/>", "A<br />", "A<br id=x>", "A</br>", "A<!--br-->",
+                    "A<a name=x>", "[a&amp;br;](ok)"):
+            with self.subTest(row=row):
+                self.assert_outcome(row + "\n", "BLOCKED", {"ok": b""})
+
+    def test_multiline_code_shares_exclusions_and_physical_positions(self):
+        for newline in ("\n", "\r\n"):
+            for run in ("`", "``", "````"):
+                other = "`" if len(run) != 1 else "``"
+                text = newline.join(("[before](ok) and " + run + " opening",
+                                      "[id]: reference-looking " + other,
+                                      "hidden [code](absent)<div>",
+                                      f"{other} inside {run}<br>[after](ok)", "# Visible", ""))
+                e = self.assert_outcome(text, extra={"ok": b""})
+                self.assertEqual([(l["line"], l["column"]) for l in e["links"]],
+                                 [(1, 1), (4, text.splitlines()[3].index("[after]") + 1)])
+                self.assertEqual([a["slug"] for a in e["anchors"]], ["visible"])
+        self.assert_outcome("Visible `start\n`[after](ok)\n", extra={"ok": b""})
+        self.assert_outcome("Visible `start\nend ` next ``start\nend ``[after](ok)\n",
+                            extra={"ok": b""})
+        self.assert_outcome("# Top\n\n- Item\n\nNew `start\nend `\n")
+        self.assert_outcome("---\nname: Demo\n---\nNew `start\nend `\n")
+        self.assert_outcome("~~~\n# Fake\n~~~\nNew `start\nend `\n")
+        e = self.assert_outcome("Visible `start\nhidden  \nend `\n", "FAIL")
+        self.assertEqual(e["whitespace"][0]["line"], 2)
+
+    def test_multiline_code_boundaries_and_malformed_constructs(self):
+        for boundary in ("", "\tindented", "    indented", " \tindented", "# heading",
+                         "===", "---", "* * *", "- item", ">", "1)", "00000000001.",
+                         "a|b", "<div>", "<mailto:a@b>", "~~~info", "```"):
+            with self.subTest(boundary=boundary):
+                # A boundary keeps its classification even if it contains the closer.
+                tail = f"{boundary} `\n" if boundary.startswith(
+                    ("\t", " ", "#", "-", ">", "1", "0", "a", "<", "~")) and boundary != "---" else boundary + "\n"
+                e = self.assert_outcome("Open `code\n" + tail + "end ` [unsafe](missing)\n", "BLOCKED")
+                self.assertEqual(e["links"], [])
+                self.assertFalse(e["paths"][0]["heading_complete"])
+        for text in ("Open `unclosed\n", "Open ```code\n```\n[unsafe](missing)\n",
+                     "# Head `open\nend `\n", "[label `open\nend `](ok)\n",
+                     "[label](angle`\nend`)\n", "| Cell `open\nend `\n",
+                     "- List `open\n  end `\n", "> Quote `open\nend `\n",
+                     "- List\n\n  Indented `open\nend `\n",
+                     "a|b\nOpen `code\nend `\n"):
+            with self.subTest(text=text):
+                self.assert_outcome(text, "BLOCKED", {"ok": b""})
+        for text in ("Open `code\n[id]: outside after failure\n\nend `\n",
+                     "[id]: outside before\n\nOpen `code\nend `\n",
+                     "Open `code\nend ` [id]: outside after\n",
+                     "slot[5]\n\nOpen `code\n\n[slot]: unsupported\n",
+                     "[apparent `open\n[id]: outside\nend `]\n"):
+            with self.subTest(text=text):
+                e = self.assert_outcome(text, "BLOCKED")
+                self.assertTrue(any("document-wide protection" in i["reason"] for i in e["issues"]))
+
+    def test_ordered_fence_certifies_complete_payload_and_sibling(self):
+        text = ("1. Intro [entry](ok)\n   prose [continue](ok)\n\n"
+                "   ````text\n   [hidden](missing)\n\n   [ref]: code\n   # Hidden\n"
+                "   ```\n   ~~~~\n   `````\n"
+                "12. Sibling\n\n    ~~~info``\n    > # Hidden\n    ~~~~\n"
+                "# Visible\n[after](#visible)\n")
+        e = self.assert_outcome(text, extra={"ok": b""})
+        self.assertEqual([(link["line"], link["destination"]) for link in e["links"]],
+                         [(1, "ok"), (2, "ok"), (18, "#visible")])
+        self.assertEqual([a["slug"] for a in e["anchors"]], ["visible"])
+        self.assert_outcome(text.replace("[after](#visible)", "[after](missing)"), "FAIL", {"ok": b""})
+        self.assert_outcome("1. Body\n\n   ~~~\n   # Hidden\n   ~~~\n\n"
+                            "Outside `open\nend `\n")
+        tab_payload = text.replace("   [hidden]", "   \t[hidden]")
+        files = {"source.md": tab_payload, "ok": b""}
+        e, _, outcome = self.scan(files, files)
+        self.assertEqual(outcome, "PASS", e["issues"])
+        e = self.assert_outcome(tab_payload, "FAIL", {"ok": b""})
+        self.assertEqual(e["whitespace"][0]["rule"], "space-before-tab")
+        self.assert_outcome("999999999. Body\n\n           ~~~\n           ~~~\n")
+        self.assert_outcome("1. Body\n\n   ```in`fo```\n")
+        self.assert_outcome("1. Body\n\n   ~~~\n   payload \n   ~~~\n", "FAIL")
+
+    def test_ordered_fence_rejects_unproven_owner_payload_or_closer(self):
+        for header in ("- Body", "> Body", "1.", "1. > - Body", "1. - Body", "1. # Heading",
+                       "1. ~~~", "0. Body", "01. Body", "1234567890. Body", "1) Body",
+                       "1.  Body", "1.\tBody", " >\n1. Body", "Prose\n1. Body",
+                       "Prose\n---\n1. Body"):
+            with self.subTest(header=header):
+                e = self.assert_outcome(header + "\n\n   ~~~\n   ~~~\n# Unsafe\n", "BLOCKED")
+                self.assertEqual(e["anchors"], [])
+        for text in ("1. Body\n   ~~~\n   ~~~\n", "1. Body\n\n  ~~~\n  ~~~\n",
+                     "1. Body\n\n    ~~~\n    ~~~\n", "1. Body\n\n  \t~~~\n",
+                     "1. Body\n\n   \t~~~\n", "1. Body\nLazy continuation\n\n   ~~~\n",
+                     "1. Body\n   - Nested\n\n   ~~~\n", "1. Body\n  Wrong prose\n\n   ~~~\n",
+                     "1. Body\n\n   ~~~\n  payload\n   ~~~\n", "1. Body\n\n   ~~~\n  ~~~\n",
+                     "1. Body\n\n   ~~~\n    ~~~~\n", "1. Body\n\n   ~~~\n\t~~~\n",
+                     "1. Body\n\n   ~~~~\n   ~~~\n   ````\n", "1. Body\n\n   ~~~\n"):
+            with self.subTest(text=text):
+                e = self.assert_outcome(text + "# Unsafe\n[unsafe](missing)\n", "BLOCKED")
+                self.assertEqual(e["links"], [])
+                self.assertEqual(e["anchors"], [])
+                self.assertFalse(e["paths"][0]["heading_complete"])
+
+    def test_ordered_fence_tab_prefixed_marker_is_literal_payload(self):
+        text = ("1. Body\n\n   ~~~\n   \t~~~\n   [fake](missing)\n   ~~~\n"
+                "# Visible\n[real](#visible)\n")
+        files = {"source.md": text}
+        for baseline, expected in ((files, "PASS"), ({}, "FAIL")):
+            with self.subTest(expected=expected):
+                e, checks, outcome = self.scan(files, baseline)
+                self.assertEqual(outcome, expected, e["issues"])
+                self.assertTrue(e["paths"][0]["heading_complete"])
+                self.assertEqual([a["slug"] for a in e["anchors"]], ["visible"])
+                self.assertEqual([(l["line"], l["destination"]) for l in e["links"]], [(8, "#visible")])
+                outcomes = {check["id"]: check["outcome"] for check in checks}
+                for check_id in ("I2-DOC-SCAN", "I2-DOC-TARGETS", "I2-DOC-ANCHORS"):
+                    self.assertEqual(outcomes[check_id], "PASS")
+                if expected == "PASS":
+                    self.assertEqual(e["whitespace"], [])
+                else:
+                    self.assertEqual(outcomes["I2-DOC-WHITESPACE"], "FAIL")
+                    self.assertEqual(e["whitespace"], [
+                        dict(path="source.md", line=4, column=3, rule="space-before-tab")])
+
+    def test_ordered_fence_ascii_space_margin_matrix(self):
+        for number in ("1", "12", "123456789"):
+            width = len(number) + 2
+            margin = " " * width
+            for run in ("~~~", "```"):
+                opening = f"{number}. Body\n\n{margin}{run}\n"
+                # The final closer also exercises a longer run and a tab in its tail.
+                ending = f"{margin}[fake](missing)\n{margin}{run + run[0]}\t\n# Visible\n[real](#visible)\n"
+                for extra in (0, 1, 2):
+                    for tabs in ("\t", "\t\t"):
+                        text = opening + margin + " " * extra + tabs + run + "\n" + ending
+                        files = {"source.md": text}
+                        for added in (False, True):
+                            with self.subTest(width=width, run=run, extra=extra, tabs=len(tabs), added=added):
+                                baseline = ({"source.md": opening + ending} if added else files)
+                                e, checks, outcome = self.scan(files, baseline)
+                                self.assertEqual(outcome, "FAIL" if added else "PASS", e["issues"])
+                                self.assertTrue(e["paths"][0]["heading_complete"])
+                                self.assertEqual([a["slug"] for a in e["anchors"]], ["visible"])
+                                self.assertEqual([(l["line"], l["destination"]) for l in e["links"]],
+                                                 [(8, "#visible")])
+                                results = {check["id"]: check["outcome"] for check in checks}
+                                for check_id in ("I2-DOC-SCAN", "I2-DOC-TARGETS", "I2-DOC-ANCHORS"):
+                                    self.assertEqual(results[check_id], "PASS")
+                                expected_whitespace = [dict(path="source.md", line=4, column=width + extra,
+                                                            rule="space-before-tab")] if added else []
+                                self.assertEqual(e["whitespace"], expected_whitespace)
+                                if added:
+                                    self.assertEqual(results["I2-DOC-WHITESPACE"], "FAIL")
+                for invalid in (margin[:-1] + run, margin + " " + run, margin[:-1] + "\t" + run):
+                    with self.subTest(width=width, run=run, invalid=invalid):
+                        files = {"source.md": opening + invalid + "\n" + ending}
+                        e, _, outcome = self.scan(files, files)
+                        self.assertEqual(outcome, "BLOCKED", e["issues"])
+                        self.assertFalse(e["paths"][0]["heading_complete"])
+                        self.assertEqual(e["anchors"], [])
+                        self.assertEqual(e["links"], [])
+
+    def test_source_lines_dispatch_and_exact_reasons(self):
+        raw = "a\r\n\nline\u2028continues\u2029here\r\nlast".encode()
+        huge = "9" * 5000
+        cases = [
+            ("L1", "PASS", "first=1; last=1; total=4; result=in-range"),
+            ("L4-L4", "PASS", "first=4; last=4; total=4; result=in-range"),
+            ("%4C1%2DL4", "PASS", "first=1; last=4; total=4; result=in-range"),
+            ("L2-L3", "PASS", "first=2; last=3; total=4; result=in-range"),
+            ("L1-L5", "FAIL", "first=1; last=5; total=4; result=out-of-range"),
+            ("L5-L4", "FAIL", "first=5; last=4; total=4; result=reversed"),
+            ("L" + huge, "FAIL", f"first={huge}; last={huge}; total=4; result=out-of-range"),
+            ("L" + huge + "-L4", "FAIL", f"first={huge}; last=4; total=4; result=reversed"),
+        ]
+        cases += [(fragment, "BLOCKED", "result=unsupported-fragment")
+                  for fragment in ("L0", "L01", "L1-L02", "l1", "L+1", "L-1", "L1-2", "L1-",
+                                   "L1-L2-L3", "L1C2", "L%EF%BC%91", "L1%20")]
+        for fragment, outcome, suffix in cases:
+            with self.subTest(fragment=fragment[:40]):
+                e = self.assert_outcome(f"[x](code#{fragment})\n", outcome, {"code": ("100755", raw)})
+                link = e["links"][0]
+                blob = __import__("hashlib").sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+                self.assertEqual(link["reason"], f"Source lines: blob={blob}; {suffix}")
+                self.assertEqual((link["target_outcome"], link["anchor_outcome"]), ("PASS", outcome))
+                self.assertEqual(e["counts"]["anchors"], 0)
+                self.assertEqual(e["counts"]["fragment_links"], 1)
+        for raw, cause in ((b"\xff\x00\r", "invalid-utf8"), (b"\0\r", "nul"), (b"a\r", "bare-cr")):
+            for frag, suffix in (("L1", "result=unsupported-text; cause=" + cause),
+                                 ("L0", "result=unsupported-fragment")):
+                e = self.assert_outcome(f"[x](code#{frag})\n", "BLOCKED", {"code": raw})
+                self.assertTrue(e["links"][0]["reason"].endswith("; " + suffix))
+            self.assert_outcome("[x](code)\n", extra={"code": raw})
+        for raw, total in ((b"", 0), (b"a", 1), (b"a\n", 1), (b"a\r\n", 1), (b"a\n\n", 2)):
+            e = self.assert_outcome("[x](code#L1)\n", "PASS" if total else "FAIL", {"code": raw})
+            self.assertIn(f"total={total};", e["links"][0]["reason"])
+
+    def test_source_line_preconditions_and_mixed_evidence(self):
+        e = self.assert_outcome("[x](heading.MD#L1) [external](https://example.invalid/x#L1)\n",
+                                "FAIL", {"heading.MD": "# L1\n"})
+        self.assertEqual([l["reason"] for l in e["links"]],
+                         ["Missing referenced anchor", "External availability disabled"])
+        for source in ("![x](code#L1)", "[x](dir/#L1)", "[x](symlink#L1)", "[x](symlink/a#L1)",
+                       "[x](../code#L1)", "[x](code#L1%2FL2)", "[x](code#L%2531)"):
+            with self.subTest(source=source):
+                e = self.assert_outcome(source + "\n", "BLOCKED",
+                                        {"code": b"a", "dir/item": b"a", "symlink": ("120000", "dir")})
+                self.assertNotIn("Source lines:", e["links"][0]["reason"])
+        e = self.assert_outcome("[missing](missing#L1) [reversed](code#L2-L1) [bad](code#L0)\n",
+                                "BLOCKED", {"code": b"a"})
+        self.assertEqual([(l["target_outcome"], l["anchor_outcome"]) for l in e["links"]],
+                         [("FAIL", "BLOCKED"), ("PASS", "FAIL"), ("PASS", "BLOCKED")])
+
+
+class R5CompatibilityCLI(unittest.TestCase):
+    setUp = Contract.setUp
+    tearDown = Contract.tearDown
+    git = Contract.git
+    save_assignment = Contract.save_assignment
+    output = Contract.output
+    run_cli = Contract.run_cli
+    freeze = Contract.freeze
+    filesystem = Contract.filesystem
+    docs = DocumentationCLI.docs
+
+    def test_source_lines_frozen_blob_shrink_corruption_and_nonmutation(self):
+        (self.repo / "inbound.md").write_text("[source](one#L1-L2)\n")
+        (self.repo / "one").write_bytes(b"one\r\n\ntwo")
+        self.git("add", ".")
+        self.git("commit", "-qm", "source fragments fixture")
+        self.base = self.git("rev-parse", "HEAD").strip().decode()
+        self.a["repository"]["base_commit"] = self.base
+        self.a["allowed_changes"] = ["one"]
+        self.save_assignment()
+        snapshot, tree = self.freeze()
+        (self.repo / "one").write_bytes(b"one\n")
+        before = self.filesystem()
+        out, result = self.docs(snapshot, tree, fresh=True)
+        repeated, _ = self.docs(snapshot, tree)
+        self.assertEqual(before, self.filesystem())
+        evidence = (out / "documentation.json").read_bytes()
+        self.assertEqual(evidence, (repeated / "documentation.json").read_bytes())
+        e = json.loads(evidence)
+        blob = self.git("rev-parse", "HEAD:one").strip().decode()
+        self.assertEqual(e["links"][0]["reason"],
+                         f"Source lines: blob={blob}; first=1; last=2; total=3; result=in-range")
+        self.assertEqual([c["id"] for c in result["checks"]], list(v.DOC_IDS))
+        self.assertEqual(e["schema_version"], 1)
+        self.assertEqual(e["counts"]["anchors"], 1)  # Only the fixture's spec heading.
+
+        shrunk, shrunk_tree = self.freeze("shrunk")
+        out, _ = self.docs(shrunk, shrunk_tree, expected=1)
+        e = json.loads((out / "documentation.json").read_bytes())
+        self.assertEqual(e["links"][0]["anchor_outcome"], "FAIL")
+        self.assertTrue(e["links"][0]["reason"].endswith("total=1; result=out-of-range"))
+
+        for missing in (False, True):
+            damaged = self.root / f"damaged-{missing}"
+            shutil.copytree(snapshot, damaged)
+            retained = damaged / "objects.git" / "objects" / blob[:2] / blob[2:]
+            if missing:
+                retained.unlink()
+            else:
+                retained.chmod(0o600)
+                retained.write_bytes(b"corrupt")
+            out, _ = self.docs(damaged, tree, expected=2)
+            e = json.loads((out / "documentation.json").read_bytes())
+            self.assertFalse(e["complete"])
+            self.assertEqual(e["links"], [])
+        self.assertEqual(before, self.filesystem())
+
 
 if __name__ == "__main__":
     unittest.main()

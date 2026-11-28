@@ -526,7 +526,16 @@ R1 superseded conflicting or deferred original Part B §§4–7 details. R2 repl
 - R5 independent review: `DR-W02-I2-P-R5-INDEPENDENT-REVIEW.md`, SHA-256 `c350fdb9d8f1468a92dc0e36ec47d5c5121be4b7922e0d8f2edb4f271bf64d55`; reviewer Codex, separate review session, **2026-11-28 — PASS, no new material design findings**. This is design review, not amended-parser execution or independent consolidation approval.
 - The owner explicitly ratified that exact R5 on 2026-11-28 and authorized only canonical documentation consolidation in the R5-C assignment. This records that supplied authority; it does not independently recreate prior review or owner sessions. Private review artifacts remain retained outside the public repository; the effective rules are consolidated here.
 
+### Current I2-A disposition
+
+The owner approved I2-A technical acceptance on 2026-11-28. The
+[I2-A acceptance closeout](#i2-a-acceptance-closeout) records the accepted
+implementation, finding dispositions, evidence and remaining gates.
+
 ### Findings, implementation and authorization boundaries
+
+This historical record describes the R5 consolidation checkpoint before
+implementation and acceptance.
 
 **I2-A-F01 and I2-A-F02 remain independently CLOSED. I2-COMP-F01 remains OPEN.** R5 design approval does not close the compatibility finding. The preserved I2-A-R2 candidate is tree `3b8c263438efcca88708ec0e19d4937fd74b964c`, over `a01` HEAD `1505e267a96ec3221189ed5ca932ae36cab9507e`, HEAD tree `6eabade49d30ce09ca90ab23b82a78cc36810de1`; the published anchor is `84f29691fa2ceffa0c35c2b333c6d22421603d94`. The three existing verification-tool modifications are preserved candidate material. Compatibility implementation and actual complete candidate-wide verification remain pending; **I2-A technical acceptance is pending**. The pre-R5 R2 documentation verifier's limitations are not an amended implementation result.
 
@@ -1289,3 +1298,40 @@ A later separately authorized implementation must execute applicable complete re
 No external link fetching, automatic fixes, arbitrary test command execution, framework-specific output adapters, general Markdown rendering, CI integration, Git publication automation or D3-C-I2 continuation. Python standard library and Git only. Reuse the I1 foundation and executable source identity. Automatic inventory collection remains deferred. The verifier cannot establish recording truth, completeness of captured emitted names, preservation of test bodies/semantics, semantic adequacy or exact GitHub renderer equivalence.
 
 New coverage is requirement-driven; no arbitrary new test count. Independent implementation/source review must use its own synthetic cases, preserve I1 regression coverage and actually exercise these positive/negative obligations. Run representative and full candidate-wide Markdown verification in the authorized implementation checkpoint, report actual FAIL/BLOCKED outcomes and return material incompatibilities to design. These requirements do not grant authority to change historical documents or relax the grammar. Preserve separate source review, meaningful technical verification, owner-native obligations when applicable, exact pushed-SHA/matching CI obligations when publication is separately authorized, and the final independent portability/cold-start gate in Part A. Mechanical PASS is limited to named inputs and operations; it does not grant semantic review PASS, technical acceptance, finding dismissal or mission advancement.
+
+# I2-A acceptance closeout
+
+**DR-W02-I2-A — TECHNICALLY ACCEPTED — OWNER APPROVED, 2026-11-28.**
+Independent implementation and correction review passed. I2-A-F01 and
+I2-A-F02 were independently closed. I2-A-R5-F01 was independently closed
+following R2. I2-COMP-F01 is closed.
+
+The acceptance applies to raw candidate tree
+`0578a8062f5f94da2da5774c676cdcea7536f1f0` over `a01` HEAD
+`b1f8312a648c4f3b1fca66d15343460d4f948423`, under the specification revision
+with SHA-256 `3e5a8c1b8641a65fa8c021ffdd7c7347572d905268f20bf0a92c0e64e09c45a8`.
+The three implementation files are under [the verification toolkit](../../tools/verification/README.md).
+The documentation closeout records acceptance of that exact implementation.
+
+- **Local implementation verification.** The regression suite passed 78 of 78
+  tests, preserving all 32 original I1 tests and all six I1 operations. The
+  frozen candidate scan supported 76 of 76 Markdown paths and cleared all 30
+  original blockers, with zero new blockers or definitive failures. It recorded
+  566 local links, 96 local fragments, 952 Markdown anchors and 111 added lines
+  with zero whitespace violations. External availability was NOT RUN for 286
+  links. The supplemental 7,785-case scanner comparison passed locally with
+  the explicitly authorized R5 first-line reservation difference. The
+  original standalone matrix was unavailable.
+- **Independent ChatGPT review.** Source inspection and fixture execution
+  passed. The R2 correction integration matched all 90 expected outcomes,
+  the extended ordered-fence matrix had zero discrepancies across 192,696 cases,
+  and the prior general integration fixtures passed 78 of 78. ChatGPT independently
+  reconstructed the accepted verifier blob
+  `5b9ab7d448519f0944b99f66cfcd9de7374a153f`. Full repository reconstruction
+  and the complete local regression suite were not independently rerun by ChatGPT.
+
+I2-B, recorded test-inventory comparison, is the next eligible checkpoint and
+requires a separately authorized pinned assignment. The mandatory
+[DR-W02 portability and cold-start exercise](#mandatory-portability-and-cold-start-exercise)
+remains pending without a waiver. Publication remains a separate gate.
+D3-C-I2 remains paused and technically unaccepted.
