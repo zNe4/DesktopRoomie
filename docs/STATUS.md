@@ -8,12 +8,15 @@
 
 ## Active work and next gate
 
-**DR-W03-A-R1 — CORRECTION CANDIDATE.** The
-[workflow amendment proposal](plans/DR-W03-SPECIFICATION.md) targets
-`a01` at `8c9efe14dfae20a7be3bc93c7a9ff177e6bee8d6`.
-The next gate is focused independent review of F01–F04 on the exact frozen
-correction. See the amendment for activation authority. Existing mission restrictions
-and the D3-C-I2 pause remain in effect.
+**DR-W03 — OWNER RATIFIED AND ACTIVE since 2026-11-29 17:20:26 UTC.**
+Installation commit `6339bd489997a981d3bccbdade5c844383f3d38b` on `a01`
+contains the independently approved tree
+`cdf3c997f62d2fc8bb34f2f6d712572b5814a342`. The published-candidate review
+passed, F01–F04 are closed and matching CI run 46288845229 succeeded.
+See the [activation evidence route](plans/DR-W03-SPECIFICATION.md#candidate-and-activation).
+The workflow applies to new eligible assignments. Prior restrictions and
+specific mission gates remain in force. D3-C-I2 remains paused and
+technically unaccepted.
 
 **DR-W02-F — OWNER ACCEPTED, 2026-11-29.** The
 [final validation and acceptance closeout](plans/DR-W02-SPECIFICATION.md#dr-w02-f-final-validation-and-acceptance)
