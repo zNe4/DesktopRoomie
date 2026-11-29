@@ -1,8 +1,9 @@
-# Local verification toolkit — DR-W02 I1 and I2-A
+# Local verification toolkit — DR-W02 I1, I2 and I3-A
 
 This standard-library Python CLI checks raw Git candidate identity, scope and patch
-reconstruction, plus documentation in a frozen candidate. Results are derived evidence, subordinate to the explicit assignment
-and [approved specification](../../docs/plans/DR-W02-SPECIFICATION.md).
+reconstruction, candidate documentation, and recorded test inventories. It can
+also assemble a local evidence handoff. Results are derived evidence,
+subordinate to the explicit assignment and [approved specification](../../docs/plans/DR-W02-SPECIFICATION.md).
 It cannot grant semantic review, acceptance or publication authority.
 
 Run from the repository root with Python 3.11+ and Git 2.43+ on Linux:
@@ -16,6 +17,8 @@ python3 -B tools/verification/verify.py validate --repo ROOT --assignment FILE -
 python3 -B tools/verification/verify.py diff --from DIR --from-tree FULL_TREE --to DIR --to-tree FULL_TREE --out NEW_DIR
 python3 -B tools/verification/verify.py replay --from DIR --from-tree FULL_TREE --to DIR --to-tree FULL_TREE --patch FILE --out NEW_DIR
 python3 -B tools/verification/verify.py docs --repo ROOT --assignment FILE --snapshot DIR --tree FULL_TREE --out NEW_DIR
+python3 -B tools/verification/verify.py test-inventory --repo ROOT --assignment FILE --snapshot DIR --tree FULL_TREE --matrix FILE --baseline-inventory FILE --candidate-inventory FILE --out NEW_DIR
+python3 -B tools/verification/verify.py handoff --repo ROOT --assignment FILE --snapshot DIR --tree FULL_TREE --record FILE --out NEW_DIR
 ```
 
 Each subcommand has `--help`. Invoke the ordinary source file directly; symlink
@@ -80,7 +83,10 @@ HTTPS only, rejects URL rewrites and never fetches or synchronizes.
   full target-tree equality. Both operations require compatible pinned base and
   repository metadata. Empty patches pass only for identical endpoint trees.
   Endpoint checks are offline; review coverage and baseline authority come from
-  the assignment/review record.
+  the assignment/review record. Successful diff and replay records include
+  `patch_blob`, the Git blob ID of the exact applied buffer, at schema version 1.
+  Readers with fixed endpoint result key sets must allow this additive field.
+  Common-field projections and historical endpoint results remain supported.
 
 Every invocation needs a **new directory outside repositories and input evidence**,
 including outside Git metadata directories and bare repositories,
@@ -108,10 +114,11 @@ checks, outcome, evidence references and limitations. Inventory/change records
 include paths, modes and native blob IDs; they are not test counts or review claims.
 Exit 0 means the invoked mechanical operation passed; 1 is a contradicted
 expectation; 2 is blocked/unsupported/invalid/incomplete. Optional NOT RUN is never
-PASS. An unexpected exception/interruption exits nonzero without a successful
-completion record. Unsafe/unavailable initial inputs produce structured failure on
-stdout. Correct the cause and choose a new output directory; never repair evidence
-in place. Successful runs print a compact pointer, and diagnostics use stderr.
+PASS. An exception or interruption before completion exits nonzero without a
+successful completion record. Unsafe/unavailable initial inputs produce
+structured failure on stdout. Correct the cause and choose a new output
+directory; never repair evidence in place. Successful runs print a compact
+pointer, and diagnostics use stderr.
 
 ## Supported representation and isolation
 
@@ -166,7 +173,11 @@ exercise, and make no native desktop acceptance claim.
 scope with the I1 foundation. It reads only retained blobs as documentation inputs;
 working files cannot satisfy a link missing from the snapshot. The six existing
 operations retain their interfaces, check IDs and first-error behavior.
-`test-inventory` is deferred to its separately authorized checkpoint.
+`test-inventory` compares recorded baseline and candidate test identities against
+an independent configuration and target matrix. It retains test-qualified
+differences, recorded execution applicability, and input hashes in
+`test-inventory.json`. It never executes the recorded arguments. Use the
+Part C matrix and recording schemas when supplying the three input files.
 
 The authoritative grammar, exclusions and schemas are in
 [Part C of the specification](../../docs/plans/DR-W02-SPECIFICATION.md#part-c--ratified-i2-interface).
@@ -249,8 +260,7 @@ forms, target isolation, added-only whitespace, exact evidence/check inventories
 partial and mixed outcomes, frozen-input operation, exclusive output safety and
 nonmutation. All original 32 I1 test identities and bodies remain required.
 Full candidate-wide scans must also be run and actual FAIL/BLOCKED incompatibilities
-reported. This checkpoint does not repair historical documentation, implement
-inventory comparison, satisfy independent source review or complete DR-W02-I2.
+reported. Separate gates govern independent source review and DR-W02 closeout.
 
 
 Inline links are checked before task-list markers, including labels `x`, `X` and
@@ -266,3 +276,83 @@ markers, including marker-only lines. That context applies to both fence and
 heading recognition. The walk preserves thematic breaks, escapes, matched inline
 code and top-level excluded fences; it adds no container rendering or grammar
 exemptions.
+
+
+## Local handoff assembly
+
+Use [Part D](../../docs/plans/DR-W02-SPECIFICATION.md#part-d--ratified-i3-interface)
+for the exact record schema, producer profiles, transfer rules and both isolation
+routes. Supply the actual assignment, frozen snapshot, independently known tree
+and a UTF-8 JSON record with explicit recipient copy authorization. Record paths
+are literal absolute Linux paths with no symlinks or dot components. Start with
+this initial-handoff shape and replace the placeholder branch and HEAD with the
+pinned assignment values. Supply the actual statements and pending work.
+
+```json
+{
+  "schema_version": 1,
+  "actor": {
+    "id": "local-author",
+    "role": "implementer",
+    "overlap": "Also performed local technical verification",
+    "risk": "High",
+    "context": "Applied the explicit assignment and relevant verification contract"
+  },
+  "results": [],
+  "references": [],
+  "review": {"anchor": null, "delta": null, "observations": []},
+  "observations": [],
+  "pending": ["Independent review of the exact candidate is pending"],
+  "next_gate": "Independent source review",
+  "git_state": {
+    "branch": "example",
+    "head": "0000000000000000000000000000000000000000",
+    "index": "Index identity separately observed by the author",
+    "worktree": "Candidate frozen under the assignment",
+    "publication_authority": "None assigned",
+    "publication_result": "No publication performed"
+  },
+  "copy_authorized": true
+}
+```
+
+List every result you intend to select. Identify the expected producer verifier
+tree independently. Supply independent recorded-input digests for test inventory
+and the pinned base or validated prior tree for endpoint operations. For a
+correction, supply the prior assignment, prior snapshot, actual review record,
+carried findings and the typed diff/replay and patch references. The applied-byte
+ID comes from a successful new producer record or an explicitly attributed
+historical byte-binding record. Reading a patch alone establishes its observed
+bytes. It cannot establish the bytes used by a historical invocation.
+
+Use a fresh output under an authorized existing parent. Route A uses a supported
+direct single mount shared with the inputs. Route B uses a separate, uniquely
+presented tmpfs write device disjoint from the inputs, such as a qualifying
+`/dev/shm`. Mount topology, descriptor identity and exclusive-write checks
+apply to both. Keep the filesystem and namespace quiescent. Tmpfs output is
+volatile. Keep raw producer results and reconstruction in authorized durable
+storage. Apply the same identity and transfer discipline in a manual handoff
+when the automated route is unavailable or unsuitable.
+
+A complete output directory contains `handoff.json`, `handoff.txt` and the
+exclusive final `result.json`. Use the private JSON for check reasons, path mappings
+and companion references. The plain text uses stable IDs and explicitly permitted
+path disclosures. Use direct authorized access first, then follow the explicit
+COPY, UPLOAD, RETAIN LOCALLY and AVAILABLE ON REQUEST actions. The CLI does not
+transmit or relocate files. A refused preflight produces a structured diagnostic
+with no output. Treat a directory without the final seal as incomplete.
+For `handoff`, exclusive publication of the verified `result.json` establishes
+completion. After publication, an interruption during cleanup preserves the
+sealed outcome and its exit code. A redundant `result.pending` may remain.
+Use the final seal to recover the outcome if the stdout pointer is unavailable.
+
+Exit 0 reports successful assembly of the selected evidence, including an
+explicitly empty initial selection. Exit 1 reports a definitive mechanical
+failure without a required blocker. Exit 2 reports a required blocker,
+including unavailable, incomplete, inconsistent or unbound evidence. A
+recorded failure remains visible alongside blockers. Report live execution,
+CI, independent review, owner decisions and publication separately with
+attribution. The assembler checks frozen identity and selected recorded
+projections offline. It does not rerun producers, apply patches, inspect
+generic reference contents or establish mission completeness, live parity or
+acceptance.

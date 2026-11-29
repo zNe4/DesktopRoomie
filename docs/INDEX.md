@@ -23,6 +23,9 @@ Source inspection: [implemented modules](../experiments/desktop-probe/src/). Hos
 - [DR-W02 deterministic verification contract](plans/DR-W02-SPECIFICATION.md) and
   its [I2-A acceptance closeout](plans/DR-W02-SPECIFICATION.md#i2-a-acceptance-closeout)
   and [I2-B acceptance closeout](plans/DR-W02-SPECIFICATION.md#i2-b-acceptance-closeout).
+  See the [I3-A acceptance closeout](plans/DR-W02-SPECIFICATION.md#i3-a-acceptance-closeout)
+  for implementation identity and review provenance, and the
+  [verification toolkit](../tools/verification/README.md) for usage.
 - [WORKFLOW](WORKFLOW.md): assignments, risk, verification, independent review, evidence and publication.
 
 ## Context and mission contracts

@@ -8,6 +8,13 @@
 
 ## Active work and next gate
 
+**DR-W02-I3-A-R5 — TECHNICALLY ACCEPTED — OWNER APPROVED, 2026-11-29.**
+The [I3-A acceptance closeout](plans/DR-W02-SPECIFICATION.md#i3-a-acceptance-closeout)
+records the accepted implementation tree `9e2090eac00e2d91575ee61a5768e72eb542fe88`,
+cumulative independent PASS, F01–F09 closures and evidence limits. The
+closeout documentation awaits focused independent review. I3-B remains
+unauthorized. DR-W02-F remains pending and D3-C-I2 remains paused.
+
 **DR-W02-I2-B-R1 — TECHNICALLY ACCEPTED — OWNER APPROVED, 2026-11-28.**
 The [I2-B acceptance closeout](plans/DR-W02-SPECIFICATION.md#i2-b-acceptance-closeout)
 records the exact accepted tree, independent correction review PASS, closure
@@ -17,10 +24,9 @@ of I2-B-F01 and local verification.
 [preparation closeout dispositions](plans/DR-W02-SPECIFICATION.md#preparation-closeout-dispositions)
 record the replacement independent I2-B-F documentation PASS for the
 exact historical tree and the owner-ratified I3.8 key-count correction.
-The I2-B-F review prerequisite is satisfied. The preparation closeout
-candidate awaits independent documentation review. I3-A requires a
-separate pinned assignment. The mandatory DR-W02 portability and
-cold-start exercise remains pending.
+The I2-B-F review prerequisite was satisfied at that checkpoint. Independent
+preparation review and a separate pinned assignment preceded the accepted
+implementation above.
 
 **DR-W02-I2-A — TECHNICALLY ACCEPTED — OWNER APPROVED, 2026-11-28.** The accepted
 raw implementation tree is `0578a8062f5f94da2da5774c676cdcea7536f1f0`.

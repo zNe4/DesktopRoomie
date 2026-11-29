@@ -1537,6 +1537,52 @@ branch change, staging, commit or publication follows from Part D.
 | Initial I2 companion projection and later listing-only and external refinements | Apply I3.7. R3 replaces R2's listing-only nullability scope and the corresponding F03 fixtures only. Nullability applies independently of outcome to all readable known listing-only execution rows. R2's external issue and contradictory-PASS guards and fixtures survive. |
 | Initial CLI-help exception, mandatory transition recommendations and I2-B-F chronology language | Preserve all existing test bodies and add a separate help test. Use role- and assignment-driven session advice. Keep I2-B-F reconciliation as the separately pending exact reviewer-record prerequisite described above. |
 
+### I3-A acceptance closeout
+
+**2026-11-29 — TECHNICALLY ACCEPTED — OWNER APPROVED.** Acceptance
+covers DR-W02-I3-A-R5 at exact tree
+`9e2090eac00e2d91575ee61a5768e72eb542fe88`, on branch `a01`
+over pinned HEAD `249b6feeb9f099a65e7ce62fadf33c9c7cebeb8c`
+and baseline tree `ad09fd57df899d31aaa29b05b8aa81b391f80b28`.
+The accepted verifier source tree is
+`a8a925821760cb104ff4cda65eabf8e989bc20c1`, with executable blob
+`d054c95e777e6da452781a76d94bbe8a1aaca004`. The cumulative implementation
+patch has blob `5546296f406c23ee7c31615221462269e09344b9` and SHA-256
+`75bcbf597f2395df9619b3125b2a0036edbf18e9668fd3ced0ddef93553bae5a`.
+Its retained baseline reconstruction remains the implementation evidence
+anchor. The documentation closeout has its own candidate identity.
+
+The cumulative independent PASS is recorded in the retained private
+`DR-W02-I3-A-R5-INDEPENDENT-REVIEW.md`, SHA-256
+`e51012341325d34d6b37125baef4fb3d74b0535ae5db78ae7e3f7788733214e0`.
+It reviewed the specification at SHA-256
+`3506c2ff0fa788e18ea267f4d057f86baef5628f990aefd6cff6ff231cc58e46`
+with the separately ratified R3 clarification. The private owner decision
+`I3-A-OWNER-ACCEPTANCE.md`, SHA-256
+`095177828247820bc90f99d39aa1961244173fa4698dc66d141cb87433ce96ec`,
+accepts that exact implementation and evidence. The private R3 record
+`R3-OWNER-IMPLEMENTATION-AUTHORIZATION.md`, SHA-256
+`9c64fc7b2c9f664f4de61c172999a1003a458f4086eff9d767c0246f98d0c41f`,
+supplies the clarification consolidated in [I3.8](#i38-output-outcome-and-transfer-contract).
+
+The independent ledger closes DR-W02-I3-A-F01 through F09. It preserves
+the corrected baseline pin (F01), I1 prerequisite fix (F02), exact
+Route B retention (F03), I2 execution row and issue consistency (F04),
+post-publication cleanup fix (F05), accessible R3 ratification (F06),
+committed exit with late SIGINT (F07), committed exit with absent stdout
+(F08), and prepublication refusal exit with unavailable reporting (F09).
+Earlier verdicts and their evidence remain historical records.
+
+The review records 114 passing independent tests and verified owner-terminal
+Route B execution and retention within the recorded cases. Coverage from
+earlier owner runs applies to their exact candidates and observed conditions.
+The review used Git 2.56.1 and Python 3.14.10. Minimum-version compatibility,
+matching CI, live remote publication state and native compositor acceptance
+remain unestablished. Owner acceptance covers I3-A. The documentation
+candidate requires focused independent review. I3-B requires separate
+authorization, DR-W02-F and its portability and cold-start exercise remain
+pending, and D3-C-I2 remains paused.
+
 ## I3.2 Purpose and command
 
 The command assembles a compact local transfer text and a structured record.
@@ -1705,10 +1751,10 @@ cleanup of earlier evidence. Only tool-owned scratch within its designated
 safe root may be removed. Do not mutate input, repository or evidence.
 
 Ambiguity, conflicting observations, unsupported or inaccessible inputs or
-routes, and observed topology drift before creation yield BLOCKED/exit 2
-with a structured diagnostic on stdout/stderr before writes when detected
-in preflight. No output directory or file is promised on refusal. Creation
-failure cannot yield PASS. Require a quiescent owner-controlled filesystem
+routes, and observed topology drift before creation yield BLOCKED/exit 2.
+Preflight refusal occurs before writes and emits a structured diagnostic
+when delivery is available. No output directory or file is promised on
+refusal. Creation failure cannot yield PASS. Require a quiescent owner-controlled filesystem
 and mount namespace. No atomic snapshot or adversarial isolation guarantee.
 Do not change mounts, elevate, enter another mount namespace, change system
 configuration or bypass agent access restrictions. Keep raw mount metadata out of transferable text. Disclose private paths
@@ -2145,8 +2191,28 @@ Use the existing I1 common result schema and exit conventions. In a fresh
 safe output create private `handoff.json` and `handoff.txt` before writing
 final `result.json` atomically and exclusively. Seal only after both
 outputs are written. Preserve completed failure evidence where possible.
-Interruption or write failure leaves no usable complete result, and an
-unsafe destination yields exit 2 with no output.
+Atomic exclusive publication of the verified final result establishes
+completion. Before this boundary, interruption or required write or
+publication failure leaves no usable final seal and cannot report success.
+An unsafe destination yields exit 2 with no output directory. Unavailable
+notification preserves the required mechanical exit status.
+
+Establish that the exact intended result was successfully published within
+the held, verified output directory. Final-path existence alone supplies
+insufficient evidence. Account for interruption immediately before
+publication and immediately after successful publication, including before
+ordinary control flow can record success. If publication cannot be safely
+established within the supported filesystem and interruption envelope,
+escalate the ambiguity.
+
+After established completion, ancillary interruption preserves the
+committed outcome and exit status. Minimize fallible work after publication,
+including pending-name cleanup, descriptor teardown, exception propagation
+and reporting. Preserve the final seal against deletion or overwrite and
+keep exception handling narrowly scoped. Required precommit validation,
+writes and confinement still apply.
+The supported envelope retains its existing limits for arbitrary forced
+termination, power loss and adversarial filesystem races.
 
 Use exactly these checks in order:
 

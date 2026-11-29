@@ -2093,5 +2093,1477 @@ class TestInventoryCLI(unittest.TestCase):
         self.assertEqual(v.reduce_test_inventory(checks, evidence), "BLOCKED")
 
 
+class HandoffCLI(unittest.TestCase):
+    git = Contract.git
+    output = Contract.output
+    run_cli = Contract.run_cli
+    save_assignment = Contract.save_assignment
+    freeze = Contract.freeze
+    oracle_tree = Contract.oracle_tree
+    filesystem = Contract.filesystem
+    target = staticmethod(TestInventoryCLI.target)
+    config = TestInventoryCLI.config
+    inputs = TestInventoryCLI.inputs
+    inventory_invocation = TestInventoryCLI.invocation
+
+    def setUp(self):
+        Contract.setUp(self)
+        self.addCleanup(self.tmp.cleanup)
+        self.source = self.root / "verify.py"
+        shutil.copyfile(SCRIPT, self.source)
+        self.record = self.root / "record.json"
+        self.descriptor = dict(
+            schema_version=1, copy_authorized=True, pending=["Independent review pending"],
+            actor=dict(id="Fixture", role="implementer", overlap="Also local verifier", risk="High",
+                       context="Synthetic assignment and local provenance checks"),
+            results=[], references=[], review=dict(anchor=None, delta=None, observations=[]),
+            observations=[dict(kind="owner-decision", statement="Fixture reports approval", reference=None)],
+            next_gate="Independent review of exact candidate",
+            git_state=dict(branch="mission", head=self.base, index="Pinned fixture index",
+                           worktree="Recorded fixture candidate", publication_authority="None assigned",
+                           publication_result="No publication observed"),
+        )
+
+    @staticmethod
+    def dump(path, value):
+        path.write_text(json.dumps(value), encoding="utf-8")
+
+    @staticmethod
+    def read(path):
+        return json.loads(path.read_bytes())
+
+    def candidate(self):
+        (self.repo / "one").write_bytes(b"candidate\n")
+        (self.repo / "new").write_bytes(b"new\n")
+        self.snapshot, self.tree = self.freeze()
+        self.assertEqual(self.tree, self.oracle_tree())
+
+    def result(self, directory, command, identity, **overrides):
+        raw = self.read(directory / "result.json")
+        if raw["verifier"] is None:
+            raw = self.read(self.snapshot / "result.json")
+        row = dict(id=identity, command=command, directory=str(directory),
+                   verifier_tree=raw["verifier"]["source_tree"], from_tree=None,
+                   inventory_inputs=None, legacy_patch_binding=None, invocation=None,
+                   transfer="retain", disclose_path=False)
+        row.update(overrides)
+        self.descriptor["results"].append(row)
+        return row
+
+    def ref(self, identity, path, **overrides):
+        row = dict(id=identity, path=str(path), kind="file", required=True, transfer="retain", disclose_path=False)
+        row.update(overrides)
+        self.descriptor["references"].append(row)
+        return row
+
+    def topology(self):
+        # Observe real mount IDs and real file descriptors. Replace only the
+        # managed runner's enclosing mount presentation for fixture injection.
+        table = v.mount_table()
+        fd = os.open(self.root, os.O_PATH | os.O_DIRECTORY)
+        try:
+            mid, device, _, _ = v.descriptor_identity(fd)
+        finally:
+            os.close(fd)
+        _, _, _, point, _, _ = table[mid]
+        removed = {m for m, row in table.items() if row[1] == device and m != mid}
+        parent = table[mid][0]
+        while parent in removed:
+            parent = table[parent][0]
+        for old in removed:
+            del table[old]
+        table[mid] = (parent, device, Path("/"), point, "tmpfs", True)
+        return table
+
+    def invoke(self, expected=0, *, out=None, topology=None, sealed=True, rewrite=True, fresh=False):
+        if rewrite:
+            self.dump(self.record, self.descriptor)
+        out = out or self.output()
+        args = ["handoff", "--repo", str(self.repo), "--assignment", str(self.ap),
+                "--snapshot", str(self.snapshot), "--tree", self.tree, "--record", str(self.record), "--out", str(out)]
+        actual = topology if topology is not None else self.topology()
+        if fresh:
+            driver = (
+                "from pathlib import PosixPath; import runpy,sys; "
+                "source=sys.argv.pop(1); ns=runpy.run_path(source); "
+                "ns['execute_handoff'].__globals__['mount_table']=lambda: " + repr(actual) + "; "
+                "sys.exit(ns['main']())"
+            )
+            proc = subprocess.run([sys.executable, "-B", "-c", driver, str(self.source), *args], capture_output=True)
+            ret, stdout = proc.returncode, proc.stdout.decode()
+            self.assertEqual(proc.stderr, b"")
+        else:
+            buffer = io.StringIO()
+            with (patch.object(v, "__file__", str(self.source)), patch.object(v, "mount_table", **(
+                    {"side_effect": actual} if callable(actual) else {"return_value": actual})),
+                  contextlib.redirect_stdout(buffer)):
+                ret = v.execute(v.parser().parse_args(args))
+            stdout = buffer.getvalue()
+        payload = json.loads(stdout)
+        self.assertEqual(ret, expected, payload)
+        self.assertEqual(payload["mechanical_outcome"], {0: "PASS", 1: "FAIL", 2: "BLOCKED"}[expected])
+        if sealed:
+            self.assertEqual(payload["result"], str(out / "result.json"))
+            self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o700)
+            self.assertEqual({p.name for p in out.iterdir()}, {"handoff.txt", "handoff.json", "result.json"})
+            for p in out.iterdir():
+                self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o600)
+            return self.read(out / "handoff.json"), (out / "handoff.txt").read_text()
+        self.assertNotIn("result", payload)
+        self.assertFalse((out / "result.json").exists())
+        return payload
+
+    def i1_retained(self, command, **kwargs):
+        return self.run_cli(command, "--snapshot", self.snapshot, "--tree", self.tree, **kwargs)
+
+    def endpoints(self, source, tree, *, patch_path=None, expected=0):
+        args = ("--from", source, "--from-tree", tree, "--to", self.snapshot, "--to-tree", self.tree)
+        command = "diff" if patch_path is None else "replay"
+        if patch_path is not None:
+            args += ("--patch", patch_path)
+        return self.run_cli(command, *args, expected=expected)
+
+    def prior(self):
+        before = deepcopy(self.a)
+        self.a.update(mission="SYNTHETIC-PRIOR", specification=dict(path="spec.md", revision="prior"),
+                      allowed_changes=["one"])
+        self.save_assignment()
+        (self.repo / "one").write_bytes(b"prior\n")
+        prior, tree = self.freeze()
+        prior_assignment = self.root / "prior-assignment.json"
+        self.dump(prior_assignment, self.a)
+        self.a = before
+        self.save_assignment()
+        self.candidate()
+        review = self.root / "private review.md"
+        review.write_text("Synthetic independent review with a deliberately open finding.\n")
+        self.ref("old-snapshot", prior, kind="directory")
+        self.ref("old-assignment", prior_assignment)
+        self.ref("old-review", review, transfer="on-request")
+        self.descriptor["review"]["anchor"] = dict(
+            tree=tree, mission="SYNTHETIC-PRIOR", specification=dict(path="spec.md", revision="prior"),
+            snapshot="old-snapshot", record="old-review", assignment_ref="old-assignment",
+            findings=[dict(id="F-1", severity="High", status="open", statement="Retained open finding")])
+        self.descriptor["review"]["observations"].append(
+            dict(finding_id="F-1", statement="Author reports a correction", reference=None))
+        diff, raw = self.endpoints(prior, tree)
+        patch_path = diff / "candidate.patch"
+        self.ref("delta-patch", patch_path)
+        self.result(diff, "diff", "delta", from_tree=tree)
+        self.descriptor["review"]["delta"] = dict(result_id="delta", patch_ref="delta-patch")
+        return prior, prior_assignment, diff, raw
+
+    def docs(self, expected=0, tree=None):
+        return self.run_cli("docs", "--repo", self.repo, "--assignment", self.ap,
+                            "--snapshot", self.snapshot, "--tree", tree or self.tree, expected=expected)
+
+    def inventory(self, values, expected=0):
+        for path, value in zip(self.paths, values):
+            if path.exists():
+                path.unlink()
+            if value is not None:
+                self.dump(path, value)
+        directory, _ = self.run_cli("test-inventory", *self.inventory_invocation(), expected=expected)
+        expected_inputs = dict(zip(("matrix", "baseline_inventory", "candidate_inventory"),
+                                   (hashlib.sha256(path.read_bytes()).hexdigest() if value is not None else None
+                                    for path, value in zip(self.paths, values))))
+        return directory, expected_inputs
+
+    def test_I3_help_distinct(self):
+        p = subprocess.run([sys.executable, "-B", str(SCRIPT), "handoff", "--help"], capture_output=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        for option in (b"--repo", b"--assignment", b"--snapshot", b"--tree", b"--record", b"--out"):
+            self.assertIn(option, p.stdout)
+
+    def test_I3_T01_T05_T08_initial_and_all_pass_profiles(self):
+        base, _ = self.freeze()
+        self.candidate()
+        inputs = self.inputs()
+        expected_tree = self.oracle_tree()
+        self.result(self.snapshot, "freeze", "freeze")
+        for command in ("scope", "validate"):
+            self.result(self.i1_retained(command)[0], command, command)
+        diff, _ = self.endpoints(base, self.base_tree)
+        self.result(diff, "diff", "diff", from_tree=self.base_tree)
+        replay, _ = self.endpoints(base, self.base_tree, patch_path=diff / "candidate.patch")
+        self.result(replay, "replay", "replay", from_tree=self.base_tree)
+        self.result(self.docs()[0], "docs", "docs")
+        inv, digests = self.inventory(inputs)
+        self.result(inv, "test-inventory", "inventory", inventory_inputs=digests)
+        protected = [self.repo, self.snapshot, *[Path(r["directory"]) for r in self.descriptor["results"]]]
+        self.dump(self.record, self.descriptor)
+
+        def before_after():
+            paths = {p for root in set(protected) for p in root.rglob("*")}
+            paths.update((self.ap, self.record, self.source, *self.paths))
+            return {p: (p.stat().st_mode, hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None)
+                    for p in paths}
+
+        before = before_after()
+        real_git = v.git
+
+        def read_only_git(root, *argv, **kwargs):
+            self.assertIn(argv[0], {"rev-parse", "config", "cat-file", "ls-tree"})
+            return real_git(root, *argv, **kwargs)
+
+        first = self.output()
+        with patch.object(v, "git", side_effect=read_only_git):
+            data, text = self.invoke(out=first, rewrite=False)
+            retained_output = self.output()
+            first.rename(retained_output)
+            self.invoke(out=first, rewrite=False)
+        self.assertEqual(before, before_after())
+        for name in ("handoff.json", "handoff.txt", "result.json"):
+            self.assertEqual((retained_output / name).read_bytes(), (first / name).read_bytes())
+        self.assertEqual(data["candidate_tree"], expected_tree)
+        rows = data["results"]
+        self.assertEqual([(c["path"], c["classification"], c["new_mode"], c["new_blob"]) for c in data["changed_paths"]],
+                         [(name, change, "100644", self.git("hash-object", str(self.repo / name)).strip().decode())
+                          for name, change in (("new", "add"), ("one", "modify"))])
+        self.assertEqual([r["binding"] for r in rows], ["bound"] * 7)
+        for row in rows:
+            self.assertEqual(set(row), {
+                "id", "command", "directory", "verifier_tree", "from_tree", "inventory_inputs",
+                "legacy_patch_binding", "invocation", "transfer", "disclose_path", "binding", "recorded_outcome",
+                "checks", "issue_counts", "issue_counts_by_check", "issue_counts_partial", "companion",
+                "patch_blob", "reason",
+            })
+        self.assertIn("Fixture reports owner-decision", text)
+        self.assertIn("UPLOAD — none required", text)
+        self.assertNotIn(str(self.root), text)
+
+    def test_I3_T02_T10_F01_F04_prior_and_patch(self):
+        prior, assignment_path, diff, raw = self.prior()
+        patch_path = diff / "candidate.patch"
+        blob = self.git("hash-object", str(patch_path)).strip().decode()
+        self.assertEqual(raw["patch_blob"], blob)
+        common = {"schema_version", "command", "mission", "derived", "verifier", "baseline", "candidate_tree",
+                  "checks", "mechanical_outcome", "evidence", "limitations", "from_tree", "to_tree"}
+        self.assertEqual(set(raw), common | {"patch_blob"})
+        legacy = {k: raw[k] for k in common}
+        self.assertEqual(set(legacy), common)  # Exact legacy reader rejects the additive modern field.
+        self.assertEqual({k: raw[k] for k in common}, legacy)  # Existing common-projection reader.
+        data, text = self.invoke(fresh=True)
+        self.assertEqual(data["delta_binding"], dict(result_id="delta", patch_ref="delta-patch",
+            expected_blob=blob, observed_blob=blob, source="producer", outcome="PASS",
+            reason="Authorized patch matches recorded applied bytes and endpoints"))
+        self.assertIn("F-1 (High, open)", text)
+        self.assertNotIn("private review.md", text)
+        self.assertIn("prior snapshot", text)
+        tree = self.descriptor["review"]["anchor"]["tree"]
+        re_dir, replay = self.endpoints(prior, tree, patch_path=patch_path)
+        self.assertEqual(replay["patch_blob"], blob)
+        self.descriptor["results"].clear()
+        selected = self.result(re_dir, "replay", "delta", from_tree=tree)
+        self.invoke()
+        other = diff / "other.patch"
+        other.write_bytes(patch_path.read_bytes())
+        self.descriptor["references"][-1]["path"] = str(other)
+        h, _ = self.invoke(2)
+        self.assertEqual(h["delta_binding"]["outcome"], "BLOCKED")
+        self.descriptor["references"][-1]["path"] = str(patch_path)
+        original = patch_path.read_bytes()
+        patch_path.write_bytes(b"wrong bytes")
+        h, _ = self.invoke(2)
+        self.assertEqual(h["delta_binding"]["observed_blob"], self.git("hash-object", str(patch_path)).strip().decode())
+        self.assertEqual(h["results"][0]["recorded_outcome"], "PASS")
+        patch_path.write_bytes(original)
+        self.descriptor["results"].clear()
+        self.dump(diff / "result.json", legacy)
+        selected = self.result(diff, "diff", "delta", from_tree=tree)
+        h, _ = self.invoke(2)
+        self.assertEqual(h["results"][0]["binding"], "bound")
+        evidence = self.root / "legacy bytes record"
+        evidence.write_text("Synthetic production-time observation of the exact buffer.\n")
+        self.ref("historic", evidence)
+        self.descriptor["observations"].append(dict(kind="local", reference="historic",
+            statement="Fixture supplier inspected the production byte identity for the selected diff"))
+        selected["legacy_patch_binding"] = dict(record_ref="historic", source_kind="production", actor="Fixture",
+                                               command="diff", from_tree=tree, to_tree=self.tree, patch_blob=blob)
+        self.assertEqual(self.invoke()[0]["delta_binding"]["source"], "legacy")
+        selected["legacy_patch_binding"]["to_tree"] = self.base_tree
+        self.invoke(2)
+        selected["legacy_patch_binding"]["to_tree"] = self.tree
+        before = self.read(assignment_path)
+        for altered in (dict(before, allowed_changes=[]),
+                        dict(before, repository=dict(before["repository"], base_commit="d" * 40)),
+                        dict(before, repository=dict(before["repository"], origin_url="different"))):
+            self.dump(assignment_path, altered)
+            self.invoke(2)
+        self.dump(assignment_path, before)
+        self.descriptor["review"]["anchor"]["tree"] = self.base_tree
+        self.invoke(2)
+        self.descriptor["review"]["anchor"]["tree"] = tree
+        selected["from_tree"] = self.base_tree
+        self.invoke(2)
+        selected["from_tree"] = tree
+        selected["legacy_patch_binding"] = None
+        self.dump(diff / "result.json", raw)
+        self.descriptor["references"][-2]["path"] = str(other)
+        self.invoke(2)
+
+    def test_I3_F01_empty_applied_buffer(self):
+        self.candidate()
+        out, result = self.endpoints(self.snapshot, self.tree)
+        patch_path = out / "candidate.patch"
+        self.assertEqual(patch_path.read_bytes(), b"")
+        empty = self.git("hash-object", "--stdin", data=b"").strip().decode()
+        self.assertEqual(result["patch_blob"], empty)
+        _, result = self.endpoints(self.snapshot, self.tree, patch_path=patch_path)
+        self.assertEqual(result["patch_blob"], empty)
+        base = self.tree
+        base_snap = self.snapshot
+        (self.repo / "one").write_text("another\n")
+        self.snapshot, self.tree = self.freeze()
+        _, failed = self.endpoints(base_snap, base, patch_path=patch_path, expected=1)
+        self.assertNotIn("patch_blob", failed)
+
+    def test_I3_T03_T04_T06_F02_partial_and_identity_errors(self):
+        self.candidate()
+        scope, _ = self.i1_retained("scope")
+        selected = self.result(scope, "scope", "scope")
+        baseline = self.read(scope / "result.json")
+        for key, wrong in (("mission", "stale label"), ("candidate_tree", self.base_tree),
+                           ("baseline", dict(commit=self.base, tree="f" * 40)),
+                           ("verifier", dict(baseline["verifier"], source_tree="f" * 40)),
+                           ("checks", baseline["checks"][:-1]),
+                           ("checks", baseline["checks"] * 2),
+                           ("checks", [dict(baseline["checks"][0], id="I1-UNKNOWN"), *baseline["checks"][1:]])):
+            with self.subTest(key=key, wrong=wrong):
+                self.dump(scope / "result.json", dict(baseline, **{key: wrong}))
+                h, _ = self.invoke(2)
+                self.assertEqual(h["results"][0]["binding"], "unbound")
+        (scope / "result.json").write_text('{"schema_version":1,"schema_version":1}')
+        self.assertIsNone(self.invoke(2)[0]["results"][0]["recorded_outcome"])
+        self.dump(scope / "result.json", baseline)
+        (scope / "result.json").rename(scope / "result.pending")
+        h, _ = self.invoke(2)
+        self.assertIsNone(h["results"][0]["recorded_outcome"])
+        (scope / "result.pending").rename(scope / "result.json")
+        selected["command"] = "validate"
+        self.invoke(2)
+        selected["command"] = "scope"
+        self.descriptor["results"].clear()
+        h, text = self.invoke()
+        self.assertIn("No producer results selected", text)
+        self.assertIn("Independent review pending", text)
+        self.assertEqual(h["checks"][-1]["outcome"], "NOT APPLICABLE")
+        actual, _ = self.i1_retained("validate")
+        first = self.result(actual, "validate", "offline")
+        (self.repo / "one").write_text("live drift\n")
+        actual, result = self.run_cli("validate", "--snapshot", self.snapshot, "--tree", self.tree,
+                                      "--live", expected=1)
+        second = self.result(actual, "validate", "live")
+        self.assertEqual(result["mechanical_outcome"], "FAIL")
+        h, text = self.invoke(1)
+        self.assertEqual([x["binding"] for x in h["results"]], ["bound", "bound"])
+        self.assertIn("I1-OPERATION FAIL", text)
+        inv = self.root / "recorded invocation"
+        inv.write_text("Synthetic invocation records\n")
+        self.ref("inv", inv)
+        first["invocation"] = dict(id="offline", reference="inv")
+        second["invocation"] = dict(id="live", reference="inv")
+        self.invoke(1)
+        second["invocation"]["id"] = "offline"
+        self.invoke(2)
+        second["invocation"]["id"] = "live"
+        modified = deepcopy(result)
+        op = next(c for c in modified["checks"] if c["id"] == "I1-OPERATION")
+        op["outcome"] = "PASS"
+        self.dump(actual / "result.json", modified)
+        h, text = self.invoke(2)
+        self.assertEqual(h["results"][1]["recorded_outcome"], "FAIL")
+        self.assertIn("Recorded live (validate) FAIL", text)
+        self.dump(actual / "result.json", result)
+
+    def test_I3_T05_F02_actual_I1_partial_producers(self):
+        self.candidate()
+        old = self.tree
+        for command in ("freeze", "scope", "validate", "diff", "replay"):
+            with self.subTest(command=command):
+                if command == "freeze":
+                    self.a["required_changes"] = ["gone"]
+                    self.save_assignment()
+                    directory, raw = self.run_cli("freeze", "--label", "failure", expected=1)
+                    self.a["required_changes"] = []
+                    self.save_assignment()
+                elif command in ("scope", "validate"):
+                    directory, raw = self.run_cli(command, "--snapshot", self.snapshot, "--tree", self.base_tree,
+                                                  expected=1)
+                else:
+                    path = self.root / "bad patch"
+                    path.write_bytes(b"malformed\n")
+                    args = ("--from", self.snapshot, "--from-tree", "f" * 40,
+                            "--to", self.snapshot, "--to-tree", self.tree)
+                    if command == "replay":
+                        args += ("--patch", path)
+                    directory, raw = self.run_cli(command, *args, expected=1)
+                    self.assertIsNone(raw["candidate_tree"])
+                self.descriptor["results"].clear()
+                self.result(directory, command, command, from_tree=self.base_tree if command in ("diff", "replay") else None)
+                h, _ = self.invoke(1 if command == "freeze" else 2)
+                self.assertEqual(h["results"][0]["recorded_outcome"], "FAIL")
+                self.assertEqual(h["candidate_tree"], old)
+
+    def test_I3_F02_finalized_producer_error_before_endpoints(self):
+        self.candidate()
+        for command in ("diff", "replay"):
+            args = ("--from", self.snapshot, "--from-tree", self.base_tree,
+                    "--to", self.snapshot, "--to-tree", self.tree)
+            if command == "replay":
+                patch_path = self.root / "empty.patch"
+                patch_path.touch()
+                args += ("--patch", patch_path)
+            with patch.object(v, "verifier", side_effect=OSError("Injected identity read error")):
+                directory, raw = self.run_cli(command, *args, expected=2)
+            self.assertNotIn("from_tree", raw)
+            self.assertNotIn("to_tree", raw)
+            self.assertIsNone(raw["verifier"])
+            self.descriptor["results"].clear()
+            self.result(directory, command, command, from_tree=self.base_tree)
+            h, _ = self.invoke(2)
+            self.assertEqual(h["results"][0]["recorded_outcome"], "BLOCKED")
+            self.assertEqual(h["results"][0]["binding"], "unbound")
+
+    def test_I3_F02_R1_contradictory_checkpoints_never_bind(self):
+        baseline, _ = self.freeze()
+        self.candidate()
+        freeze, _ = self.freeze()
+        diff, _ = self.endpoints(baseline, self.base_tree)
+        replay, _ = self.endpoints(baseline, self.base_tree, patch_path=diff / "candidate.patch")
+        profiles = (
+            ("freeze", freeze, ("I1-INPUT", "I1-SCOPE", "I1-STABILITY")),
+            ("scope", self.i1_retained("scope")[0], ("I1-INPUT", "I1-RETAINED")),
+            ("validate", self.i1_retained("validate")[0], ("I1-INPUT", "I1-RETAINED")),
+            ("diff", diff, ("I1-INPUT", "I1-REPLAY")),
+            ("replay", replay, ("I1-INPUT", "I1-REPLAY")),
+        )
+        row_keys = {
+            "id", "command", "directory", "verifier_tree", "from_tree", "inventory_inputs",
+            "legacy_patch_binding", "invocation", "transfer", "disclose_path", "binding",
+            "recorded_outcome", "checks", "issue_counts", "issue_counts_by_check",
+            "issue_counts_partial", "companion", "patch_blob", "reason",
+        }
+        for command, directory, phases in profiles:
+            actual = self.read(directory / "result.json")
+            fixture = self.output()
+            fixture.mkdir()
+            self.dump(fixture / "result.json", dict(actual, checks=actual["checks"][::-1]))
+            self.descriptor["results"].clear()
+            self.result(fixture, command, command, from_tree=actual.get("from_tree"))
+            self.assertEqual(self.invoke()[0]["results"][0]["binding"], "bound")
+            for phase in phases:
+                for state in ("FAIL", "BLOCKED", "NOT RUN", "NOT APPLICABLE", None):
+                    if phase == phases[-1] and state is None:
+                        continue  # A missing final phase is a legitimate partial result.
+                    with self.subTest(command=command, phase=phase, state=state):
+                        bad = deepcopy(actual)
+                        bad.pop("patch_blob", None)
+                        overall = "BLOCKED" if state == "BLOCKED" else "FAIL"
+                        bad["mechanical_outcome"] = overall
+                        for check in bad["checks"]:
+                            if check["id"] == "I1-OPERATION":
+                                check.update(outcome=overall, reason="Synthetic first error")
+                            elif check["id"] == phase and state is not None:
+                                check.update(outcome=state, reason="Synthetic phase outcome")
+                        if state is None:
+                            bad["checks"] = [c for c in bad["checks"] if c["id"] != phase]
+                        self.dump(fixture / "result.json", bad)
+                        out = self.output()
+                        report, text = self.invoke(2, out=out)
+                        row = report["results"][0]
+                        self.assertEqual(set(row), row_keys)
+                        self.assertEqual(row["checks"], bad["checks"])
+                        self.assertEqual(row["recorded_outcome"], overall)
+                        self.assertEqual(row["binding"], "unbound")
+                        self.assertIn(f"Recorded {command} ({command}) {overall}", text)
+                        final = self.read(out / "result.json")
+                        self.assertEqual(final["mechanical_outcome"], "BLOCKED")
+                        self.assertEqual(final["checks"], report["checks"])
+                        self.assertEqual((final["checks"][-1]["id"], final["checks"][-1]["outcome"]),
+                                         ("I3-PRODUCERS", "BLOCKED"))
+                        self.assertFalse(report["complete"])
+
+    def test_I3_F02_R1_real_late_freeze_and_endpoint_first_errors(self):
+        baseline, _ = self.freeze()
+        self.candidate()
+        freeze, raw = self.run_cli("freeze", "--label", "", expected=2)
+        self.assertEqual({c["id"]: c["outcome"] for c in raw["checks"]}, {
+            "I1-INPUT": "PASS", "I1-SCOPE": "PASS", "I1-STABILITY": "PASS",
+            "I1-REMOTE": "NOT RUN", "I1-OPERATION": "BLOCKED",
+        })
+        self.result(freeze, "freeze", "late-freeze")
+        report, _ = self.invoke(2)
+        self.assertEqual(report["results"][0]["binding"], "bound")
+
+        empty = self.root / "empty-replay.patch"
+        empty.touch()
+        replay, raw = self.endpoints(baseline, self.base_tree, patch_path=empty, expected=1)
+        self.assertEqual(raw["candidate_tree"], self.tree)
+        self.assertEqual({c["id"]: c["outcome"] for c in raw["checks"]}, {
+            "I1-INPUT": "PASS", "I1-REMOTE": "NOT RUN", "I1-OPERATION": "FAIL",
+        })
+        self.descriptor["results"].clear()
+        self.result(replay, "replay", "failed-replay", from_tree=self.base_tree)
+        report, _ = self.invoke(1)
+        self.assertEqual(report["results"][0]["binding"], "bound")
+        self.assertEqual(report["results"][0]["checks"], raw["checks"])
+        self.assertTrue(report["complete"])
+
+    def test_I3_T05_F03_F07_docs_failure_blocked_external_and_private_reasons(self):
+        self.a["allowed_changes"].append("problem.md")
+        self.save_assignment()
+        path = self.repo / "problem.md"
+        path.write_text("# Links\n\n[bad](private-reason-file)\n")
+        self.candidate()
+        actual, _ = self.docs(1)
+        self.result(actual, "docs", "docs")
+        h, text = self.invoke(1)
+        self.assertEqual(h["results"][0]["issue_counts"]["FAIL"], 1)
+        self.assertNotIn("private-reason-file", text)
+        path.write_text("# Links\n\n[bad](private-reason-file)\n\n[ref][unsupported]\n")
+        self.candidate()
+        actual, _ = self.docs(2)
+        self.descriptor["results"].clear()
+        self.result(actual, "docs", "docs")
+        h, text = self.invoke(2)
+        self.assertEqual(h["results"][0]["binding"], "bound")
+        self.assertGreater(h["results"][0]["issue_counts"]["FAIL"], 0)
+        self.assertGreater(h["results"][0]["issue_counts"]["BLOCKED"], 0)
+        path.write_text("# Links\n\n[external](https://example.invalid/)\n")
+        self.candidate()
+        actual, _ = self.docs()
+        self.descriptor["results"].clear()
+        self.result(actual, "docs", "docs")
+        self.assertEqual(self.invoke()[0]["results"][0]["issue_counts"]["NOT RUN"], 1)
+        companion = actual / "documentation.json"
+        baseline = self.read(companion)
+        issue = baseline["issues"][0]
+        self.dump(companion, dict(baseline, issues=[]))
+        self.invoke()
+        for outcome in ("FAIL", "BLOCKED", "NOT APPLICABLE"):
+            self.dump(companion, dict(baseline, issues=[dict(issue, outcome=outcome, reason="private raw reason")]))
+            h, text = self.invoke(2)
+            self.assertEqual(h["results"][0]["issue_counts"][outcome], 1)
+            self.assertNotIn("private raw reason", text)
+            self.assertIn("private raw reason", companion.read_text())
+        self.dump(companion, dict(baseline, issues=[{}, dict(issue, outcome="FAIL", check_id="I2-DOC-TARGETS")]))
+        h, text = self.invoke(2)
+        self.assertTrue(h["results"][0]["issue_counts_partial"])
+        self.assertEqual(h["results"][0]["issue_counts"]["FAIL"], 1)
+        self.assertIn("FAIL 1", text)
+        companion.unlink()
+        h, _ = self.invoke(2)
+        self.assertIsNone(h["results"][0]["companion"])
+
+    def test_I3_F03_inventory_actual_partial_mixed_and_digests(self):
+        self.candidate()
+        m, b, c = self.inputs(("list", {"suite": ["alpha"]}, False), ("run", {"suite": ["beta"]}, True))
+        directory, digests = self.inventory((m, b, c))
+        row = self.result(directory, "test-inventory", "inventory", inventory_inputs=digests)
+        self.invoke()
+        for bad in (None, "f" * 64):
+            row["inventory_inputs"] = dict(digests, candidate_inventory=bad)
+            self.invoke(2)
+        c["configurations"][1]["execution"]["exit_code"] = 1
+        directory, digests = self.inventory((m, b, c), 1)
+        self.descriptor["results"].clear()
+        self.result(directory, "test-inventory", "inventory", inventory_inputs=digests)
+        self.invoke(1)
+        b["configurations"][1]["execution"].update(state="unavailable", exit_code=None)
+        directory, digests = self.inventory((m, b, c), 2)
+        self.descriptor["results"].clear()
+        self.result(directory, "test-inventory", "inventory", inventory_inputs=digests)
+        h, _ = self.invoke(2)
+        projection = h["results"][0]
+        self.assertEqual(projection["binding"], "bound")
+        self.assertGreater(projection["issue_counts"]["FAIL"], 0)
+        self.assertGreater(projection["issue_counts"]["BLOCKED"], 0)
+        directory, digests = self.inventory((m, None, c), 2)
+        self.descriptor["results"].clear()
+        self.result(directory, "test-inventory", "inventory", inventory_inputs=digests)
+        h, _ = self.invoke(2)
+        self.assertEqual(h["results"][0]["binding"], "unbound")
+        self.assertEqual(h["results"][0]["recorded_outcome"], "BLOCKED")
+        self.assertEqual(set(k for k, val in digests.items() if val is not None), {"matrix", "candidate_inventory"})
+        self.assertTrue(h["results"][0]["issue_counts_partial"])
+
+    def test_I3_F03_listing_only_nullability_and_applicability(self):
+        self.candidate()
+        m, b, c = self.inputs(("list", {"suite": ["alpha"]}, False))
+        complete, digests = self.inventory((m, b, c))
+        self.result(complete, "test-inventory", "inventory", inventory_inputs=digests)
+        h, _ = self.invoke()
+        self.assertEqual(h["results"][0]["checks"][5]["outcome"], "NOT APPLICABLE")
+        raw = self.read(complete / "result.json")
+        raw["checks"][5]["outcome"] = "PASS"
+        self.dump(complete / "result.json", raw)
+        self.invoke(2)
+        raw["checks"][5]["outcome"] = "NOT APPLICABLE"
+        self.dump(complete / "result.json", raw)
+        companion = complete / "test-inventory.json"
+        original = self.read(companion)
+        for defect in ("missing-array", "wrong-count", "missing-row", "duplicate-row", "duplicate-issue",
+                       "unmatched-issue", "wrong-reason", "contradictory-row"):
+            wrong = deepcopy(original)
+            if defect == "missing-array":
+                del wrong["targets"]
+            elif defect == "wrong-count":
+                wrong["counts"]["baseline_tests"] = True
+            elif defect == "missing-row":
+                wrong["commands"].pop()
+            elif defect == "duplicate-row":
+                wrong["commands"].append(wrong["commands"][-1])
+            elif defect == "duplicate-issue":
+                wrong["issues"].append(wrong["issues"][-1])
+            elif defect == "unmatched-issue":
+                wrong["issues"].pop()
+            elif defect == "wrong-reason":
+                wrong["commands"][-1]["reason"] = wrong["commands"][-1]["reason"].strip()
+            else:
+                wrong["commands"][-1]["outcome"] = "PASS"
+            with self.subTest(defect=defect):
+                self.dump(companion, wrong)
+                self.invoke(2)
+        for record in (b, c):
+            del record["configurations"][0]["execution"]
+        partial, digests = self.inventory((m, b, c), 2)
+        self.descriptor["results"].clear()
+        self.result(partial, "test-inventory", "inventory", inventory_inputs=digests)
+        companion = partial / "test-inventory.json"
+        original = self.read(companion)
+        h, _ = self.invoke(2)
+        self.assertEqual(h["results"][0]["binding"], "bound")
+        self.assertEqual(h["results"][0]["issue_counts"]["NOT APPLICABLE"], 0)
+        for index in (1, 3):
+            self.assertEqual(original["commands"][index]["outcome"], "BLOCKED")
+            self.assertNotEqual(original["commands"][index]["reason"], " Listing-only fixture ")
+            for field, value in (("argv", []), ("state", False), ("exit_code", 0)):
+                for change in ("omit", "nonnull", "triple"):
+                    with self.subTest(index=index, field=field, change=change):
+                        wrong = deepcopy(original)
+                        record = wrong["commands"][index]
+                        if change == "omit":
+                            del record[field]
+                        elif change == "nonnull":
+                            record[field] = value
+                        else:
+                            record.update(argv=["synthetic-run"], state="completed", exit_code=0)
+                        self.dump(companion, wrong)
+                        self.assertEqual(self.invoke(2)[0]["results"][0]["binding"], "unbound")
+        for wrong in (dict(original, complete=True), dict(original, configurations=[]),
+                      dict(original, configurations=[dict(original["configurations"][0], id="unknown")])):
+            self.dump(companion, wrong)
+            self.assertEqual(self.invoke(2)[0]["results"][0]["binding"], "unbound")
+
+    def test_I3_F04_R2_execution_outcomes_match_direct_issues(self):
+        self.candidate()
+        m, b, c = self.inputs(("listed", {"suite": ["listed"]}, False),
+                              ("run", {"suite": ["run"]}, True),
+                              ("other", {"suite": ["other"]}, True))
+        b["configurations"][1]["execution"]["exit_code"] = 1
+        c["configurations"][2]["execution"]["exit_code"] = 1
+        directory, digests = self.inventory((m, b, c), 1)
+        self.result(directory, "test-inventory", "complete", inventory_inputs=digests)
+        self.assertEqual(self.invoke(1)[0]["results"][0]["binding"], "bound")
+
+        b["configurations"][2]["execution"].update(state="not_run", exit_code=None)
+        c["configurations"][1]["execution"].update(state="unavailable", exit_code=None)
+        del c["configurations"][0]["execution"]
+        directory, digests = self.inventory((m, b, c), 2)
+        self.descriptor["results"].clear()
+        self.result(directory, "test-inventory", "partial", inventory_inputs=digests)
+        companion = directory / "test-inventory.json"
+        original = self.read(companion)
+        self.assertFalse(original["complete"])
+        projected, _ = self.invoke(2)
+        self.assertEqual(projected["results"][0]["binding"], "bound")
+        counts = {"FAIL": 2, "BLOCKED": 2, "NOT RUN": 1, "NOT APPLICABLE": 1, "PASS": 0}
+        self.assertEqual(projected["results"][0]["issue_counts_by_check"]["I2-TEST-EXECUTION"], counts)
+        expected_rows = {
+            ("baseline", "listed"): "NOT APPLICABLE", ("candidate", "listed"): "BLOCKED",
+            ("baseline", "run"): "FAIL", ("candidate", "run"): "BLOCKED",
+            ("baseline", "other"): "NOT RUN", ("candidate", "other"): "FAIL",
+        }
+        self.assertEqual({(row["endpoint"], row["configuration"]): row["outcome"]
+                          for row in original["commands"] if row["kind"] == "execution"}, expected_rows)
+        listing_blocker = next(row for row in original["commands"] if row["kind"] == "execution"
+                               and row["endpoint"] == "candidate" and row["configuration"] == "listed")
+        self.assertNotEqual(listing_blocker["reason"], " Listing-only fixture ")
+        row_keys = {
+            "id", "command", "directory", "verifier_tree", "from_tree", "inventory_inputs",
+            "legacy_patch_binding", "invocation", "transfer", "disclose_path", "binding",
+            "recorded_outcome", "checks", "issue_counts", "issue_counts_by_check",
+            "issue_counts_partial", "companion", "patch_blob", "reason",
+        }
+        for index, row in enumerate(original["commands"]):
+            if row["kind"] != "execution":
+                continue
+            for outcome in counts.keys() - {row["outcome"]}:
+                with self.subTest(endpoint=row["endpoint"], configuration=row["configuration"], outcome=outcome):
+                    changed = deepcopy(original)
+                    changed["commands"][index]["outcome"] = outcome
+                    self.dump(companion, changed)
+                    out = self.output()
+                    handoff, text = self.invoke(2, out=out)
+                    result = handoff["results"][0]
+                    self.assertEqual(set(result), row_keys)
+                    self.assertEqual((result["binding"], result["recorded_outcome"]), ("unbound", "BLOCKED"))
+                    self.assertEqual(result["issue_counts_by_check"]["I2-TEST-EXECUTION"], counts)
+                    self.assertIn("FAIL 2", text)
+                    final = self.read(out / "result.json")
+                    self.assertFalse(handoff["complete"])
+                    self.assertEqual(final["checks"], handoff["checks"])
+                    self.assertEqual((final["checks"][-1]["id"], final["checks"][-1]["outcome"]),
+                                     ("I3-PRODUCERS", "BLOCKED"))
+
+    def test_I3_F04_R2_issue_context_and_partial_coverage(self):
+        self.candidate()
+        m, b, c = self.inputs(("run", {"suite": ["run"]}, True),
+                              ("other", {"suite": ["other"]}, True))
+        b["configurations"][0]["execution"]["exit_code"] = 1
+        c["configurations"][1]["execution"].update(state="unavailable", exit_code=None)
+        directory, digests = self.inventory((m, b, c), 2)
+        self.result(directory, "test-inventory", "inventory", inventory_inputs=digests)
+        companion = directory / "test-inventory.json"
+        original = self.read(companion)
+        fail = next(row for row in original["issues"] if row["outcome"] == "FAIL")
+        self.assertEqual((fail["check_id"], fail["endpoint"], fail["configuration"]),
+                         ("I2-TEST-EXECUTION", "baseline", "run"))
+        self.assertEqual(self.invoke(2)[0]["results"][0]["binding"], "bound")
+
+        for changed_issue in (dict(fail, endpoint="candidate"), dict(fail, configuration="other"),
+                              dict(fail, target="suite"), dict(fail, endpoint=None),
+                              dict(fail, configuration=None), dict(fail, configuration="unknown")):
+            with self.subTest(issue=changed_issue):
+                altered = dict(original, issues=[changed_issue if item is fail else item
+                                                 for item in original["issues"]])
+                self.dump(companion, altered)
+                projection = self.invoke(2)[0]["results"][0]
+                self.assertEqual(projection["binding"], "unbound")
+                self.assertEqual(projection["issue_counts_by_check"]["I2-TEST-EXECUTION"]["FAIL"], 1)
+
+        issue_less = dict(original, issues=[item for item in original["issues"] if item is not fail])
+        duplicate = dict(original, issues=[*original["issues"], fail])
+        row_less = dict(original, commands=[row for row in original["commands"]
+                                            if (row["endpoint"], row["configuration"], row["kind"])
+                                            != ("baseline", "run", "execution")])
+        for altered in (issue_less, duplicate, row_less):
+            self.dump(companion, altered)
+            self.assertEqual(self.invoke(2)[0]["results"][0]["binding"], "unbound")
+
+        # A null-context category blocker has no associated endpoint row.
+        # Partial evidence can omit an unrelated successful row.
+        dependency = dict(fail, outcome="BLOCKED", reason="Fixture dependency unavailable",
+                          configuration=None, endpoint=None)
+        partial = dict(original, issues=[*original["issues"], dependency],
+                       commands=[row for row in original["commands"]
+                                 if (row["endpoint"], row["configuration"], row["kind"])
+                                 != ("candidate", "run", "execution")])
+        self.dump(companion, partial)
+        self.assertEqual(self.invoke(2)[0]["results"][0]["binding"], "bound")
+        directory, digests = self.inventory((dict(m, configurations=[]), b, c), 2)
+        self.descriptor["results"].clear()
+        self.result(directory, "test-inventory", "no-matrix", inventory_inputs=digests)
+        result = self.invoke(2)[0]["results"][0]
+        self.assertEqual((result["binding"], result["recorded_outcome"]), ("unbound", "BLOCKED"))
+        self.assertEqual(result["issue_counts_by_check"]["I2-TEST-EXECUTION"]["BLOCKED"], 1)
+
+
+    def test_I3_T04_T07_T09_F05_F06_preflight_transfer_and_refusal(self):
+        self.candidate()
+        shared = self.root / "private-original.txt"
+        shared.write_text("private log contents")
+        present = self.ref("transfer", shared, transfer="upload")
+        optional = self.ref("optional", self.root / "optional-private", required=False, transfer="on-request")
+        missing1 = self.ref("required-retain", self.root / "retain-private")
+        missing2 = self.ref("required-on-request", self.root / "request-private", transfer="on-request")
+        h, text = self.invoke(2)
+        for ident in (optional, missing1, missing2):
+            self.assertIn(f"{ident['id']} (file reference) — unavailable", text)
+        self.assertIn("UPLOAD — transfer (file reference) — located", text)
+        self.assertIn("Use direct authorized access first.", text)
+        self.assertIn("Fixture reports publication authority — None assigned", text)
+        self.assertIn("Fixture reports publication result — No publication observed", text)
+        for secret in (str(self.root), shared.name, "private log contents"):
+            self.assertNotIn(secret, text)
+        self.assertEqual(len(h["references"]), 4)
+        present["disclose_path"] = True
+        self.assertIn(str(shared), self.invoke(2)[1])
+        present["disclose_path"] = False
+        present["path"] = str(self.root / "missing-upload")
+        self.assertIn("UPLOAD — transfer (file reference) — unavailable", self.invoke(2)[1])
+        present["path"] = str(shared)
+        before = deepcopy(self.descriptor)
+        for raw in (str(shared) + "/", str(self.root) + "//duplicate", str(self.root) + "/./dot",
+                    str(self.root) + "/../parent", "/", "~/draft", "/bad\x01path", "/bad\ud800"):
+            with self.subTest(raw=ascii(raw)):
+                present["path"] = raw
+                out = self.output()
+                self.invoke(2, out=out, sealed=False)
+                self.assertFalse(out.exists())
+        self.descriptor = before
+        for fault in ("same-id", "same-path", "hard-link", "symlink", "symlink-ancestor",
+                      "bad-kind", "bad-transfer", "wrong-required", "copy-type"):
+            self.descriptor = deepcopy(before)
+            with self.subTest(fault=fault):
+                if fault == "same-id":
+                    self.descriptor["references"][1]["id"] = "transfer"
+                elif fault == "same-path":
+                    self.descriptor["references"][1]["path"] = str(shared)
+                elif fault == "hard-link":
+                    alias = self.root / "link"
+                    os.link(shared, alias)
+                    self.descriptor["references"][1]["path"] = str(alias)
+                elif fault == "symlink":
+                    alias = self.root / "symbolic"
+                    alias.symlink_to(shared)
+                    self.descriptor["references"][1]["path"] = str(alias)
+                elif fault == "symlink-ancestor":
+                    alias = self.root / "ancestor"
+                    alias.symlink_to(self.root)
+                    self.descriptor["references"][1]["path"] = str(alias / shared.name)
+                elif fault == "bad-kind":
+                    self.descriptor["references"][0]["kind"] = "directory"
+                elif fault == "bad-transfer":
+                    self.descriptor["references"][0]["transfer"] = "all"
+                elif fault == "wrong-required":
+                    self.descriptor["references"][0]["required"] = 1
+                else:
+                    self.descriptor["copy_authorized"] = 1
+                out = self.output()
+                self.invoke(2, out=out, sealed=False)
+                self.assertFalse(out.exists())
+        self.descriptor = deepcopy(before)
+        self.descriptor["copy_authorized"] = False
+        unavailable, text = self.invoke(2)
+        self.assertEqual(text, "Transferable handoff unavailable.\n")
+        self.assertIsNone(unavailable["actor"])
+        self.assertIsNone(unavailable["results"])
+        self.assertEqual([row["outcome"] for row in unavailable["checks"]], ["BLOCKED"] * 5)
+        self.descriptor = before
+        self.record.write_text('{"schema_version":1,"schema_version":1}')
+        out = self.output()
+        self.invoke(2, out=out, sealed=False, rewrite=False)
+        self.assertFalse(out.exists())
+        generic = self.root / "generic-suite"
+        generic.mkdir()
+        self.ref("generic", generic, kind="directory")
+        docs, _ = self.docs()
+        self.result(docs, "docs", "docs")
+        for path in (self.repo, self.repo / ".git", self.snapshot, generic, docs):
+            out = path / "would-write"
+            self.invoke(2, out=out, sealed=False)
+            self.assertFalse(out.exists())
+        reverse = self.root / "reverse"
+        self.ref("reverse-missing", reverse / "optional", required=False)
+        self.invoke(2, out=reverse, sealed=False)
+        self.assertFalse(reverse.exists())
+        for sibling in ("result.json", "documentation.json"):
+            self.ref("fixed-sibling", docs / sibling)
+            self.invoke(2, sealed=False)
+            self.descriptor["references"].pop()
+        bare = self.root / "bare"
+        self.git("init", "--bare", str(bare))
+        self.invoke(2, out=bare / "would-write", sealed=False)
+        self.assertFalse((bare / "would-write").exists())
+        parent = self.root / "parent-link"
+        parent.symlink_to(generic)
+        self.invoke(2, out=parent / "would-write", sealed=False)
+        self.assertFalse((generic / "would-write").exists())
+        collision = self.root / "collision"
+        collision.mkdir()
+        sentinel = collision / "sentinel"
+        sentinel.write_bytes(b"preserved")
+        self.invoke(2, out=collision, sealed=False)
+        self.assertEqual(list(collision.iterdir()), [sentinel])
+        self.assertEqual(sentinel.read_bytes(), b"preserved")
+
+    def test_I3_T07_F05_confinement_and_failure_injection(self):
+        self.candidate()
+        table = self.topology()
+        changed = dict(table)
+        changed.pop(next(iter(changed)))
+        for observations in ((OSError("proc unavailable"),), ({},), (table, changed)):
+            out = self.output()
+            sequence = iter(observations)
+
+            def retrieve():
+                observation = next(sequence)
+                if isinstance(observation, Exception):
+                    raise observation
+                return observation
+
+            self.invoke(2, out=out, topology=retrieve, sealed=False)
+            self.assertFalse(out.exists())
+        for function, error in (("handoff_write", OSError("write failure")),
+                                ("handoff_write", KeyboardInterrupt()),
+                                ("handoff_seal", OSError("seal preparation failure"))):
+            out = self.output()
+            with patch.object(v, function, side_effect=error):
+                self.invoke(2, out=out, sealed=False)
+            self.assertTrue(out.is_dir())
+        out = self.output()
+        with patch.object(v.os, "link", side_effect=OSError("exclusive seal failure")) as link:
+            self.invoke(2, out=out, sealed=False)
+        self.assertEqual(link.call_args.args, ("result.pending", "result.json"))
+        self.assertEqual(link.call_args.kwargs["src_dir_fd"], link.call_args.kwargs["dst_dir_fd"])
+        self.assertEqual({p.name for p in out.iterdir()}, {"handoff.json", "handoff.txt", "result.pending"})
+        out = self.output()
+        with patch.object(v.os, "mkdir", side_effect=PermissionError("write denied")) as mkdir:
+            self.invoke(2, out=out, sealed=False)
+        self.assertEqual(mkdir.call_args.args, (out.name, 0o700))
+        self.assertIn("dir_fd", mkdir.call_args.kwargs)
+        self.assertFalse(out.exists())
+        out = self.output()
+        decoy = self.root / "decoy"
+        decoy.mkdir()
+        moved = self.root / "moved"
+        real_write = v.handoff_write
+
+        def move_after_create(directory, name, data):
+            if name == "handoff.json":
+                out.rename(moved)
+                out.symlink_to(decoy)
+            real_write(directory, name, data)
+        with patch.object(v, "handoff_write", side_effect=move_after_create):
+            self.invoke(2, out=out, sealed=False)
+        self.assertEqual(list(decoy.iterdir()), [])
+        self.assertFalse((moved / "result.json").exists())
+        self.assertEqual({p.name for p in moved.iterdir()}, {"handoff.json", "handoff.txt", "result.pending"})
+
+    def test_I3_F05_route_topology_matrix(self):
+        # Synthetic topology, independent IDs/devices/inodes chosen for each route.
+        def mount(parent, device, point, fs="ext4", root="/"):
+            return parent, device, Path(root), Path(point), fs, True
+
+        def directory(path, mid, device, inode):
+            return Path(path), (mid, device, inode, stat.S_IFDIR | 0o700)
+
+        host, ram, other = (8, 1), (0, 42), (8, 2)
+        root = directory("/", 1, host, 1)
+        e = (root, directory("/inputs", 1, host, 2))
+        a = (root, directory("/scratch", 1, host, 3))
+        b = (root, directory("/scratch", 2, ram, 1))
+        base = {1: mount(99, host, "/")}
+        self.assertEqual(v.checked_route(base, [(e, "directory")], a), "A")
+        for topology in (
+                base | {2: mount(1, host, "/elsewhere", root="/alternate")},
+                base | {3: mount(1, other, "/inputs/nested")},
+                {1: mount(99, host, "/", "overlay")},
+                base | {8: mount(1, (0, 18), "/inputs/opaque", "fuse")},
+                base | {8: mount(1, other, "/inputs/hidden"), 9: mount(8, ram, "/inputs/hidden")},
+        ):
+            with self.assertRaises(v.Problem):
+                v.checked_route(topology, [(e, "directory")], a)
+        alt = (root, directory("/alternate", 3, other, 2))
+        with self.assertRaises(v.Problem):
+            v.checked_route(base | {3: mount(1, other, "/alternate")}, [(alt, "directory")], a)
+        topology = base | {2: mount(1, ram, "/scratch", "tmpfs"),
+                           3: mount(1, host, "/alias", root="/alias-root"),
+                           4: mount(1, other, "/inputs/one", "btrfs", "/subvol"),
+                           5: mount(4, (0, 15), "/inputs/one/two", "tmpfs")}
+        self.assertEqual(v.checked_route(topology, [(e, "directory")], b), "B")
+        self.assertEqual(v.mount_path(b"/input\\040name\\134x\\011y\\012z"), Path("/input name\\x\ty\nz"))
+        with self.assertRaises(v.Problem):
+            v.mount_path(b"/bad\\777")
+        cases = (
+            (topology | {6: mount(1, ram, "/elsewhere", "tmpfs")}, [(e, "directory")], b),
+            (topology | {6: mount(4, ram, "/inputs/one/tmp", "tmpfs")}, [(e, "directory")], b),
+            (topology, [(b, "directory")], b),
+            (topology, [(e, "directory"), (b, "missing")], b),
+            (topology, [(e, "directory"), ((root, directory("/scratch", 2, other, 1)), "missing")], b),
+            (topology | {4: mount(1, other, "/inputs/one", "fuse")}, [(e, "directory")], b),
+            ({1: mount(99, host, "/", "overlay"), 2: topology[2]}, [(e, "directory")], b),
+            (topology | {4: mount(1, other, "/inputs/one", "btrfs", "/subvol"),
+                         7: mount(4, other, "/inputs/one")}, [(e, "directory")], b),
+            (base | {2: mount(1, ram, "/inputs/scratch", "tmpfs")},
+             [(e, "directory")], (*e, directory("/inputs/scratch", 2, ram, 1))),
+            (topology | {2: (*topology[2][:-1], False)}, [(e, "directory")], b),
+            (topology, [(e, "directory")], (root, directory("/scratch", 1, host, 2))),
+        )
+        for table, inputs, destination in cases:
+            with self.subTest(destination=destination), self.assertRaises(v.Problem):
+                v.checked_route(table, inputs, destination)
+
+
+
+    def test_I3_F01_replay_binds_the_applied_buffer_even_if_path_changes(self):
+        baseline, _ = self.freeze()
+        self.candidate()
+        directory, produced = self.endpoints(baseline, self.base_tree)
+        path = directory / "candidate.patch"
+        original = path.read_bytes()
+        expected = self.git("hash-object", "--stdin", data=original).strip().decode()
+        readfile = v.readfile
+        seen = []
+
+        def read_then_change(filename):
+            data = readfile(filename)
+            if Path(filename) == path:
+                seen.append(data)
+                path.write_bytes(b"replacement after producer read")
+            return data
+
+        with patch.object(v, "readfile", side_effect=read_then_change):
+            _, replay = self.endpoints(baseline, self.base_tree, patch_path=path)
+        self.assertEqual(seen, [original])
+        self.assertEqual(replay["patch_blob"], expected)
+        self.assertEqual(produced["patch_blob"], expected)
+        self.assertNotEqual(self.git("hash-object", str(path)).strip().decode(), expected)
+
+    def test_I3_F03_dependency_only_and_partial_identity(self):
+        self.candidate()
+        directory, _ = self.docs(2, tree="f" * 40)
+        self.result(directory, "docs", "docs")
+        data, _ = self.invoke(2)
+        self.assertEqual(data["results"][0]["recorded_outcome"], "BLOCKED")
+        self.assertEqual(data["results"][0]["binding"], "unbound")
+        self.descriptor["results"].clear()
+        inventory = self.inputs()
+        directory, digests = self.inventory(inventory)
+        row = self.result(directory, "test-inventory", "inventory", inventory_inputs=digests)
+        raw = self.read(directory / "result.json")
+        evidence = self.read(directory / "test-inventory.json")
+        raw["mechanical_outcome"] = "BLOCKED"
+        raw["checks"][-1].update(outcome="BLOCKED", reason="Synthetic dependent comparison unavailable")
+        evidence["complete"] = False
+        self.dump(directory / "result.json", raw)
+        self.dump(directory / "test-inventory.json", evidence)
+        h, _ = self.invoke(2)
+        self.assertEqual(h["results"][0]["binding"], "bound")
+        self.assertEqual(h["results"][0]["issue_counts"]["BLOCKED"], 0)
+        row["inventory_inputs"] = dict(digests, baseline_inventory=None)
+        self.assertEqual(self.invoke(2)[0]["results"][0]["binding"], "unbound")
+
+    def test_I3_F05_R3_completion_stage_fault_matrix(self):
+        self.candidate()
+        m, b, c = self.inputs()
+        c["configurations"][0]["execution"]["exit_code"] = 1
+        inventory, inputs = self.inventory((m, b, c), 1)
+        topology = self.topology()
+        real_link, real_unlink, real_close = os.link, os.unlink, os.close
+        real_write, real_create = v.handoff_write, v.HandoffIsolation.create
+        committed_stages = {
+            "normal", "link-interrupted-after", "link-eintr-after", "cleanup-interrupt",
+            "cleanup-error", "close-interrupt", "close-error",
+        }
+        precommit_stages = {
+            "text-write-interrupt", "pending-write-error", "link-interrupted-before",
+            "link-error", "link-collision", "unrelated-link-observed",
+        }
+
+        for outcome, expected_exit in (("PASS", 0), ("FAIL", 1), ("BLOCKED", 2)):
+            self.descriptor["results"].clear()
+            self.descriptor["references"].clear()
+            if outcome == "FAIL":
+                self.result(inventory, "test-inventory", "inventory", inventory_inputs=inputs)
+            elif outcome == "BLOCKED":
+                self.ref("required", self.root / "missing.txt")
+            self.dump(self.record, self.descriptor)
+            before = self.filesystem()
+            protected = [self.record, *(inventory / name for name in ("result.json", "test-inventory.json"))]
+            original = [path.read_bytes() for path in protected]
+            for stage in sorted(committed_stages | precommit_stages):
+                with self.subTest(outcome=outcome, stage=stage):
+                    out, buffer = self.output(), io.StringIO()
+                    directory = None
+                    actions = []
+
+                    def create(isolation, stack):
+                        nonlocal directory
+                        directory = real_create(isolation, stack)
+                        return directory
+
+                    def write(fd, name, data):
+                        if stage == "text-write-interrupt" and name == "handoff.txt":
+                            actions.append(stage)
+                            raise KeyboardInterrupt
+                        if stage == "pending-write-error" and name == "result.pending":
+                            actions.append(stage)
+                            raise OSError("Injected pending write failure")
+                        real_write(fd, name, data)
+
+                    def link(src, dst, **kwargs):
+                        self.assertEqual((src, dst), ("result.pending", "result.json"))
+                        self.assertEqual((kwargs["src_dir_fd"], kwargs["dst_dir_fd"]), (directory, directory))
+                        if stage == "link-interrupted-before":
+                            actions.append(stage)
+                            raise KeyboardInterrupt
+                        if stage == "link-error":
+                            actions.append(stage)
+                            raise PermissionError("Injected publication failure")
+                        if stage in ("link-collision", "unrelated-link-observed"):
+                            actions.append(stage)
+                            # A distinct inode at the final name must never establish our receipt.
+                            real_write(directory, dst, b"Unrelated collision\n")
+                            if stage == "unrelated-link-observed":
+                                raise KeyboardInterrupt
+                        real_link(src, dst, **kwargs)
+                        if stage == "link-interrupted-after":
+                            actions.append(stage)
+                            raise KeyboardInterrupt
+                        if stage == "link-eintr-after":
+                            actions.append(stage)
+                            raise InterruptedError("Injected deferred interruption")
+
+                    def unlink(path, *args, **kwargs):
+                        if path == "result.pending" and kwargs.get("dir_fd") == directory:
+                            if stage == "cleanup-interrupt":
+                                actions.append(stage)
+                                raise KeyboardInterrupt
+                            if stage == "cleanup-error":
+                                actions.append(stage)
+                                raise OSError("Injected redundant name cleanup failure")
+                        return real_unlink(path, *args, **kwargs)
+
+                    def close(fd):
+                        real_close(fd)
+                        if fd == directory and stage in ("close-interrupt", "close-error"):
+                            actions.append(stage)
+                            if stage == "close-interrupt":
+                                raise KeyboardInterrupt
+                            raise OSError("Injected descriptor teardown failure")
+
+                    args = v.parser().parse_args([
+                        "handoff", "--repo", str(self.repo), "--assignment", str(self.ap),
+                        "--snapshot", str(self.snapshot), "--tree", self.tree,
+                        "--record", str(self.record), "--out", str(out),
+                    ])
+                    with (patch.object(v, "__file__", str(self.source)),
+                          patch.object(v, "mount_table", return_value=topology),
+                          patch.object(v.HandoffIsolation, "create", create),
+                          patch.object(v, "handoff_write", write),
+                          patch.object(v.os, "link", link), patch.object(v.os, "unlink", unlink),
+                          patch.object(v.os, "close", close), contextlib.redirect_stdout(buffer)):
+                        code = v.execute(args)
+
+                    self.assertEqual(actions, [] if stage == "normal" else [stage])
+                    pointer = json.loads(buffer.getvalue())
+                    seal, pending = out / "result.json", out / "result.pending"
+                    if stage in committed_stages:
+                        self.assertEqual((code, pointer["mechanical_outcome"]), (expected_exit, outcome))
+                        self.assertEqual(pointer["result"], str(seal))
+                        final = self.read(seal)
+                        report = self.read(out / "handoff.json")
+                        self.assertEqual((final["mechanical_outcome"], report["mechanical_outcome"]), (outcome, outcome))
+                        self.assertEqual(final["checks"], report["checks"])
+                        self.assertEqual(report["complete"], outcome != "BLOCKED")
+                        self.assertEqual(pending.exists(), stage.startswith("cleanup-"))
+                        if pending.exists():
+                            self.assertEqual(pending.read_bytes(), seal.read_bytes())
+                            self.assertEqual(pending.stat().st_ino, seal.stat().st_ino)
+                    else:
+                        self.assertEqual((code, pointer["mechanical_outcome"]), (2, "BLOCKED"))
+                        self.assertNotIn("result", pointer)
+                        if stage in ("link-collision", "unrelated-link-observed"):
+                            self.assertEqual(seal.read_bytes(), b"Unrelated collision\n")
+                            self.assertNotEqual(seal.stat().st_ino, pending.stat().st_ino)
+                        else:
+                            self.assertFalse(seal.exists())
+                        self.assertEqual(pending.exists(), stage not in ("text-write-interrupt", "pending-write-error"))
+                    self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o700)
+                    self.assertTrue(all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in out.iterdir()))
+            self.assertEqual(before, self.filesystem())
+            self.assertEqual(original, [path.read_bytes() for path in protected])
+
+    def test_I3_F05_R3_process_signals_and_unavailable_stdout(self):
+        self.candidate()
+        self.dump(self.record, self.descriptor)
+        topology = self.topology()
+        driver = """
+import os
+from pathlib import PosixPath
+import runpy
+import signal
+import sys
+source = sys.argv.pop(1)
+stage = sys.argv.pop(1)
+table = __FIXTURE_TOPOLOGY__
+tool = runpy.run_path(source)
+tool["main"].__globals__["mount_table"] = lambda: table
+link = os.link
+
+def interrupted_link(*args, **kwargs):
+    if stage == "before":
+        signal.raise_signal(signal.SIGINT)
+    link(*args, **kwargs)
+    if stage == "after":
+        signal.raise_signal(signal.SIGINT)
+
+os.link = interrupted_link
+sys.exit(tool["main"]())
+""".replace("__FIXTURE_TOPOLOGY__", repr(topology))
+        for stage, expected in (("before", 2), ("after", 0), ("closed-stdout", 0)):
+            with self.subTest(stage=stage):
+                out = self.output()
+                args = [sys.executable, "-B", "-c", driver, str(self.source), stage,
+                        "handoff", "--repo", str(self.repo), "--assignment", str(self.ap),
+                        "--snapshot", str(self.snapshot), "--tree", self.tree,
+                        "--record", str(self.record), "--out", str(out)]
+                if stage == "closed-stdout":
+                    reader, writer = os.pipe()
+                    os.close(reader)
+                    try:
+                        process = subprocess.run(args, stdout=writer, stderr=subprocess.PIPE)
+                    finally:
+                        os.close(writer)
+                else:
+                    process = subprocess.run(args, capture_output=True)
+                    pointer = json.loads(process.stdout)
+                    self.assertEqual(pointer["mechanical_outcome"], "PASS" if expected == 0 else "BLOCKED")
+                self.assertEqual((process.returncode, process.stderr), (expected, b""))
+                final = out / "result.json"
+                if expected == 0:
+                    self.assertEqual(self.read(final)["mechanical_outcome"], "PASS")
+                else:
+                    self.assertFalse(final.exists())
+                    self.assertTrue((out / "result.pending").is_file())
+
+    def test_I3_F07_F08_R4_committed_cli_lifecycle(self):
+        self.candidate()
+        scope, _ = self.i1_retained("scope")
+        m, b, c = self.inputs()
+        c["configurations"][0]["execution"]["exit_code"] = 1
+        inventory, digests = self.inventory((m, b, c), 1)
+        driver = """
+import atexit
+import inspect
+import os
+from pathlib import Path, PosixPath
+import runpy
+import signal
+import sys
+
+source = sys.argv.pop(1)
+stage = sys.argv.pop(1)
+evidence = Path(sys.argv.pop(1))
+tool = runpy.run_path(source)
+entry = tool["execute_handoff"]
+entry.__globals__["mount_table"] = lambda: __FIXTURE_TOPOLOGY__
+lines, start = inspect.getsourcelines(entry)
+boundary = next(start + i for i, line in enumerate(lines) if line.strip() == "pointer, code = receipt")
+hits = 0
+link, write = os.link, os.write
+
+def interrupt():
+    global hits
+    hits += 1
+    evidence.write_text(str(hits))
+    signal.raise_signal(signal.SIGINT)
+
+def at_link(*args, **kwargs):
+    if stage == "before-link":
+        interrupt()
+    link(*args, **kwargs)
+    if stage == "after-link":
+        interrupt()
+
+def notify(fd, data):
+    if fd == 1:
+        if stage == "notification-error":
+            raise OSError("Injected notification I/O failure")
+        if stage == "before-notification":
+            interrupt()
+    written = write(fd, data)
+    if fd == 1 and stage == "after-notification":
+        interrupt()
+    return written
+
+def trace(frame, event, arg):
+    if stage == "receipt-established" and event == "return" and frame.f_code.co_name == "record_commit":
+        interrupt()
+    if frame.f_code is entry.__code__:
+        if stage == "after-teardown" and event == "line" and frame.f_lineno == boundary:
+            assert frame.f_locals["receipt"] is not None
+            output = Path(sys.argv[sys.argv.index("--out") + 1])
+            assert (output / "result.json").is_file() and not (output / "result.pending").exists()
+            interrupt()
+        if stage == "return" and event == "return":
+            interrupt()
+    return trace
+
+if stage == "stdout-absent":
+    assert sys.stdout is None and sys.__stdout__ is None
+if stage == "stdout-closed":
+    sys.stdout.close()
+    assert sys.stdout.closed
+os.link, os.write = at_link, notify
+sys.settrace(trace)
+code = tool["main"]()
+if stage == "caller":
+    interrupt()
+if stage == "shutdown":
+    def during_shutdown():
+        assert signal.getsignal(signal.SIGINT) == signal.SIG_IGN
+        interrupt()
+
+    atexit.register(during_shutdown)
+raise SystemExit(code)
+""".replace("__FIXTURE_TOPOLOGY__", repr(self.topology()))
+        signal_stages = (
+            "before-link", "after-link", "receipt-established", "after-teardown",
+            "before-notification", "after-notification", "return", "caller", "shutdown",
+        )
+        unavailable = ("stdout-absent", "stdout-closed", "closed-reader", "notification-error")
+        for outcome, expected_exit in (("PASS", 0), ("FAIL", 1), ("BLOCKED", 2)):
+            self.descriptor["results"].clear()
+            self.descriptor["references"].clear()
+            if outcome == "PASS":
+                self.result(scope, "scope", "scope")
+            elif outcome == "FAIL":
+                self.result(inventory, "test-inventory", "failed", inventory_inputs=digests)
+            else:
+                self.ref("required", self.root / "missing-note")
+            self.dump(self.record, self.descriptor)
+            before = self.filesystem()
+            for stage in ("normal", *signal_stages, *unavailable):
+                with self.subTest(outcome=outcome, stage=stage):
+                    out = self.output()
+                    evidence = self.root / (out.name + "-signal")
+                    args = [sys.executable, "-I", "-B", "-c", driver, str(self.source), stage, str(evidence),
+                            "handoff", "--repo", str(self.repo), "--assignment", str(self.ap),
+                            "--snapshot", str(self.snapshot), "--tree", self.tree,
+                            "--record", str(self.record), "--out", str(out)]
+                    if stage == "closed-reader":
+                        reader, writer = os.pipe()
+                        os.close(reader)
+                        try:
+                            process = subprocess.run(args, stdout=writer, stderr=subprocess.PIPE)
+                        finally:
+                            os.close(writer)
+                    else:
+                        options = {"preexec_fn": lambda: os.close(1)} if stage == "stdout-absent" else {}
+                        process = subprocess.run(args, capture_output=True, **options)
+                    self.assertEqual((process.returncode, process.stderr),
+                                     (2 if stage == "before-link" else expected_exit, b""))
+                    if stage in signal_stages:
+                        self.assertEqual(evidence.read_text(), "1")
+                    else:
+                        self.assertFalse(evidence.exists())
+                    seal = out / "result.json"
+                    if stage == "before-link":
+                        self.assertFalse(seal.exists())
+                        self.assertTrue((out / "result.pending").is_file())
+                        self.assertNotIn("result", json.loads(process.stdout))
+                        self.assertEqual(json.loads(process.stdout)["mechanical_outcome"], "BLOCKED")
+                        continue
+                    self.assertEqual({p.name for p in out.iterdir()}, {"handoff.json", "handoff.txt", "result.json"})
+                    final = self.read(seal)
+                    report = self.read(out / "handoff.json")
+                    self.assertEqual((final["mechanical_outcome"], report["mechanical_outcome"]), (outcome, outcome))
+                    self.assertEqual(final["checks"], report["checks"])
+                    self.assertEqual(report["complete"], outcome != "BLOCKED")
+                    if stage in unavailable:
+                        self.assertFalse(process.stdout)
+                    else:
+                        self.assertEqual(json.loads(process.stdout),
+                                         dict(result=str(seal), mechanical_outcome=outcome))
+            self.assertEqual(before, self.filesystem())
+
+    def test_I3_F09_R5_refusal_with_unavailable_notification(self):
+        self.candidate()
+        self.dump(self.record, self.descriptor)
+        driver = """
+import io
+import os
+from pathlib import Path, PosixPath
+import runpy
+import signal
+import sys
+
+source = sys.argv.pop(1)
+stage = sys.argv.pop(1)
+transport = sys.argv.pop(1)
+marker = Path(sys.argv.pop(1))
+tool = runpy.run_path(source)
+tool["execute_handoff"].__globals__["mount_table"] = lambda: __FIXTURE_TOPOLOGY__
+write = os.write
+
+def refuse_publication(*args, **kwargs):
+    marker.write_text(stage)
+    if stage == "prelink-interrupt":
+        signal.raise_signal(signal.SIGINT)
+        raise AssertionError("The precommit signal did not interrupt the link")
+    raise PermissionError(13, "Injected publication failure")
+
+def notify(fd, data):
+    if fd != 1:
+        return write(fd, data)
+    if transport == "notification-error":
+        marker.with_suffix(".notify").touch()
+        raise OSError(5, "Injected notification I/O error")
+    if transport == "short-write":
+        marker.with_suffix(".notify").touch()
+        return write(fd, data[:7])
+    return write(fd, data)
+
+if transport == "absent-stdout":
+    assert sys.stdout is None and sys.__stdout__ is None
+elif transport == "closed-stdout":
+    sys.stdout.close()
+    assert sys.stdout.closed
+elif transport == "closed-reader-unbuffered":
+    assert not isinstance(sys.stdout.buffer, io.BufferedWriter)
+else:
+    assert isinstance(sys.stdout.buffer, io.BufferedWriter)
+if stage != "unsafe-destination":
+    os.link = refuse_publication
+os.write = notify
+raise SystemExit(tool["main"]())
+""".replace("__FIXTURE_TOPOLOGY__", repr(self.topology()))
+        before = self.filesystem()
+        descriptor = self.record.read_bytes()
+        transports = ("healthy", "absent-stdout", "closed-stdout", "closed-reader",
+                      "closed-reader-unbuffered", "notification-error", "short-write")
+        for stage in ("unsafe-destination", "prelink-interrupt", "publication-error"):
+            for transport in transports:
+                with self.subTest(stage=stage, transport=transport):
+                    separate = self.output()
+                    marker = separate.with_suffix(".fault")
+                    out = self.repo / "prohibited-output" if stage == "unsafe-destination" else separate
+                    args = [sys.executable, "-I", "-B"]
+                    if transport == "closed-reader-unbuffered":
+                        args.append("-u")
+                    args += ["-c", driver, str(self.source), stage, transport, str(marker),
+                             "handoff", "--repo", str(self.repo), "--assignment", str(self.ap),
+                             "--snapshot", str(self.snapshot), "--tree", self.tree,
+                             "--record", str(self.record), "--out", str(out)]
+                    if transport.startswith("closed-reader"):
+                        reader, writer = os.pipe()
+                        os.close(reader)
+                        try:
+                            process = subprocess.run(args, stdout=writer, stderr=subprocess.PIPE)
+                        finally:
+                            os.close(writer)
+                    else:
+                        options = {"preexec_fn": lambda: os.close(1)} if transport == "absent-stdout" else {}
+                        process = subprocess.run(args, capture_output=True, **options)
+                    self.assertEqual((process.returncode, process.stderr), (2, b""))
+                    self.assertEqual(marker.with_suffix(".notify").exists(),
+                                     transport in ("short-write", "notification-error"))
+                    if transport in ("healthy", "short-write"):
+                        diagnostic = json.loads(process.stdout)
+                        self.assertEqual(set(diagnostic), {"command", "mechanical_outcome", "reason"})
+                        self.assertEqual((diagnostic["command"], diagnostic["mechanical_outcome"]),
+                                         ("handoff", "BLOCKED"))
+                        reason = {
+                            "unsafe-destination": "Output overlaps an explicit input",
+                            "prelink-interrupt": "Handoff interrupted",
+                            "publication-error": "PermissionError",
+                        }
+                        self.assertIn(reason[stage], diagnostic["reason"])
+                    else:
+                        self.assertFalse(process.stdout)
+                    if stage == "unsafe-destination":
+                        self.assertFalse(out.exists())
+                        self.assertFalse(marker.exists())
+                    else:
+                        self.assertEqual(marker.read_text(), stage)
+                        self.assertEqual({path.name for path in out.iterdir()},
+                                         {"handoff.json", "handoff.txt", "result.pending"})
+        self.assertEqual(self.filesystem(), before)
+        self.assertEqual(self.record.read_bytes(), descriptor)
+
 if __name__ == "__main__":
     unittest.main()

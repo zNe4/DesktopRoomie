@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""DR-W02 I1/I2: raw candidate, documentation and test-inventory verification. No acceptance authority."""
+"""DR-W02 I1/I2/I3: raw candidate verification and local evidence assembly. No acceptance authority."""
 import argparse
+import contextlib
 from collections import Counter
 import difflib
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
+import signal
 import shutil
 import stat
 import subprocess
@@ -147,8 +150,8 @@ def keys(value, expected):
     require(type(value) is dict and set(value) == set(expected), "Missing/unknown schema fields")
 
 
-def assignment(path):
-    a = load(path)
+def assignment(path, *, read_json=load):
+    a = read_json(path)
     keys(a, ("schema_version", "mission", "specification", "repository", "allowed_changes",
              "required_changes", "remote_required"))
     require(type(a["schema_version"]) is int and a["schema_version"] == 1, "Unknown assignment schema")
@@ -180,8 +183,10 @@ def environment(isolated=False):
     return env
 
 
-def git(root, *args, data=None, isolated=False, index=None, allow_failure=False):
+def git(root, *args, data=None, isolated=False, index=None, allow_failure=False, cross_mounts=False):
     env = environment(isolated)
+    if cross_mounts:
+        env["GIT_DISCOVERY_ACROSS_FILESYSTEM"] = "1"
     if index:
         env["GIT_INDEX_FILE"] = str(index)
     prefix = ["git", "--no-replace-objects", "-c", "core.fsmonitor=false", "-c",
@@ -508,13 +513,13 @@ SNAP_KEYS = ("schema_version", "mission", "label", "object_format", "repository"
              "candidate_tree", "changes", "ignore_boundary", "representation", "assignment", "verifier")
 
 
-def retained(path, expected, scratch):
+def retained(path, expected, scratch, *, check_scope=True, read_json=load):
     fd = dirfd(path)
     os.close(fd)
-    s = load(path / "snapshot.json")
+    s = read_json(path / "snapshot.json")
     keys(s, SNAP_KEYS)
-    a = assignment(path / "assignment.json")
-    r = load(path / "result.json")
+    a = assignment(path / "assignment.json", read_json=read_json)
+    r = read_json(path / "result.json")
     keys(s["baseline"], ("commit", "tree"))
     require(type(s["schema_version"]) is int and s["schema_version"] == 1 and s["object_format"] == "sha1" and
             s["representation"] == "raw-filesystem-bytes", "Unsupported snapshot format")
@@ -555,7 +560,8 @@ def retained(path, expected, scratch):
     require(r.get("inventory") == expected_inventory, "Conflicting frozen inventory")
     delta = changes(a, base, candidate)
     require(delta == s["changes"], "Conflicting changed-entry metadata")
-    scope_ok(a, delta)
+    if check_scope:
+        scope_ok(a, delta)
     return s, a, base, candidate
 
 
@@ -2201,20 +2207,1261 @@ def execute_test_inventory(args):
             shutil.rmtree(scratch_dir)
 
 
+I3_ERRORS = (Problem, OSError, ValueError, TypeError, KeyError, RecursionError, subprocess.SubprocessError)
+I3_IDS = ("I3-IDENTITY", "I3-RECORD", "I3-REFERENCES", "I3-ANCHOR", "I3-PRODUCERS")
+I3_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+I3_TRANSFERS = ("upload", "retain", "on-request")
+I3_ENDPOINTS = ("diff", "replay")
+I3_I1 = {
+    "freeze": ("I1-INPUT", "I1-SCOPE", "I1-STABILITY", "I1-OPERATION"),
+    "scope": ("I1-INPUT", "I1-RETAINED", "I1-OPERATION"),
+    "validate": ("I1-INPUT", "I1-RETAINED", "I1-OPERATION"),
+    "diff": ("I1-INPUT", "I1-REPLAY", "I1-OPERATION"),
+    "replay": ("I1-INPUT", "I1-REPLAY", "I1-OPERATION"),
+}
+I3_COMPANIONS = {"docs": ("documentation.json", DOC_IDS), "test-inventory": (TEST_EVIDENCE, TEST_IDS)}
+I3_FREEZE_FILES = ("assignment.json", "snapshot.json", "objects.git")
+I3_DIR = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+def object_id(kind, data):
+    digest = hashlib.sha1(f"{kind} {len(data)}\0".encode("ascii"))
+    digest.update(data)
+    return digest.hexdigest()
+
+
+class ReadOnlyGitHashes:
+    """Reconstruct canonical Git identity in memory, with no writable Git store."""
+
+    def put(self, kind, data):
+        return object_id(kind, data)
+
+    def tree(self, entries):
+        dirs = {}
+        for path, entry in entries.items():
+            parent, _, name = path.rpartition("/")
+            dirs.setdefault(parent, {})[name.encode("utf-8")] = entry
+            while parent:
+                parent, _, name = parent.rpartition("/")
+                row = dirs.setdefault(parent, {})
+                key = name.encode("utf-8") + b"/"
+                if key in row:
+                    break
+                require(name.encode("utf-8") not in row, "File/directory collision")
+                row[key] = None
+
+        def build(parent):
+            data = bytearray()
+            for name, entry in sorted(dirs.get(parent, {}).items()):
+                if entry is None:
+                    component = name[:-1].decode("utf-8")
+                    mode, identity = "40000", build(parent + "/" + component if parent else component)
+                    name = name[:-1]
+                    require(name not in dirs[parent], "File/directory collision")
+                else:
+                    mode, identity = entry
+                data.extend(mode.encode("ascii") + b" " + name + b"\0" + bytes.fromhex(identity))
+            return object_id("tree", data)
+
+        return build("")
+
+
+def handoff_path(value):
+    inventory_text(value, "Path")
+    require(value.startswith("/") and all(p not in ("", ".", "..") for p in value[1:].split("/")),
+            "Expected an absolute Linux path with ordinary components")
+    return Path(value)
+
+
+def mount_path(raw):
+    escapes = {b"040": b" ", b"011": b"\t", b"012": b"\n", b"134": b"\\"}
+
+    def decode(match):
+        code = match[1]
+        require(code in escapes, "Unsupported mountinfo escape")
+        return escapes[code]
+
+    value = os.fsdecode(re.sub(rb"\\([0-7]{3}|.?)", decode, raw))
+    require(value == "/" or (value.startswith("/") and
+            all(p not in ("", ".", "..") for p in value[1:].split("/"))),
+            "Malformed mountinfo path")
+    return Path(value)
+
+
+def mount_table():
+    table = {}
+    with open("/proc/self/mountinfo", "rb") as stream:
+        raw = stream.read()
+    for row in raw.split(b"\n")[:-1]:
+        fields = row.split(b" ")
+        require(b"-" in fields[6:] and all(fields), "Malformed mountinfo fields")
+        sep = fields.index(b"-", 6)
+        require(sep >= 6 and len(fields) == sep + 4 and
+                all(re.fullmatch(rb"[0-9]+", s) for s in fields[:2]) and
+                re.fullmatch(rb"[0-9]+:[0-9]+", fields[2]), "Malformed mountinfo record")
+        mid, parent = map(int, fields[:2])
+        require(mid > 0 and parent > 0 and mid not in table, "Ambiguous mount IDs")
+        device = tuple(map(int, fields[2].split(b":")))
+        table[mid] = (parent, device, mount_path(fields[3]), mount_path(fields[4]),
+                      fields[sep + 1].decode("ascii"), b"rw" in fields[5].split(b","))
+    require(table and raw.endswith(b"\n"), "Incomplete mountinfo")
+    return table
+
+
+def descriptor_identity(fd):
+    info = os.fstat(fd)
+    with open(f"/proc/self/fdinfo/{fd}", "rb") as stream:
+        ids = re.findall(rb"^mnt_id:[ \t]+([0-9]+)$", stream.read(), re.MULTILINE)
+    require(len(ids) == 1, "Descriptor mount ID unavailable")
+    return (int(ids[0]), (os.major(info.st_dev), os.minor(info.st_dev)), info.st_ino, info.st_mode)
+
+
+def observe_path(path, kind, stack):
+    """Keep the terminal descriptor open and record actual component identities."""
+    fd = os.open("/", I3_DIR)
+    try:
+        chain = [(Path("/"), descriptor_identity(fd))]
+        parts = path.parts[1:]
+        position = Path("/")
+        for i, part in enumerate(parts):
+            leaf = i == len(parts) - 1
+            flags = os.O_PATH | os.O_NOFOLLOW if leaf and kind == "file" else I3_DIR
+            try:
+                child = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError:
+                stack.callback(os.close, fd)
+                return fd, tuple(chain), False
+            os.close(fd)
+            fd = child
+            position /= part
+            identity = descriptor_identity(fd)
+            require(stat.S_ISREG(identity[3]) if leaf and kind == "file" else stat.S_ISDIR(identity[3]),
+                    "Unsafe input type or symlink")
+            chain.append((position, identity))
+        stack.callback(os.close, fd)
+        return fd, tuple(chain), True
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def checked_route(table, inputs, parent):
+    """Prove isolation using mount metadata and descriptors, without directory enumeration."""
+    presentations = {}
+    for mid, mount in table.items():
+        presentations.setdefault(mount[3], []).append(mid)
+
+    def check_chain(chain):
+        previous = None
+        for path, (mid, device, _, _) in chain:
+            require(mid in table and table[mid][1] == device, "Descriptor/mount device mismatch")
+            record = table[mid]
+            require(path.is_relative_to(record[3]), "Descriptor outside observed mount")
+            if mid != previous:
+                require(record[3] == path and presentations[path] == [mid] and
+                        (previous is None or record[0] == previous), "Ambiguous mount ancestry")
+            else:
+                require(path not in presentations, "Hidden mount in descriptor ancestry")
+            previous = mid
+
+    check_chain(parent)
+    write_id, write_device, _, _ = parent[-1][1]
+    write = table[write_id]
+    require(write[2] == Path("/") and sum(m[1] == write_device for m in table.values()) == 1,
+            "Write device must have a single direct mount presentation")
+    require(write[5], "Output mount is read-only")
+    roots = set()
+    missing_ancestors = set()
+    input_ids = set()
+    for chain, kind in inputs:
+        check_chain(chain)
+        _, identity = chain[-1]
+        input_ids.add(identity[0])
+        if kind == "directory":
+            roots.add((chain[-1][0], identity[:3]))
+        elif kind == "missing":
+            missing_ancestors.add(chain[-1][0])
+    # Ignore mount ID for inode alias comparison across presentations.
+    root_inodes = {identity[1:] for _, identity in roots}
+    require(all(identity[1:3] not in root_inodes for _, identity in parent),
+            "Output ancestry overlaps an input directory")
+
+    protected = {path for path, _ in roots}
+    if input_ids == {write_id}:
+        protected.update(missing_ancestors)
+    descendants = set()
+    for mid, mount in table.items():
+        point = mount[3]
+        if not any(point != root and point.is_relative_to(root) for root in protected):
+            continue
+        require(len(presentations[point]) == 1, "Stacked mount beneath an input")
+        ancestor = next((presentations[p] for p in point.parents if p in presentations), [])
+        require(ancestor == [mount[0]], "Hidden or inconsistent mount beneath an input")
+        descendants.add(mid)
+
+    if input_ids == {write_id}:
+        require(write[4] in {"ext4", "xfs", "tmpfs"} and not descendants,
+                "Unsupported single-mount output route")
+        return "A"
+    require(write[4] == "tmpfs" and all(table[m][1] != write_device and
+            table[m][4] in {"ext4", "xfs", "btrfs", "tmpfs"} for m in input_ids | descendants),
+            "Unsupported separate tmpfs output route")
+    return "B"
+
+
+def output_absent(fd, name):
+    try:
+        os.stat(name, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    raise Problem("Output already exists")
+
+
+class HandoffIsolation:
+    def __init__(self, output, paths, stack):
+        self.output, self.paths = output, paths
+        require(".git" not in output.parts, "Output is inside Git metadata")
+        for path in paths:
+            require(not output.is_relative_to(path) and not path.is_relative_to(output),
+                    "Output overlaps an explicit input")
+        self.parent, self.observed = self.observe(stack)
+        self.topology = mount_table()
+        self.check(self.parent, self.observed, self.topology)
+        probe = git(output.parent, "rev-parse", "--absolute-git-dir", allow_failure=True, cross_mounts=True)
+        require(probe.returncode != 0 and b"not a git repository" in probe.stderr,
+                "Output parent is inside Git or its isolation cannot be established")
+        output_absent(self.parent[0], output.name)
+
+    def observe(self, stack):
+        parent = observe_path(self.output.parent, "directory", stack)
+        require(parent[2], "Output parent must already exist")
+        observed = {p: observe_path(p, kind, stack) for p, (kind, _) in self.paths.items()}
+        return parent, observed
+
+    def check(self, parent, observed, topology):
+        seen = set()
+        for path, (_, chain, exists) in observed.items():
+            if exists:
+                native = chain[-1][1][1:3]
+                require(native not in seen, "Explicit input or fixed evidence inode alias")
+                seen.add(native)
+            elif self.paths[path][1]:
+                raise Problem("Required isolation input is missing")
+        checked_route(topology, [(chain, self.paths[p][0] if exists else "missing")
+                                 for p, (_, chain, exists) in observed.items()], parent[1])
+        require(os.access(".", os.W_OK | os.X_OK, dir_fd=parent[0], effective_ids=True),
+                "Output parent write capability unavailable")
+
+    def create(self, stack):
+        with contextlib.ExitStack() as recheck:
+            parent, observed = self.observe(recheck)
+            topology = mount_table()
+            require(topology == self.topology and parent[1:] == self.parent[1:] and
+                    all(row[1:] == self.observed[p][1:] for p, row in observed.items()) and
+                    descriptor_identity(self.parent[0]) == parent[1][-1][1] and
+                    all(descriptor_identity(self.observed[p][0]) == row[1][-1][1]
+                        for p, row in observed.items()), "Input ancestry or mount topology changed")
+            self.check(parent, observed, topology)
+            fd = self.parent[0]
+            name = self.output.name
+            output_absent(fd, name)
+            os.mkdir(name, 0o700, dir_fd=fd)
+            created = os.open(name, I3_DIR, dir_fd=fd)
+            stack.callback(os.close, created)
+            actual = descriptor_identity(created)
+            target = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            require(actual[:2] == parent[1][-1][1][:2] and target.st_ino == actual[2] and
+                    stat.S_IMODE(actual[3]) == 0o700, "New output directory identity or mode mismatch")
+            return created
+
+    def confirm_output(self, directory):
+        with contextlib.ExitStack() as stack:
+            _, chain, exists = observe_path(self.output, "directory", stack)
+            require(exists and chain[:-1] == self.parent[1] and
+                    chain[-1][1] == descriptor_identity(directory), "Output identity changed before seal")
+
+
+def handoff_write(directory, name, data):
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+    with os.fdopen(fd, "wb") as stream:
+        require(stat.S_IMODE(os.fstat(stream.fileno()).st_mode) == 0o600, "Private output mode unavailable")
+        stream.write(data)
+
+
+def handoff_seal(directory, report, result, confirm_output, record_commit):
+    handoff_write(directory, "handoff.json", jsonbytes(report))
+    handoff_write(directory, "handoff.txt", handoff_text(report).encode("utf-8"))
+    payload = jsonbytes(result)
+    handoff_write(directory, "result.pending", payload)
+    confirm_output(directory)
+    pending = os.stat("result.pending", dir_fd=directory, follow_symlinks=False)
+    require(stat.S_ISREG(pending.st_mode) and stat.S_IMODE(pending.st_mode) == 0o600 and
+            pending.st_size == len(payload) and pending.st_nlink == 1, "Invalid pending handoff result")
+    output_absent(directory, "result.json")
+    try:
+        os.link("result.pending", "result.json", src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+        record_commit()
+    except (KeyboardInterrupt, InterruptedError) as exc:
+        # The link may have succeeded before Python delivered the interrupt.
+        # Only the new link to our pending inode in the held directory proves it.
+        try:
+            final = os.stat("result.json", dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            raise exc from None
+        except OSError as error:
+            raise Problem("Cannot establish handoff publication after interruption") from error
+        require((final.st_dev, final.st_ino, final.st_mode, final.st_size, final.st_mtime_ns, final.st_nlink) ==
+                (pending.st_dev, pending.st_ino, pending.st_mode, pending.st_size, pending.st_mtime_ns, 2),
+                "Cannot establish handoff publication after interruption")
+        record_commit()
+    # The final link now seals the result. Only its redundant pending name
+    # remains eligible for cleanup.
+    with contextlib.suppress(OSError, KeyboardInterrupt):
+        os.unlink("result.pending", dir_fd=directory)
+
+
+def handoff_json(path):
+    value = inventory_json(readfile(path))
+
+    def check(item):
+        if type(item) is str:
+            item.encode("utf-8", "strict")
+        elif type(item) is float:
+            require(math.isfinite(item), "Nonfinite JSON value")
+        elif type(item) is dict:
+            for k, v in item.items():
+                check(k)
+                check(v)
+        elif type(item) is list:
+            for v in item:
+                check(v)
+
+    check(value)
+    return value
+
+
+def handoff_id(value):
+    require(type(value) is str and I3_ID.fullmatch(value), "Invalid handoff ID")
+
+
+def handoff_human(value):
+    inventory_text(value, "Human text", trimmed=True)
+    require(not any(unicodedata.category(c) in ("Zl", "Zp") for c in value), "Expected single-line human text")
+
+
+def named_rows(value, fields):
+    require(type(value) is list, "Expected array of records")
+    for row in value:
+        keys(row, fields.split())
+        yield row
+
+
+def inventory_digests(value):
+    keys(value, TEST_INPUTS)
+    for digest in value.values():
+        require(digest is None or (type(digest) is str and re.fullmatch(r"[0-9a-f]{64}", digest)),
+                "Invalid inventory digest")
+
+
+def handoff_descriptor(path):
+    r = handoff_json(path)
+    keys(r, ("schema_version", "actor", "results", "references", "review", "observations",
+             "pending", "next_gate", "git_state", "copy_authorized"))
+    inventory_version(r["schema_version"])
+    require(type(r["copy_authorized"]) is bool, "Invalid recipient copy authorization type")
+    actor = r["actor"]
+    keys(actor, ("id", "role", "overlap", "risk", "context"))
+    handoff_id(actor["id"])
+    require(actor["role"] in ("architect", "implementer", "verifier", "independent-reviewer", "owner", "investigator")
+            and actor["risk"] in ("Low", "Moderate", "High"), "Invalid actor role or risk")
+    for field in ("overlap", "context"):
+        handoff_human(actor[field])
+    handoff_human(r["next_gate"])
+    require(type(r["pending"]) is list, "Pending must be an array")
+    for item in r["pending"]:
+        handoff_human(item)
+    keys(r["git_state"], ("branch", "head", "index", "worktree", "publication_authority", "publication_result"))
+    for value in r["git_state"].values():
+        handoff_human(value)
+    oid(r["git_state"]["head"])
+
+    ids = set()
+    for row in named_rows(r["results"], "id command directory verifier_tree from_tree inventory_inputs "
+                          "legacy_patch_binding invocation transfer disclose_path"):
+        handoff_id(row["id"])
+        require(row["id"] not in ids, "Duplicate selection ID")
+        ids.add(row["id"])
+        command = row["command"]
+        require(command in I3_I1 or command in I3_COMPANIONS, "Unsupported producer command")
+        handoff_path(row["directory"])
+        oid(row["verifier_tree"])
+        if command in I3_ENDPOINTS:
+            oid(row["from_tree"])
+        else:
+            require(row["from_tree"] is None, "Unexpected endpoint selector")
+        if command == "test-inventory":
+            inventory_digests(row["inventory_inputs"])
+        else:
+            require(row["inventory_inputs"] is None, "Unexpected inventory selector")
+        legacy = row["legacy_patch_binding"]
+        if legacy is not None:
+            keys(legacy, ("record_ref", "source_kind", "actor", "command", "from_tree", "to_tree", "patch_blob"))
+            require(command in I3_ENDPOINTS and legacy["command"] == command and
+                    legacy["source_kind"] in ("production", "independent"), "Invalid legacy byte binding")
+            handoff_human(legacy["actor"])
+            handoff_id(legacy["record_ref"])
+            for field in ("from_tree", "to_tree", "patch_blob"):
+                oid(legacy[field])
+        invocation = row["invocation"]
+        if invocation is not None:
+            keys(invocation, ("id", "reference"))
+            for value in invocation.values():
+                handoff_id(value)
+        require(row["transfer"] in I3_TRANSFERS and type(row["disclose_path"]) is bool,
+                "Invalid producer transfer or disclosure")
+    ref_paths = set()
+    for row in named_rows(r["references"], "id path kind required transfer disclose_path"):
+        handoff_id(row["id"])
+        require(row["id"] not in ids, "Duplicate selection ID")
+        ids.add(row["id"])
+        path = handoff_path(row["path"])
+        require(path not in ref_paths, "Duplicate reference path")
+        ref_paths.add(path)
+        require(row["kind"] in ("file", "directory") and type(row["required"]) is bool and
+                type(row["disclose_path"]) is bool and row["transfer"] in I3_TRANSFERS and
+                (row["kind"] == "file" or row["transfer"] != "upload"), "Invalid reference type or transfer")
+
+    def observation_ref(value):
+        if value is not None:
+            handoff_id(value)
+            require(value in ids, "Unknown observation reference")
+
+    for row in named_rows(r["observations"], "kind statement reference"):
+        require(row["kind"] in ("local", "ci", "independent", "injected", "owner-native",
+                               "owner-decision", "limitation", "other"), "Unknown observation kind")
+        handoff_human(row["statement"])
+        observation_ref(row["reference"])
+    review = r["review"]
+    keys(review, ("anchor", "delta", "observations"))
+    for row in named_rows(review["observations"], "finding_id statement reference"):
+        handoff_id(row["finding_id"])
+        handoff_human(row["statement"])
+        observation_ref(row["reference"])
+    anchor = review["anchor"]
+    delta = review["delta"]
+    if anchor is None:
+        require(delta is None, "A delta requires an explicit prior reviewed candidate")
+    else:
+        keys(anchor, ("tree", "mission", "specification", "assignment_ref", "snapshot", "record", "findings"))
+        oid(anchor["tree"])
+        handoff_human(anchor["mission"])
+        keys(anchor["specification"], ("path", "revision"))
+        relpath(anchor["specification"]["path"])
+        require(type(anchor["specification"]["revision"]) is str and anchor["specification"]["revision"],
+                "Invalid prior specification revision")
+        for field in ("assignment_ref", "snapshot", "record"):
+            handoff_id(anchor[field])
+        seen = set()
+        for finding in named_rows(anchor["findings"], "id severity status statement"):
+            handoff_id(finding["id"])
+            require(finding["id"] not in seen and finding["status"] in ("open", "closed", "deferred", "rejected"),
+                    "Duplicate finding or invalid finding status")
+            seen.add(finding["id"])
+            for field in ("severity", "statement"):
+                handoff_human(finding[field])
+        keys(delta, ("result_id", "patch_ref"))
+        for value in delta.values():
+            handoff_id(value)
+    return r
+
+
+def handoff_selectors(record):
+    references = {row["id"]: row for row in record["references"]}
+    results = {row["id"]: row for row in record["results"]}
+    anchor = record["review"]["anchor"]
+    delta = record["review"]["delta"]
+    roles = {}
+
+    def reference(identity, kind, role, retain=False):
+        row = references.get(identity)
+        require(row is not None and row["required"] and row["kind"] == kind and
+                (not retain or row["transfer"] == "retain"), "Typed selector requires a matching required reference")
+        require(roles.setdefault(identity, role) == role, "Conflicting reference roles")
+
+    if anchor is not None:
+        reference(anchor["assignment_ref"], "file", "prior assignment")
+        reference(anchor["snapshot"], "directory", "prior snapshot", retain=True)
+        reference(anchor["record"], "file", "prior review")
+        reference(delta["patch_ref"], "file", "delta patch")
+        require(delta["result_id"] in results and results[delta["result_id"]]["command"] in I3_ENDPOINTS,
+                "Delta requires a selected diff or replay")
+    for row in results.values():
+        if row["invocation"] is not None:
+            reference(row["invocation"]["reference"], "file", "invocation")
+        if row["legacy_patch_binding"] is not None:
+            reference(row["legacy_patch_binding"]["record_ref"], "file", "legacy byte binding")
+    return references, results
+
+
+def handoff_inputs(repo, assignment_path, record_path, snapshot, record, references):
+    paths = {}
+
+    def add(path, kind, required=False):
+        require(path not in paths, "Duplicate explicit input or fixed evidence path")
+        paths[path] = (kind, required)
+
+    add(repo, "directory", True)
+    add(repo / ".git", "directory", True)
+    add(assignment_path, "file")
+    add(record_path, "file", True)
+    source = Path(__file__).absolute()
+    if not source.is_relative_to(repo):
+        add(source, "file", True)
+
+    anchor = record["review"]["anchor"]
+    prior = Path(references[anchor["snapshot"]]["path"]) if anchor is not None else None
+    require(prior != snapshot, "Prior and current snapshot directories must differ")
+    snapshots = {snapshot} if prior is None else {snapshot, prior}
+    for path in snapshots:
+        add(path, "directory")
+        for name in (*I3_FREEZE_FILES, "result.json"):
+            add(path / name, "directory" if name == "objects.git" else "file")
+
+    selected = set()
+    for row in record["results"]:
+        directory = Path(row["directory"])
+        require(directory not in selected, "Duplicate producer directory")
+        selected.add(directory)
+        if directory in snapshots:
+            require(row["command"] == "freeze" and row["transfer"] == "retain",
+                    "A shared snapshot selector must retain the corresponding freeze evidence")
+        else:
+            add(directory, "directory")
+            add(directory / "result.json", "file")
+        if row["command"] in I3_COMPANIONS:
+            add(directory / I3_COMPANIONS[row["command"]][0], "file")
+    for row in record["references"]:
+        path = Path(row["path"])
+        if path in snapshots:
+            require(row["kind"] == "directory" and row["required"] and row["transfer"] == "retain",
+                    "A shared snapshot reference must retain the corresponding directory")
+        else:
+            add(path, row["kind"])
+    return paths
+
+
+def producer_strings(value):
+    require(type(value) is list and all(type(s) is str for s in value), "Invalid producer string array")
+
+
+def producer_identity(value):
+    require(value["mission"] is None or type(value["mission"]) is str, "Invalid producer mission")
+    if value["baseline"] is not None:
+        keys(value["baseline"], ("commit", "tree"))
+        for item in value["baseline"].values():
+            oid(item)
+    if value["candidate_tree"] is not None:
+        oid(value["candidate_tree"])
+
+
+def producer_common(raw, selector, row):
+    common = {"schema_version", "derived", "command", "mission", "verifier", "baseline",
+              "candidate_tree", "checks", "mechanical_outcome", "evidence", "limitations"}
+    require(type(raw) is dict and common <= raw.keys(), "Incomplete producer common record")
+    inventory_version(raw["schema_version"])
+    command = selector["command"]
+    outcome = raw["mechanical_outcome"]
+    require(raw["derived"] is True and (type(raw["command"]) is str or raw["command"] is None) and
+            outcome in ("PASS", "FAIL", "BLOCKED"), "Invalid producer header")
+    row["recorded_outcome"] = outcome
+    producer_identity(raw)
+    ident = raw["verifier"]
+    if ident is not None:
+        keys(ident, ("version", "schema_version", "source_tree", "source_paths", "source_head", "git", "python"))
+        inventory_version(ident["schema_version"])
+        oid(ident["source_tree"])
+        if ident["source_head"] is not None:
+            oid(ident["source_head"])
+        require(ident["source_paths"] == ["tools/verification/verify.py"] and
+                all(type(ident[k]) is str for k in ("version", "git", "python")), "Invalid verifier identity")
+    producer_strings(raw["evidence"])
+    producer_strings(raw["limitations"])
+    known = I3_COMPANIONS[command][1] if command in I3_COMPANIONS else (*I3_I1[command], "I1-REMOTE")
+    states = {}
+    for check in named_rows(raw["checks"], "id outcome reason evidence"):
+        cid = check["id"]
+        require(cid in known and cid not in states and check["outcome"] in OUTCOMES and
+                type(check["reason"]) is str and check["reason"], "Invalid producer check")
+        producer_strings(check["evidence"])
+        states[cid] = check["outcome"]
+    row["checks"] = raw["checks"]
+    return states
+
+
+def i1_projection(raw, selector, row, states, snapshot, tree):
+    command = selector["command"]
+    outcome = row["recorded_outcome"]
+    endpoint = command in I3_ENDPOINTS
+    require(states.get("I1-OPERATION") == outcome and all(not c["evidence"] for c in raw["checks"]),
+            "Inconsistent finalized I1 checks")
+    require(states.get("I1-REMOTE", "NOT RUN") == "NOT RUN", "Unexpected I1 remote outcome")
+    # I1 records completed phases as PASS and reports the first error in
+    # I1-OPERATION. A partial result can end before any phase, but cannot
+    # record a later phase without its prerequisites.
+    prerequisites_met = True
+    for phase in I3_I1[command][:-1]:
+        if phase in states:
+            require(prerequisites_met and states[phase] == "PASS", "Inconsistent I1 phase or prerequisite")
+        else:
+            prerequisites_met = False
+    if endpoint:
+        for field in ("from_tree", "to_tree"):
+            if raw.get(field) is not None:
+                oid(raw[field])
+        require((raw.get("from_tree") is None or raw["from_tree"] == selector["from_tree"]) and
+                (raw.get("to_tree") is None or raw["to_tree"] == tree), "Recorded endpoint mismatch")
+        if "patch_blob" in raw:
+            row["patch_blob"] = oid(raw["patch_blob"])
+            require(outcome == "PASS" and selector["legacy_patch_binding"] is None,
+                    "Conflicting or unexpected applied-byte binding")
+    legacy = selector["legacy_patch_binding"]
+    if legacy is not None:
+        require(outcome == "PASS" and legacy["from_tree"] == selector["from_tree"] and
+                legacy["to_tree"] == tree, "Legacy byte binding endpoint mismatch")
+    if outcome == "PASS":
+        require(states == dict.fromkeys(I3_I1[command], "PASS") | {"I1-REMOTE": "NOT RUN"},
+                "Invalid I1 PASS check profile")
+        evidence = raw["evidence"]
+        if command == "freeze":
+            expected = list(I3_FREEZE_FILES)
+        elif command in ("scope", "validate"):
+            expected = [str(snapshot)]
+        elif command == "diff":
+            expected = ["candidate.patch"]
+        else:
+            require(len(evidence) == 1, "Replay requires one explicit patch path")
+            expected = [str(handoff_path(evidence[0]))]
+        require(evidence == expected, "Unexpected I1 PASS evidence references")
+    if endpoint:
+        require(raw.get("from_tree") == selector["from_tree"] and raw.get("to_tree") == tree,
+                "Recorded endpoints unavailable")
+    return "Legacy endpoint outcome has no independently identified applied bytes" if (
+        endpoint and outcome == "PASS" and row["patch_blob"] is None and legacy is None) else None
+
+
+I3_ISSUE_KEYS = ("check_id", "outcome", "reason", "path", "line", "column", "configuration", "target", "endpoint")
+I3_DOC_COUNTS = ("markdown_paths", "scanned_paths", "added_lines_checked", "local_links", "external_links",
+                 "fragment_links", "anchors", "whitespace_violations")
+
+
+def projection_issues(companion, row, ids):
+    issues = []
+    counts = dict.fromkeys(sorted(OUTCOMES), 0)
+    by_check = {cid: dict(counts) for cid in ids}
+    malformed = False
+    for issue in companion["issues"]:
+        try:
+            keys(issue, I3_ISSUE_KEYS)
+            cid, outcome = issue["check_id"], issue["outcome"]
+            require(cid in ids and outcome in OUTCOMES - {"PASS"} and
+                    type(issue["reason"]) is str and issue["reason"], "Invalid issue classification")
+            if issue["path"] is not None:
+                relpath(issue["path"])
+            for k in ("line", "column"):
+                require(issue[k] is None or (type(issue[k]) is int and issue[k] > 0), "Invalid issue coordinate")
+            for k in ("configuration", "target"):
+                if issue[k] is not None:
+                    inventory_text(issue[k], k, trimmed=True)
+            require(issue["endpoint"] in (*TEST_ENDPOINTS, None), "Invalid issue endpoint")
+        except I3_ERRORS:
+            malformed = True
+        else:
+            issues.append(issue)
+            counts[outcome] += 1
+            by_check[cid][outcome] += 1
+    row.update(issue_counts=counts, issue_counts_by_check=by_check,
+               issue_counts_partial=malformed or companion.get("complete") is not True)
+    return issues, malformed
+
+
+def execution_projection(companion, issues, state):
+    configs = {}
+    malformed = False
+    for row in companion["configurations"]:
+        try:
+            name = inventory_text(row["id"], "Configuration ID", trimmed=True)
+            require(name not in configs, "Duplicate configuration ID")
+            reason = row["listing_only_reason"]
+            if reason is not None:
+                inventory_text(reason, "Listing-only reason")
+            configs[name] = reason
+        except I3_ERRORS:
+            malformed = True
+    execution_issues = {}
+    for item in issues:
+        if item["check_id"] != EXECUTION:
+            continue
+        require(item["target"] is None, "Execution issues have no target")
+        key = item["endpoint"], item["configuration"]
+        # Identity and matrix precondition blockers describe the category.
+        if key == (None, None):
+            require(item["outcome"] == "BLOCKED", "Invalid execution dependency outcome")
+            continue
+        require(key[0] in TEST_ENDPOINTS and key[1] in configs and key not in execution_issues,
+                "Unknown or repeated execution issue identity")
+        execution_issues[key] = item
+    seen = set()
+    na_rows = 0
+    for row in companion["commands"]:
+        require(type(row) is dict and row.get("kind") in TEST_COMMANDS, "Invalid command kind")
+        if row["kind"] != "execution":
+            continue
+        endpoint, config = row.get("endpoint"), row.get("configuration")
+        require(endpoint in TEST_ENDPOINTS and config in configs and (endpoint, config) not in seen,
+                "Unknown or repeated execution row identity")
+        seen.add((endpoint, config))
+        declared = configs[config]
+        outcome = row.get("outcome")
+        reason = inventory_text(row.get("reason"), "Execution reason")
+        require(outcome in OUTCOMES, "Invalid execution row outcome")
+        if declared is not None:
+            require(all(row.get(k, ABSENT) is None for k in ("argv", "state", "exit_code")),
+                    "Listing-only execution fields must exist and be null")
+            require(outcome in ("NOT APPLICABLE", "BLOCKED"), "Invalid listing-only execution outcome")
+        item = execution_issues.pop((endpoint, config), None)
+        # Successful execution emits no issue. Every other readable execution
+        # outcome has a direct issue for this endpoint and configuration.
+        expected_issue = None if outcome == "PASS" else outcome
+        require((item["outcome"] if item is not None else None) == expected_issue,
+                "Execution row and corresponding issue disagree")
+        if outcome == "NOT APPLICABLE":
+            require(declared is not None and reason == declared, "Invalid listing-only execution reason")
+            require(item["reason"] == reason, "Listing-only execution issue reason disagrees")
+            na_rows += 1
+        elif outcome in ("BLOCKED", "NOT RUN"):
+            require(state == "BLOCKED", "Execution blocker contradicts execution check")
+        elif outcome == "FAIL":
+            require(state in ("FAIL", "BLOCKED"), "Execution failure contradicts execution check")
+        if companion["complete"] and declared is not None:
+            require(outcome == "NOT APPLICABLE", "Complete listing-only execution must be N/A")
+    require(configs and not malformed, "Configuration applicability unavailable")
+    require(not execution_issues, "Execution issue lacks a corresponding execution row")
+    if companion["complete"] or state == "NOT APPLICABLE" or na_rows:
+        require(seen == {(end, config) for end in TEST_ENDPOINTS for config in configs},
+                "Incomplete endpoint execution inventory")
+    if state == "NOT APPLICABLE" or companion["complete"]:
+        require((state == "NOT APPLICABLE") == (na_rows == len(seen)),
+                "Execution applicability contradicts category outcome")
+
+
+def i2_projection(companion, raw, selector, row, states, snapshot, tree):
+    command = selector["command"]
+    sibling, ids = I3_COMPANIONS[command]
+    docs = command == "docs"
+    external = "I2-DOC-EXTERNAL"
+    scan = "I2-DOC-SCAN"
+    arrays = ("paths", "anchors", "links", "whitespace") if docs else (
+        "configurations", "commands", "targets", "comparisons", "differences")
+    count_keys = I3_DOC_COUNTS if docs else inventory_evidence()["counts"]
+    require(type(companion) is dict and type(companion.get("issues")) is list, "Companion issues unavailable")
+    issues, malformed = projection_issues(companion, row, ids)
+    try:
+        require(not malformed, "Malformed companion issues")
+        if row["issue_counts"]["FAIL"]:
+            require(row["recorded_outcome"] != "PASS", "Definitive issue contradicts recorded PASS")
+        keys(companion, ("schema_version", "command", "mission", "baseline", "candidate_tree", "expected_tree",
+                         "complete", "issues", "counts", "unicode_version" if docs else "inputs", *arrays))
+        inventory_version(companion["schema_version"])
+        producer_identity(companion)
+        if companion["expected_tree"] is not None:
+            oid(companion["expected_tree"])
+        require(type(companion["complete"]) is bool and all(type(companion[k]) is list for k in arrays),
+                "Invalid companion array or completeness")
+        if docs:
+            require(type(companion["unicode_version"]) is str, "Invalid documentation Unicode version")
+        keys(companion["counts"], count_keys)
+        require(all(inventory_nonnegative(n) for n in companion["counts"].values()), "Invalid companion counter")
+        require(tuple(states) == ids and all(c["evidence"] == [sibling] for c in raw["checks"]),
+                "Invalid ordered I2 check profile")
+        established = raw["candidate_tree"] is not None
+        require(raw["evidence"] == ([str(snapshot), sibling] if established else [sibling]),
+                "Conflicting common companion references")
+        require(companion["command"] == command and all(companion[k] == raw[k] for k in
+                ("mission", "baseline", "candidate_tree")) and companion["expected_tree"] == tree,
+                "Companion identity mismatch")
+        for cid, outcome in states.items():
+            allowed = {"PASS", "FAIL", "BLOCKED"}
+            if cid == external:
+                allowed = {"NOT RUN"}
+            elif cid == scan:
+                allowed = {"PASS", "BLOCKED", "NOT APPLICABLE"}
+            elif cid == EXECUTION or (docs and cid != IDENTITY):
+                allowed.add("NOT APPLICABLE")
+            require(outcome in allowed, "Invalid I2 check outcome")
+        if docs and states[scan] == "BLOCKED":
+            require(all(states[cid] == "BLOCKED" for cid in ("I2-DOC-TARGETS", "I2-DOC-ANCHORS")),
+                    "Incomplete documentation scan contradicts dependent checks")
+        for item in issues:
+            cid, outcome = item["check_id"], item["outcome"]
+            if docs:
+                require(all(item[k] is None for k in ("configuration", "target", "endpoint")),
+                        "Invalid documentation issue context")
+            else:
+                require(all(item[k] is None for k in ("path", "line", "column")), "Invalid inventory issue context")
+            if cid == external:
+                require(outcome == "NOT RUN", "Invalid external availability issue")
+            elif outcome in ("BLOCKED", "NOT RUN"):
+                require(states[cid] == "BLOCKED", "Required issue contradicts category")
+            elif outcome == "FAIL":
+                require(cid != scan and states[cid] in ("FAIL", "BLOCKED"), "Definitive issue contradicts category")
+            else:
+                require(cid == EXECUTION and item["target"] is None, "Invalid applicability issue")
+        for cid, outcome in states.items():
+            if outcome == "FAIL":
+                require(row["issue_counts_by_check"][cid]["FAIL"] > 0, "Check failure lacks a recorded issue")
+        blocked = "BLOCKED" in states.values()
+        reduced = "BLOCKED" if blocked else ("FAIL" if "FAIL" in states.values() else "PASS")
+        require(companion["complete"] == (not blocked) and reduced == row["recorded_outcome"] and
+                (blocked or states[IDENTITY] == "PASS"), "Contradictory I2 completeness or outcome")
+        if not docs:
+            inventory_digests(companion["inputs"])
+            execution_projection(companion, issues, states[EXECUTION])
+            missing = False
+            for field, cid in TEST_INPUTS.items():
+                actual = companion["inputs"][field]
+                expected = selector["inventory_inputs"][field]
+                if actual is None:
+                    endpoint = {"baseline_inventory": "baseline", "candidate_inventory": "candidate"}.get(field)
+                    require(blocked and any(i["check_id"] == cid and i["outcome"] == "BLOCKED" and
+                            i["reason"] == "Required input unreadable or unsafe" and i["endpoint"] == endpoint and
+                            all(i[k] is None for k in ("configuration", "target", "path", "line", "column"))
+                            for i in issues), "Missing digest lacks its required unreadable-input issue")
+                    missing = True
+                else:
+                    require(actual == expected, "Inventory input digest expectation mismatch")
+            require(not missing, "Inventory input digest unavailable")
+    except I3_ERRORS:
+        row["issue_counts_partial"] = True
+        raise
+
+
+def project_producer(selector, snapshot, current, endpoints, references):
+    row = dict(selector, binding="unbound", recorded_outcome=None, checks=None, issue_counts=None,
+               issue_counts_by_check=None, issue_counts_partial=None, companion=None, patch_blob=None,
+               reason="Producer projection unavailable")
+    directory = Path(selector["directory"])
+    command = selector["command"]
+    raw = None
+    diagnostic = []
+    states = {}
+    try:
+        raw = handoff_json(directory / "result.json")
+        states = producer_common(raw, selector, row)
+    except I3_ERRORS as exc:
+        diagnostic.append(documentation_error(exc))
+    try:
+        if command in I3_COMPANIONS:
+            companion = directory / I3_COMPANIONS[command][0]
+            payload = handoff_json(companion)
+            row["companion"] = str(companion)
+            i2_projection(payload, raw, selector, row, states, snapshot, current["expected_tree"])
+        elif not diagnostic:
+            limitation = i1_projection(raw, selector, row, states, snapshot, current["expected_tree"])
+            if limitation is not None:
+                row["reason"] = limitation
+    except I3_ERRORS as exc:
+        diagnostic.append(documentation_error(exc))
+    if not diagnostic:
+        try:
+            require(raw["command"] == command and current["mission"] is not None and
+                    raw["mission"] == current["mission"] and current["baseline"] is not None and
+                    raw["baseline"] == current["baseline"] and current["candidate_tree"] is not None and
+                    raw["candidate_tree"] == current["candidate_tree"] and raw["verifier"] is not None and
+                    raw["verifier"]["source_tree"] == selector["verifier_tree"], "Unestablished or mismatched producer identity")
+            if command in I3_ENDPOINTS:
+                require(selector["from_tree"] in endpoints, "Endpoint is neither pinned base nor validated prior candidate")
+            for selection, field in (("invocation", "reference"), ("legacy_patch_binding", "record_ref")):
+                linkage = selector[selection]
+                require(linkage is None or references[linkage[field]]["availability"] == "located",
+                        "Required producer provenance reference is unavailable")
+            row["binding"] = "bound"
+            if row["reason"] == "Producer projection unavailable":
+                row["reason"] = "Common identity and bounded projection agree"
+        except I3_ERRORS as exc:
+            diagnostic.append(documentation_error(exc))
+    if diagnostic:
+        row["reason"] = " | ".join(filter(None, diagnostic)) or "Producer projection unavailable"
+    return row, raw
+
+
+I3_LIMITATIONS = [
+    "Producer outcomes are recorded claims. Assembly does not establish execution truth or recheck their work.",
+    "Generic references are located by type and identity. Typed inputs use only the stated checks.",
+    "Companion checks cover a bounded projection. Detailed companion payloads remain with the producer.",
+    "Offline identity does not establish live worktree, index, staged, remote, CI or published state.",
+    "The assignment governs applicable checks and completeness. Human roles, review and decisions remain attributed.",
+    "Derived assembly grants no authority, independent review, acceptance or publication.",
+]
+
+
+def handoff_prior(anchor, current, references, hasher, actual_base):
+    require(current["candidate_tree"] is not None, "Current candidate identity unavailable")
+    for field in ("assignment_ref", "snapshot", "record"):
+        require(references[anchor[field]]["availability"] == "located", "Required prior evidence unavailable")
+    a = assignment(references[anchor["assignment_ref"]]["path"], read_json=handoff_json)
+    require(a["mission"] == anchor["mission"] and a["specification"] == anchor["specification"],
+            "Prior assignment mission or specification mismatch")
+    require(a["repository"] == current["repository"], "Prior assignment repository or pinned commit mismatch")
+    tree = anchor["tree"]
+    require(tree != current["candidate_tree"], "Prior and current candidates must differ")
+    path = Path(references[anchor["snapshot"]]["path"])
+    saved, retained_a, base, _ = retained(path, tree, hasher, read_json=handoff_json)
+    require(saved["candidate_tree"] == tree and retained_a == a and saved["baseline"] == current["baseline"] and
+            base == actual_base, "Prior snapshot candidate, baseline or retained assignment mismatch")
+    return tree
+
+
+def handoff_delta(selector, row, raw, reference, prior):
+    binding = dict(selector, expected_blob=None, observed_blob=None, source=None,
+                   outcome="BLOCKED", reason="Correction linkage unavailable")
+    if row["patch_blob"] is not None:
+        binding.update(expected_blob=row["patch_blob"], source="producer")
+    elif row["legacy_patch_binding"] is not None:
+        binding.update(expected_blob=row["legacy_patch_binding"]["patch_blob"], source="legacy")
+    try:
+        require(prior is not None and row["binding"] == "bound" and row["recorded_outcome"] == "PASS" and
+                row["from_tree"] == prior, "Required correction endpoint result is unavailable or unbound")
+        patch = reference["path"]
+        if row["command"] == "diff":
+            require(patch == str(Path(row["directory"]) / "candidate.patch"), "Delta does not select the diff patch")
+        else:
+            require(raw["evidence"] == [patch], "Delta does not select the recorded replay input")
+        require(reference["availability"] == "located", "Required delta bytes unavailable")
+        binding["observed_blob"] = object_id("blob", readfile(patch))
+        require(binding["expected_blob"] is not None, "Independent applied-byte identity unavailable")
+        require(binding["expected_blob"] == binding["observed_blob"], "Delta patch differs from applied bytes")
+    except I3_ERRORS as exc:
+        binding["reason"] = documentation_error(exc)
+    else:
+        binding.update(outcome="PASS", reason="Authorized patch matches recorded applied bytes and endpoints")
+    return binding
+
+
+def handoff_invocations(records):
+    groups = {}
+    for row, raw in records:
+        invocation = row["invocation"]
+        if invocation is not None:
+            groups.setdefault(invocation["id"], []).append((row, raw))
+    for group in groups.values():
+        def signature(row, raw):
+            raw = raw if type(raw) is dict else {}
+            return ([row[k] for k in ("command", "verifier_tree", "from_tree", "inventory_inputs",
+                                      "recorded_outcome")],
+                    [raw.get(k) for k in ("command", "mission", "baseline", "candidate_tree",
+                                          "from_tree", "to_tree", "patch_blob")])
+
+        signature0 = signature(*group[0])
+        if any(signature(*item) != signature0 for item in group[1:]):
+            for row, _ in group:
+                row.update(binding="unbound", reason="Conflicting records for the same attributed invocation")
+
+
+def handoff_text(h):
+    if h["copy_authorized"] is not True:
+        return "Transferable handoff unavailable.\n"
+
+    actor = h["actor"]
+    spec = h["specification"]
+    baseline = h["baseline"]
+    source = h["verifier"]
+    unknown = "unavailable"
+    lines = [
+        "Derived local handoff (non-executable)",
+        f"Mission {h['mission'] or unknown}",
+        f"Specification {spec['path']} at {ascii(spec['revision'])}" if spec else "Specification unavailable",
+        f"Reported actor {actor['id']} ({actor['role']}, {actor['risk']})",
+        f"Reported overlap — {actor['overlap']}",
+        f"Reported context — {actor['context']}",
+        f"Baseline commit {baseline['commit'] if baseline else unknown}",
+        f"Baseline tree {baseline['tree'] if baseline else unknown}",
+        f"Expected candidate tree {h['expected_tree'] or unknown}",
+        f"Verified candidate tree {h['candidate_tree'] or unknown}",
+        f"Assembler verifier tree {source['source_tree'] if source else unknown}",
+        "Local result — result.json",
+    ]
+    if source:
+        lines.append(f"Assembler source HEAD {source['source_head'] or unknown}")
+    paths = h["changed_paths"]
+    if paths is None:
+        lines.append("Changed paths unavailable")
+    else:
+        lines.append("Changed paths" if paths else "No changed paths")
+        lines.extend(f"- {c['classification']} {c['path']}" for c in paths)
+    lines.append(f"Assembly {h['mechanical_outcome']}")
+    lines.extend(f"- {check['id']} {check['outcome']}" for check in h["checks"])
+    if not h["results"]:
+        lines.append("No producer results selected")
+    for row in h["results"]:
+        identity, command = row["id"], row["command"]
+        lines.append(f"- Recorded {identity} ({command}) {row['recorded_outcome'] or unknown}; {row['binding']}")
+        lines.append(f"  Expected producer verifier tree {row['verifier_tree']}")
+        if row["from_tree"] is not None:
+            lines.append(f"  Selected source tree {row['from_tree']}")
+        if row["invocation"] is not None:
+            inv = row["invocation"]
+            lines.append(f"  Attributed invocation {inv['id']} via {inv['reference']}")
+        if row["binding"] == "unbound":
+            lines.append("  Required producer projection unavailable or inconsistent")
+        elif command in I3_ENDPOINTS and row["recorded_outcome"] == "PASS" and (
+                row["patch_blob"] is None and row["legacy_patch_binding"] is None):
+            lines.append("  Legacy result has no independently identified applied bytes")
+        for check in row["checks"] or []:
+            if check["outcome"] != "PASS":
+                lines.append(f"  {check['id']} {check['outcome']}")
+        for cid, counts in (row["issue_counts_by_check"] or {}).items():
+            visible = ", ".join(f"{k} {n}" for k, n in counts.items() if n)
+            if visible:
+                partial = " (partial)" if row["issue_counts_partial"] else ""
+                lines.append(f"  {cid} recorded issues{partial} — {visible}")
+
+    anchor = h["review"]["anchor"]
+    if anchor is None:
+        lines.append("No prior review anchor selected")
+    else:
+        lines.append(f"Reported prior review {anchor['record']} — {anchor['mission']}, tree {anchor['tree']}")
+        prior_spec = anchor["specification"]
+        lines.append(f"Prior specification {prior_spec['path']} at {ascii(prior_spec['revision'])}")
+        if not anchor["findings"]:
+            lines.append("No prior findings declared")
+        for f in anchor["findings"]:
+            lines.append(f"- Reported {f['id']} ({f['severity']}, {f['status']}) — {f['statement']}")
+        d = h["delta_binding"]
+        lines.append(f"Correction {d['outcome']} — {d['result_id']} and {d['patch_ref']}")
+        lines.append(f"Applied-byte identity ({d['source'] or unknown}) {d['expected_blob'] or unknown}")
+        lines.append(f"Located patch byte identity {d['observed_blob'] or unknown}")
+    for obs in h["review"]["observations"]:
+        lines.append(f"- {actor['id']} on {obs['finding_id']} [{obs['reference'] or 'unlinked'}] — {obs['statement']}")
+    for obs in h["observations"]:
+        lines.append(f"- {actor['id']} reports {obs['kind']} [{obs['reference'] or 'unlinked'}] — {obs['statement']}")
+    if not h["pending"]:
+        lines.append("No pending items declared; verify against assignment")
+    lines.extend(f"- {actor['id']} reports pending — {item}" for item in h["pending"])
+    lines.extend(h["limitations"])
+    for field, value in h["git_state"].items():
+        lines.append(f"{actor['id']} reports {field.replace('_', ' ')} — {value}")
+    lines.append(f"{actor['id']} reports next gate — {h['next_gate']}")
+
+    lines.extend(("Use direct authorized access first.", "COPY — this generated text."))
+    actions = {action: [] for action in I3_TRANSFERS}
+    for row in h["results"]:
+        artifact = "result and fixed companion" if row["command"] in I3_COMPANIONS else "result"
+        action = f"{row['id']} ({artifact})"
+        if row["disclose_path"]:
+            action += " " + row["directory"]
+        if row["recorded_outcome"] is None or (row["command"] in I3_COMPANIONS and row["companion"] is None):
+            action += " — unavailable"
+        actions[row["transfer"]].append(action)
+    for row in h["references"]:
+        action = f"{row['id']} ({row['kind']} reference)"
+        if row["disclose_path"]:
+            action += " " + row["path"]
+        actions[row["transfer"]].append(action + " — " + row["availability"])
+    lines.append("UPLOAD — " + ("; ".join(actions["upload"]) if actions["upload"] else "none required"))
+    retained_items = ["current snapshot", "reconstruction material", "input descriptor"]
+    if anchor is not None:
+        retained_items.append("prior snapshot")
+    lines.append("RETAIN LOCALLY — " + "; ".join(retained_items + actions["retain"]))
+    lines.append("AVAILABLE ON REQUEST — " + ("; ".join(actions["on-request"]) or "no additional selection"))
+    return "\n".join(lines) + "\n"
+
+
+def finalize_handoff(h, isolation, stack, record_commit):
+    states = {c["outcome"] for c in h["checks"]}
+    outcome = "BLOCKED" if states & {"BLOCKED", "NOT RUN"} else ("FAIL" if "FAIL" in states else "PASS")
+    h.update(mechanical_outcome=outcome, complete=outcome != "BLOCKED")
+    result = {k: h[k] for k in ("schema_version", "command", "mission", "derived", "verifier", "baseline",
+                               "candidate_tree", "checks", "mechanical_outcome", "limitations")}
+    result["evidence"] = ["handoff.json", "handoff.txt"]
+    pointer = json.dumps(dict(result=h["local_result"], mechanical_outcome=outcome), ensure_ascii=True)
+    receipt = (pointer, {"PASS": 0, "FAIL": 1, "BLOCKED": 2}[outcome])
+    handoff_seal(isolation.create(stack), h, result, isolation.confirm_output, lambda: record_commit(receipt))
+
+
+def handoff_notify(message):
+    with contextlib.suppress(OSError, KeyboardInterrupt):
+        stream = sys.stdout
+        if stream is None or getattr(stream, "closed", False):
+            return
+        # A failed notification must not change the exit status at Python's
+        # final buffer flush. Keep standard stdout notifications unbuffered.
+        if stream is sys.__stdout__:
+            payload = (message + "\n").encode("ascii")
+            fd = stream.fileno()
+            while payload:
+                count = os.write(fd, payload)
+                if not count:
+                    break
+                payload = payload[count:]
+        else:
+            print(message, file=stream)
+
+
+def execute_handoff(args, *, cli=False):
+    receipt = None
+
+    def record_commit(committed):
+        nonlocal receipt
+        receipt = committed
+        if guard_cli_interrupt:
+            # Keep the committed exit protected during interpreter shutdown.
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+    def interrupt(signum, frame):
+        if receipt is None:
+            signal.default_int_handler(signum, frame)
+
+    def refusal(reason):
+        diagnostic = dict(command="handoff", mechanical_outcome="BLOCKED", reason=reason)
+        handoff_notify(json.dumps(diagnostic, ensure_ascii=True))
+        return 2
+
+    try:
+        guard_cli_interrupt = cli and signal.getsignal(signal.SIGINT) is signal.default_int_handler
+        if guard_cli_interrupt:
+            # The default interrupt drives reconciliation before receipt.
+            # The receipt protects the transition to SIG_IGN.
+            signal.signal(signal.SIGINT, interrupt)
+        with contextlib.ExitStack() as stack:
+            assemble_handoff(args, stack, record_commit)
+    except (KeyboardInterrupt, OSError) as exc:
+        if receipt is None:
+            return refusal("Handoff interrupted" if isinstance(exc, KeyboardInterrupt) else documentation_error(exc))
+        # Descriptor teardown runs after assembly and cannot revoke the receipt.
+    except I3_ERRORS as exc:
+        if receipt is not None:
+            raise
+        return refusal(documentation_error(exc))
+
+    pointer, code = receipt
+    handoff_notify(pointer)
+    return code
+
+
+def assemble_handoff(args, stack, record_commit):
+    checks = {cid: dict(id=cid, outcome="BLOCKED", reason="Required dependency unavailable", evidence=[])
+              for cid in I3_IDS}
+
+    def check(cid, state, reason):
+        checks["I3-" + cid].update(outcome=state, reason=reason)
+
+    i2_requirements()
+    repo, ap, snap, rp, output = (handoff_path(str(absolute(getattr(args, key))))
+                                  for key in ("repo", "assignment", "snapshot", "record", "out"))
+    descriptor = handoff_descriptor(rp)
+    references, _ = handoff_selectors(descriptor)
+    paths = handoff_inputs(repo, ap, rp, snap, descriptor, references)
+    isolation = HandoffIsolation(output, paths, stack)
+    h = dict(schema_version=1, command="handoff", derived=True, mission=None, specification=None,
+             repository=None, baseline=None, candidate_tree=None, expected_tree=None, changed_paths=None,
+             verifier=None, local_result=str(output / "result.json"), delta_binding=None,
+             checks=list(checks.values()), limitations=I3_LIMITATIONS, **{
+                 k: None for k in descriptor if k != "schema_version"
+             })
+    if descriptor["copy_authorized"] is not True:
+        check("RECORD", "BLOCKED", "Explicit recipient copy authorization required")
+        return finalize_handoff(h, isolation, stack, record_commit)
+    h.update({k: v for k, v in descriptor.items() if k not in ("schema_version", "results", "references")})
+    hasher = ReadOnlyGitHashes()
+    a, actual_base = None, None
+    try:
+        h["expected_tree"] = oid(args.tree)
+        a = assignment(ap, read_json=handoff_json)
+        # Text carried into the transferable result must be single-line;
+        # the I1 assignment retains its own schema and parser.
+        handoff_human(a["mission"])
+        h.update(mission=a["mission"], specification=a["specification"], repository=a["repository"])
+        h["verifier"] = verifier(hasher)
+        commit = a["repository"]["base_commit"]
+        base_tree = repo_check(repo, a, live=False)
+        actual_base = base_entries(repo, commit, hasher)
+        require(hasher.tree(actual_base) == base_tree, "Pinned baseline reconstruction mismatch", "FAIL")
+        h["baseline"] = dict(commit=commit, tree=base_tree)
+        saved, retained_a, base, candidate = retained(
+            snap, args.tree, hasher, check_scope=False, read_json=handoff_json)
+        require(retained_a == a and saved["baseline"] == h["baseline"] and saved["candidate_tree"] == args.tree
+                and base == actual_base, "Current snapshot candidate, assignment or baseline mismatch", "FAIL")
+        h.update(candidate_tree=args.tree, changed_paths=changes(a, base, candidate))
+        scope_ok(a, h["changed_paths"])
+    except I3_ERRORS as exc:
+        check("IDENTITY", exc.outcome if isinstance(exc, Problem) else "BLOCKED", documentation_error(exc))
+    else:
+        check("IDENTITY", "PASS", "Pinned baseline, candidate, verifier and authorized scope verified offline")
+
+    state = descriptor["git_state"]
+    if a is not None and (state["branch"], state["head"]) == (
+            a["repository"]["branch"], a["repository"]["base_commit"]):
+        check("RECORD", "PASS", "Descriptor, typed selectors and reported pinned branch and HEAD agree")
+    else:
+        check("RECORD", "BLOCKED", "Reported branch or HEAD cannot be bound to the pinned assignment")
+
+    for identity, row in references.items():
+        located = isolation.observed[Path(row["path"])][2]
+        references[identity] = dict(row, availability="located" if located else "unavailable",
+                                    reason="Safe location and type established" if located else "Input missing")
+    h["references"] = list(references.values())
+    missing = [r["id"] for r in h["references"] if r["availability"] != "located" and
+               (r["required"] or r["transfer"] == "upload")]
+    check("REFERENCES", "BLOCKED" if missing else "PASS",
+          "Required references unavailable: " + ", ".join(missing) if missing else
+          "Required references located; optional availability recorded")
+
+    anchor, delta = descriptor["review"]["anchor"], descriptor["review"]["delta"]
+    prior = None
+    if anchor is None:
+        check("ANCHOR", "NOT APPLICABLE", "Explicit initial handoff without prior anchor")
+    else:
+        try:
+            prior = handoff_prior(anchor, h, references, hasher, actual_base)
+        except I3_ERRORS as exc:
+            check("ANCHOR", "BLOCKED", documentation_error(exc))
+    endpoints = {prior}
+    if h["baseline"] is not None:
+        endpoints.add(h["baseline"]["tree"])
+    records = [project_producer(row, snap, h, endpoints, references) for row in descriptor["results"]]
+    handoff_invocations(records)
+    h["results"] = [row for row, _ in records]
+    outcomes = {row["recorded_outcome"] if row["binding"] == "bound" else "BLOCKED" for row, _ in records}
+    if not records:
+        check("PRODUCERS", "NOT APPLICABLE", "Explicit empty producer selection")
+    elif "BLOCKED" in outcomes:
+        check("PRODUCERS", "BLOCKED", "Required selected producer evidence unavailable, blocked or unbound")
+    elif "FAIL" in outcomes:
+        check("PRODUCERS", "FAIL", "Bound selected producer recorded FAIL")
+    else:
+        check("PRODUCERS", "PASS", "All selected producer projections bound with recorded PASS")
+    if delta is not None:
+        row, raw = next((row, raw) for row, raw in records if row["id"] == delta["result_id"])
+        h["delta_binding"] = handoff_delta(delta, row, raw, references[delta["patch_ref"]], prior)
+        if prior is not None:
+            check("ANCHOR", h["delta_binding"]["outcome"], h["delta_binding"]["reason"])
+    return finalize_handoff(h, isolation, stack, record_commit)
+
+
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     subs = p.add_subparsers(dest="command", required=True)
-    for command in ("status", "freeze", "scope", "validate", "diff", "replay", "docs", "test-inventory"):
+    for command in ("status", "freeze", "scope", "validate", "diff", "replay", "docs", "test-inventory", "handoff"):
         q = subs.add_parser(command)
         q.add_argument("--out", required=True)
-        if command in ("status", "freeze", "scope", "validate", "docs", "test-inventory"):
+        if command in ("status", "freeze", "scope", "validate", "docs", "test-inventory", "handoff"):
             q.add_argument("--repo", required=True)
             q.add_argument("--assignment", required=True)
         if command == "status":
             q.add_argument("--remote", action="store_true")
         if command == "freeze":
             q.add_argument("--label", required=True)
-        if command in ("scope", "validate", "docs", "test-inventory"):
+        if command in ("scope", "validate", "docs", "test-inventory", "handoff"):
             q.add_argument("--snapshot", required=True)
             q.add_argument("--tree", required=True)
         if command == "validate":
@@ -2226,6 +3473,8 @@ def parser():
             q.add_argument("--to-tree", required=True)
         if command == "replay":
             q.add_argument("--patch", required=True)
+        if command == "handoff":
+            q.add_argument("--record", required=True)
         if command == "test-inventory":
             q.add_argument("--matrix", required=True)
             q.add_argument("--baseline-inventory", required=True)
@@ -2233,7 +3482,9 @@ def parser():
     return p
 
 
-def execute(args):
+def execute(args, *, cli=False):
+    if args.command == "handoff":
+        return execute_handoff(args, cli=cli)
     if args.command == "docs":
         return execute_docs(args)
     if args.command == "test-inventory":
@@ -2369,6 +3620,7 @@ def execute(args):
             else:
                 result["evidence"].append(str(absolute(args.patch)))
             check("I1-REPLAY", "PASS", "Strict cached forward application reproduced explicit target tree")
+            result["patch_blob"] = object_id("blob", patch)
         check("I1-OPERATION", "PASS", "All requirements of the named operation completed")
         result["mechanical_outcome"] = "PASS"
     except (Problem, OSError, ValueError, UnicodeError, KeyError, TypeError) as exc:
@@ -2392,7 +3644,7 @@ def execute(args):
 
 
 def main():
-    return execute(parser().parse_args())
+    return execute(parser().parse_args(), cli=True)
 
 
 if __name__ == "__main__":
