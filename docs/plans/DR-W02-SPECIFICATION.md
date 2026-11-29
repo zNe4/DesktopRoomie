@@ -1632,9 +1632,10 @@ identified above. The I3-B reviewer verified this prerequisite and
 carried the STATUS observation forward for separately authorized
 reconciliation. STATUS now reflects that evidence.
 
-This closeout candidate requires focused independent documentation
-review. DR-W02-F and its portability and cold-start exercise remain
-pending. D3-C-I2 remains paused and technically unaccepted.
+At this I3-B closeout checkpoint, focused independent documentation
+review and final DR-W02 validation were pending. The later
+[DR-W02-F closeout](#dr-w02-f-final-validation-and-acceptance) records
+their dispositions. D3-C-I2 remains paused and technically unaccepted.
 
 ## I3.2 Purpose and command
 
@@ -2664,7 +2665,7 @@ When separately authorized to publish, retain exact pushed-SHA review,
 matching CI, applicable owner-native checks, owner acceptance and normal
 publication restrictions.
 
-DR-W02-F remains pending and must demonstrate the representative
+DR-W02-F must demonstrate the representative
 documentation and Rust workflows, meaningful checks, incremental
 correction without unnecessary cumulative upload, stale/invalid/incomplete
 evidence detection, nonmutation, independent source review, practical
@@ -2683,3 +2684,103 @@ transfer count and bytes where available, cumulative material consumed
 and context reconstruction. No numerical savings threshold or invented
 token reduction. Preserve verification depth, owner authority and
 publication restrictions. D3-C-I2 stays paused and technically unaccepted.
+
+## DR-W02-F final validation and acceptance
+
+**2026-11-29 — OWNER ACCEPTED.** DR-W02-F practical validation and the
+effectiveness assessment are complete. The owner accepted the overall
+independent PASS on the exact baseline below and separately authorized
+preparation of this documentation candidate. That candidate awaits
+separate authorization for focused independent closeout review.
+
+| Acceptance anchor | Exact identity |
+| --- | --- |
+| Branch and baseline commit | `a01` at `3c247178798fa73381a672b051473ea9dceb64c2` |
+| Baseline tree | `80a7f22b50d6010f0023034cdc64b3588a4fd247` |
+| Governing specification at validation, SHA-256 | `355f05e1547f1f2bb1bd8bcc0d440f733a0c13c34d353ccce424ab8604849489` |
+| Accepted verifier executable-only tree and blob | `a8a925821760cb104ff4cda65eabf8e989bc20c1`, `d054c95e777e6da452781a76d94bbe8a1aaca004` |
+| Author practical validation, SHA-256 | `a961600b5f3fc07abd401ed15a6abb7e026b9c6c571264d8976888269b3b40ff` |
+| Independent portability assessment, SHA-256 | `6035a1fdc3cbb73aa880533746bb341bcd4ae13b9a9e18877f4d5eeb91d9299c` |
+| Overall independent PASS, 27,363 bytes, SHA-256 | `52b4ba44a9c5067c8d14583f1b9ea0cd436344086f9561b110e86fca00a9eaed` |
+| Overall assessment authorization, SHA-256 | `b94d118cbf42cfe40ffb5d1bdc8fe535b1f8eaa76f3ea23d10950e314fb1a450` |
+| Combined owner acceptance and separate preparation authorization, SHA-256 | `8b89c651280a652df9440f38493cfbe7069e20f37cd6cdbf9ff23e698e4345a2` |
+
+The retained I3-B-F independent PASS, SHA-256
+`f6f27b6f123bdae47738dd1f83de9fbb1bde2243421dd861e7f54b595d39adbe`,
+applies to the exact F baseline tree. The owner subsequently approved
+the local I3-B closeout commit. This resolves the pending-review wording
+from that frozen checkpoint. The I3-A, I2 and I1 dispositions and review
+limits remain historical. Earlier pending-validation wording describes
+the corresponding historical checkpoints.
+
+### Practical validation and independent portability
+
+The author exercised representative documentation verification, including
+a broken-anchor control, and selected a dependency-free Rust protocol test
+harness. The positive inventory retained all ten baseline test identities
+and added one. A separate equal-count case lost an exact identity and
+failed preservation. Actual author build, list and run evidence supports
+the baseline, add and loss cases, with 10, 11 and 10 tests passed
+respectively. Inventory comparison and actual execution have separate
+evidence. These are scoped fixture results with no production Rust change.
+
+The exercises covered unauthorized paths, retained byte/path/mode changes,
+live drift, label reuse, wrong incremental and cumulative reconstruction,
+missing and malformed inputs, interruption and nonmutation. F-V observed
+an early interruption without a successful completion seal. Deeper
+completion-boundary cases and independent toolkit source coverage come
+from the exact accepted I3-A R5 review, including the 114-test independent
+PASS and the bounded owner Route B observations. The F assessment checked
+verifier, tests and README preservation by mode and blob.
+
+The separate cross-provider cold start reconstructed authority and scope
+from the pinned inputs. Its initial semantic **FAIL** on synthetic tree
+`03036e2a956af5a106341f17317c9504f72f50fc` opened
+`DR-W02-F-I-F01` despite mechanical documentation success. Stage 1
+rejected a stale reference and the alternate tree
+`cc757782564d234ce43bd9c989df723180c4d6b4` (**FAIL**) and reported
+unavailable required evidence (**BLOCKED**). The owner explicitly
+authorized a bound replacement for that evidence. The reviewer independently
+replayed and reviewed the focused 382-byte patch, Git blob
+`ad539f0f54910ade9aac86b69ec6fcbdd38d581d`, closed the finding on
+`5bdad09a3ec4344d2b27585912a8f82c1b39abfb`, and returned **PASS**.
+The initial and challenge verdicts stand. The defect and challenges were
+synthetic fixtures. The overall independent assessment reported no new
+material findings or unresolved validation dependencies.
+
+### Effectiveness and limits
+
+- **Demonstrated.** The accepted verifier supported the documentation
+  workflow without a bespoke verification script and supplied repeatable
+  identity, scope, inventory and replay evidence. Traceable prior coverage
+  avoided repeating historical suites. The focused correction used the
+  exact initial anchor and affected context. Cumulative reconstruction
+  stayed available and the reviewer generated it locally without a
+  cumulative upload. Mechanical and semantic review remained distinct.
+- **Observed costs.** F-V recorded 35 verifier invocations. Split file and
+  shell access required verified scratch copies and additional retention
+  checks. Output-route qualification, cold-start context reconstruction,
+  handoffs and staged owner exchanges incurred work even with zero
+  reported artifact uploads. The conditional Stage 2 grant combined
+  prerequisite verification and permission for owner forwarding after
+  those checks passed. Aggregate approval or effort savings were unmeasured.
+- **Measurement.** The I3-A implementation and fault campaign recorded
+  eight independent verdicts and five correction rounds. I3-B policy
+  implementation and closeout each recorded one PASS and zero correction
+  rounds with inherited source coverage. The checkpoints differ in scope,
+  complexity and reused evidence. These counts support no causal savings
+  estimate. Total effort per accepted checkpoint, aggregate transfer or
+  reconstruction savings, and actual token savings remain unmeasured.
+- **Operational lessons.** Joint preflight of authority, identity and
+  actual access, prompt retention of exact grants, batching related
+  findings and checking only the affected evidence can support future
+  assignments within existing policy. Earlier route qualification and
+  broader use of conditional authorization are opportunities whose
+  aggregate effects remain untested.
+
+External link availability, live remote state, matching CI, minimum tool
+versions and new native desktop acceptance were outside this evidence.
+Private originals and reconstruction material remain owner-controlled.
+Publication, any later closeout commit and subsequent mission execution
+require separate authority. D3-C-I2 remains paused and technically
+unaccepted.

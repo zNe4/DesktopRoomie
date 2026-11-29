@@ -30,6 +30,9 @@ Source inspection: [implemented modules](../experiments/desktop-probe/src/). Hos
 - [I3-B acceptance closeout](plans/DR-W02-SPECIFICATION.md#i3-b-acceptance-closeout)
   for the accepted policy tree, independent review record and I3-A-F
   prerequisite reconciliation.
+- [DR-W02-F final validation and acceptance](plans/DR-W02-SPECIFICATION.md#dr-w02-f-final-validation-and-acceptance)
+  for the accepted baseline, independent portability and overall review, and
+  effectiveness evidence.
 - [WORKFLOW](WORKFLOW.md) for assignments, risk, verification, independent review and publication, including [operational handoff and evidence transfer](WORKFLOW.md#evidence-and-handoffs).
 
 ## Context and mission contracts

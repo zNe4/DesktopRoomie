@@ -8,12 +8,19 @@
 
 ## Active work and next gate
 
+**DR-W02-F — OWNER ACCEPTED, 2026-11-29.** The
+[final validation and acceptance closeout](plans/DR-W02-SPECIFICATION.md#dr-w02-f-final-validation-and-acceptance)
+records the independently reviewed practical validation, cross-provider
+cold-start exercise, exact acceptance basis and effectiveness limits.
+This documentation candidate is prepared for a separately authorized
+focused independent closeout review. D3-C-I2 remains paused.
+
 **DR-W02-I3-B — TECHNICALLY ACCEPTED — OWNER APPROVED, 2026-11-29.**
 The [I3-B acceptance closeout](plans/DR-W02-SPECIFICATION.md#i3-b-acceptance-closeout)
 records the exact accepted policy tree `05128b8082445efedcc28c00be109ed6ffa98f06`,
-independent PASS and evidence limits. The closeout candidate awaits
-focused independent documentation review. DR-W02-F remains pending and
-D3-C-I2 remains paused.
+independent PASS and evidence limits. The retained I3-B-F independent
+PASS and subsequent owner-approved local commit resolved the
+earlier pending closeout review.
 
 **DR-W02-I3-A-R5 — TECHNICALLY ACCEPTED — OWNER APPROVED, 2026-11-29.**
 The [I3-A acceptance closeout](plans/DR-W02-SPECIFICATION.md#i3-a-acceptance-closeout)
