@@ -1472,7 +1472,8 @@ make this a High-risk interface.
   portability and cold-start exercise, measured assessment, final acceptance
   and closeout. D3-C-I2 remains paused and technically unaccepted.
 
-The separate I2-B-F reviewer-record reconciliation is pending. The reported
+At the 2026-11-28 consolidation checkpoint, the separate I2-B-F
+reviewer-record reconciliation was pending. The reported
 prior independent documentation PASS is corroborated by the architect's
 account of a matching prior summary and by independently verified author
 evidence for the current tree `c2b71a41d25805b90833d8b518bd4838c33b15f8`
@@ -1486,6 +1487,39 @@ re-review, if genuinely needed, requires a separate owner assignment. Keep
 historical pending wording as a dated observation and preserve the accepted
 I2-B-R1 implementation and finding closure. No historical reconstruction
 or rerun is required by this consolidation.
+
+### Preparation closeout dispositions
+
+**2026-11-28 — I2-B-F review prerequisite reconciled (I3-A-P-F03).**
+The original independent I2-B-F documentation review record remains
+unavailable. The replacement review of exact historical tree
+`c2b71a41d25805b90833d8b518bd4838c33b15f8` was initially **BLOCKED**
+on historical correction-review provenance in
+`DR-W02-I2-B-F-R-INDEPENDENT-REVIEW.md`
+(SHA-256 `bee5f735ef9129ae77f392d8b3869a175785a51f20faf04e930dc10750b743f9`).
+The focused continuation, `DR-W02-I2-B-F-R-R1-INDEPENDENT-REVIEW.md`
+(6,251 bytes, SHA-256
+`6aa78166556729a998bd923a75379c73029cd9e93dc516ebc430780275c28b74`),
+returned **PASS** for that documentation tree and closed
+`DR-W02-I2-B-F-R-F01`, carrying forward the prior exact reconstruction
+and scoped documentation checks. The owner-confirmed historical technical
+review relay ties correction PASS and isolated-fixture coverage to the
+accepted R1 tree `07983cf7139b89f82f192734798678327b0f22ca`.
+The relay summarizes reviewer observations and leaves the original
+messages and any verbatim review artifact outside the supplied evidence.
+It does not separately enumerate historical patch-identity checks or the
+mixed FAIL/BLOCKED reducer fixture. The historical acceptance and
+I2-B-F01 closure stand. The replacement verdict satisfies the I2-B-F
+review prerequisite for that tree. It supplies no new technical review,
+CI, native, publication or portability result.
+
+**2026-11-28 — I3-A-P-F02.** The owner ratified the exact ten-selector-key
+correction to I3.8 in the DR-W02-I3-A-P-C assignment. The private
+result row has 19 keys: the ten existing I3.4 selector keys and the nine
+existing I3.8 projection keys. All fields, schema versions, semantics
+and disclosure restrictions are preserved. The preparation closeout
+candidate requires independent documentation review and grants no I3-A
+implementation authority.
 
 Canonical design persistence, executable work, policy integration and
 acceptance closeouts have separate authority. No automatic advancement,
@@ -2159,8 +2193,8 @@ completeness, offline versus live evidence, human authority and publication
 identity. Do not use raw candidate tree identity to stand for staged or
 published identity.
 
-Every result output row has exactly the nine selector keys of I3.4 and
-the following additional keys:
+Every result output row has exactly all ten selector keys defined in I3.4
+and the following additional keys:
 
 | Exact key | Value |
 | --- | --- |
@@ -2372,6 +2406,8 @@ including correction of the stale test-inventory deferral.
 I3-A must run the complete accepted and new standard-library regression
 suite and all nine CLI help paths. Add a distinct I3 help test. The
 existing help tests cover individual commands and require no changes.
+Verify the exact 19-key private result-row set, including all ten I3.4
+selector keys and all nine I3.8 projection keys.
 Use actual producer-to-handoff synthetic integration, independent
 negative fixtures and expectations, direct Git reconstruction, scoped
 whitespace, complete authorized scope, full candidate-wide docs and

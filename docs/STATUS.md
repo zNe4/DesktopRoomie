@@ -11,9 +11,16 @@
 **DR-W02-I2-B-R1 — TECHNICALLY ACCEPTED — OWNER APPROVED, 2026-11-28.**
 The [I2-B acceptance closeout](plans/DR-W02-SPECIFICATION.md#i2-b-acceptance-closeout)
 records the exact accepted tree, independent correction review PASS, closure
-of I2-B-F01 and local verification. DR-W02-I2-B-F proceeds to independent
-documentation review. The mandatory DR-W02 portability and cold-start
-exercise remains pending. I3 requires separate authorization.
+of I2-B-F01 and local verification.
+
+**DR-W02-I3-A-P-C — preparation closeout, 2026-11-28.** The
+[preparation closeout dispositions](plans/DR-W02-SPECIFICATION.md#preparation-closeout-dispositions)
+record the replacement independent I2-B-F documentation PASS for the
+exact historical tree and the owner-ratified I3.8 key-count correction.
+The I2-B-F review prerequisite is satisfied. The preparation closeout
+candidate awaits independent documentation review. I3-A requires a
+separate pinned assignment. The mandatory DR-W02 portability and
+cold-start exercise remains pending.
 
 **DR-W02-I2-A — TECHNICALLY ACCEPTED — OWNER APPROVED, 2026-11-28.** The accepted
 raw implementation tree is `0578a8062f5f94da2da5774c676cdcea7536f1f0`.
