@@ -8,6 +8,13 @@
 
 ## Active work and next gate
 
+**DR-W03-A-R1 — CORRECTION CANDIDATE.** The
+[workflow amendment proposal](plans/DR-W03-SPECIFICATION.md) targets
+`a01` at `8c9efe14dfae20a7be3bc93c7a9ff177e6bee8d6`.
+The next gate is focused independent review of F01–F04 on the exact frozen
+correction. See the amendment for activation authority. Existing mission restrictions
+and the D3-C-I2 pause remain in effect.
+
 **DR-W02-F — OWNER ACCEPTED, 2026-11-29.** The
 [final validation and acceptance closeout](plans/DR-W02-SPECIFICATION.md#dr-w02-f-final-validation-and-acceptance)
 records the independently reviewed practical validation, cross-provider

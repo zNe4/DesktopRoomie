@@ -42,7 +42,7 @@ Use the canonical [evidence-backed handoff](../../../docs/WORKFLOW.md#evidence-a
 - **Automated checks:** one row per command with `PASS`, `FAIL`, `BLOCKED`, or `NOT RUN`, plus relevant diagnostics or test counts supported by actual output.
 - **Diff/scope observations:** unexpected changes, whitespace problems, and regressions; explicitly note anything not examined.
 - **Manual desktop acceptance:** concrete mission-specific scenarios, all marked pending unless the owner reports actual results.
-- **Outcome:** `automated verification passed/failed/incomplete`, distinct from `mission accepted` (which requires human evidence and independent review).
+- **Outcome:** record `automated verification passed/failed/incomplete`. Record any independent verdict, publication/CI, applicable owner-native evidence and completed acceptance separately under the effective [WORKFLOW](../../../docs/WORKFLOW.md#effective-authority) and mission gates. The verifier role supplies the automated outcome.
 - **Final Git state:** changed/untracked files and confirmation that no commit or push was performed by this skill.
 
 If results are incomplete, say exactly what prevented completion and what needs to happen next. Never fabricate test executions, desktop observations, or cleanup success.

@@ -18,6 +18,8 @@ Source inspection: [implemented modules](../experiments/desktop-probe/src/). Hos
 
 ## Workflow contracts
 
+- [DR-W03 autonomous development amendment](plans/DR-W03-SPECIFICATION.md) for exact supersessions, activation evidence and the local fallback.
+
 - [D00-M01 accepted context layer](DesktopRoomie-D00-M01-documentation-context-hygiene.md): historical contract and acceptance.
 - [DR-W01 workflow/context contract](plans/DR-W01-SPECIFICATION.md): responsibility map, risk/review design, acceptance gates and DR-W02 boundary; [final acceptance record](plans/DR-W01-SPECIFICATION.md#12-final-acceptance-and-dr-w01-f-closeout--2026-11-26) for exact candidate and review provenance.
 - [DR-W02 deterministic verification contract](plans/DR-W02-SPECIFICATION.md) and
