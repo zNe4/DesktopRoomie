@@ -8,6 +8,8 @@ Read this file → [STATUS](docs/STATUS.md) → the explicit assignment and its 
 
 [WORKFLOW](docs/WORKFLOW.md) owns roles, mission authority, verification, review, evidence and publication procedures. STATUS is a checkpoint, not execution authority. Approved specifications and explicit approved decisions define scope; roadmaps, research, idea inventories and historical next-task prose grant none. Fresh sessions must reconstruct authority without previous conversations; use [document responsibilities](docs/WORKFLOW.md#document-responsibilities) to resolve conflicts rather than silently weakening requirements.
 
+For DR-W02, load the applicable [ratified contract](docs/plans/DR-W02-SPECIFICATION.md#part-d--ratified-i3-interface) and WORKFLOW rules for [context](docs/WORKFLOW.md#assignments-and-context-loading), [candidate identity](docs/WORKFLOW.md#identifiable-candidates-and-incremental-review) and [evidence transfer](docs/WORKFLOW.md#evidence-and-handoffs).
+
 ## Mandatory guardrails
 
 - Work one assigned mission at a time. Inspect actual branch, HEAD, tracked/untracked status, relevant interfaces and approved contract before editing. Preserve owner changes and verified behavior; prefer small auditable changes. Do not advance missions, implement roadmap features or refactor unrelated code.

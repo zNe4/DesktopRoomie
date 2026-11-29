@@ -11,7 +11,7 @@ All roles bootstrap: AGENTS → STATUS → explicit assignment and approved spec
 | Architect / research-design | Relevant approved decisions, roadmap and completed research; WORKFLOW role/scope limits. Research is evidence, not coding authority. |
 | Implementer | Affected implemented owners/interfaces, technical contracts and assigned evidence; documentation workers load the owning document and authority sources. |
 | Verifier | Mission check requirements, changed components, applicable invariants and [Rust verification procedure](../.agents/skills/desktoproomie-verify/SKILL.md) for Rust changes; documentation uses WORKFLOW checks. |
-| Independent reviewer | Exact contract/candidate, previous review anchor and open findings, delta plus cumulative diff, affected owners/obligations and evidence actually needed. |
+| Independent reviewer | Exact contract and candidate, prior review anchor and open findings, focused delta, affected owners and obligations, and evidence needed for the review. Use locally accessible cumulative reconstruction as needed under [incremental review](WORKFLOW.md#identifiable-candidates-and-incremental-review). |
 | Owner / evidence-acceptance | Exact review/evidence records, required native or cold-start gates, environment and revision boundaries, WORKFLOW publication/acceptance authority. |
 
 Source inspection: [implemented modules](../experiments/desktop-probe/src/). Host qualification: [A00 supported envelope](DesktopRoomie-A00-M03.4-integrated-acceptance.md#7-supported-host-envelope-and-qualifications). Build/run entry point: [README](../README.md).
@@ -23,10 +23,14 @@ Source inspection: [implemented modules](../experiments/desktop-probe/src/). Hos
 - [DR-W02 deterministic verification contract](plans/DR-W02-SPECIFICATION.md) and
   its [I2-A acceptance closeout](plans/DR-W02-SPECIFICATION.md#i2-a-acceptance-closeout)
   and [I2-B acceptance closeout](plans/DR-W02-SPECIFICATION.md#i2-b-acceptance-closeout).
-  See the [I3-A acceptance closeout](plans/DR-W02-SPECIFICATION.md#i3-a-acceptance-closeout)
+  See the [effective I3 interface](plans/DR-W02-SPECIFICATION.md#part-d--ratified-i3-interface),
+  the [I3-A acceptance closeout](plans/DR-W02-SPECIFICATION.md#i3-a-acceptance-closeout)
   for implementation identity and review provenance, and the
   [verification toolkit](../tools/verification/README.md) for usage.
-- [WORKFLOW](WORKFLOW.md): assignments, risk, verification, independent review, evidence and publication.
+- [I3-B acceptance closeout](plans/DR-W02-SPECIFICATION.md#i3-b-acceptance-closeout)
+  for the accepted policy tree, independent review record and I3-A-F
+  prerequisite reconciliation.
+- [WORKFLOW](WORKFLOW.md) for assignments, risk, verification, independent review and publication, including [operational handoff and evidence transfer](WORKFLOW.md#evidence-and-handoffs).
 
 ## Context and mission contracts
 

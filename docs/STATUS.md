@@ -8,12 +8,20 @@
 
 ## Active work and next gate
 
+**DR-W02-I3-B — TECHNICALLY ACCEPTED — OWNER APPROVED, 2026-11-29.**
+The [I3-B acceptance closeout](plans/DR-W02-SPECIFICATION.md#i3-b-acceptance-closeout)
+records the exact accepted policy tree `05128b8082445efedcc28c00be109ed6ffa98f06`,
+independent PASS and evidence limits. The closeout candidate awaits
+focused independent documentation review. DR-W02-F remains pending and
+D3-C-I2 remains paused.
+
 **DR-W02-I3-A-R5 — TECHNICALLY ACCEPTED — OWNER APPROVED, 2026-11-29.**
 The [I3-A acceptance closeout](plans/DR-W02-SPECIFICATION.md#i3-a-acceptance-closeout)
 records the accepted implementation tree `9e2090eac00e2d91575ee61a5768e72eb542fe88`,
-cumulative independent PASS, F01–F09 closures and evidence limits. The
-closeout documentation awaits focused independent review. I3-B remains
-unauthorized. DR-W02-F remains pending and D3-C-I2 remains paused.
+cumulative independent PASS, F01–F09 closures and evidence limits.
+The retained exact I3-A-F independent PASS satisfies the closeout
+review prerequisite. The I3-B closeout records the I3-B-P-OBS01
+reconciliation and its evidence identity.
 
 **DR-W02-I2-B-R1 — TECHNICALLY ACCEPTED — OWNER APPROVED, 2026-11-28.**
 The [I2-B acceptance closeout](plans/DR-W02-SPECIFICATION.md#i2-b-acceptance-closeout)

@@ -1583,6 +1583,59 @@ candidate requires focused independent review. I3-B requires separate
 authorization, DR-W02-F and its portability and cold-start exercise remain
 pending, and D3-C-I2 remains paused.
 
+### I3-B acceptance closeout
+
+**2026-11-29 — TECHNICALLY ACCEPTED — OWNER APPROVED.** Acceptance
+covers the P01–P05 policy and navigation integration in `AGENTS.md`,
+`docs/WORKFLOW.md` and `docs/INDEX.md` at exact tree
+`05128b8082445efedcc28c00be109ed6ffa98f06`. The implementation used
+branch `a01`, baseline HEAD `477a19c1ddf94a837574adf278d86d48a90c52a0`,
+baseline tree `4d74d63f9022b0201f211ce6b7df24dd2a085af6`, and the
+ratified specification at SHA-256
+`76705df52afe3d6adb4f7b50ee42208273c48e3406d660b01266240de9474933`.
+The retained cumulative implementation patch has Git blob
+`4b71a11406ef25f5b9a93560b731df1537261bda` and SHA-256
+`70442a3ec9cbc77e5a68d9b4514a04920d1db8283cb531b36642dfd79277fc06`.
+The accepted implementation and this documentation closeout have separate
+candidate identities.
+
+The retained private `DR-W02-I3-B-INDEPENDENT-REVIEW.md`, SHA-256
+`edc14abfb49c561a253bdd6a22140e98b0c8badfcdb3b2d97ddf10c342b347ad`,
+records independent PASS with no new findings. It binds the exact
+implementation authorization at SHA-256
+`5d30d1e9c26373186bf273f98bbd90fed4ef38200b58b1ae67cd29cb993b1965`.
+The separate owner acceptance record has SHA-256
+`e22503a1497ed196c89e8f8373a1b607df6a4992780a68a0f9cb4f3cfb6e7d93`.
+The bounded closeout authorization has SHA-256
+`4addcfe0f44e59c58c9abfcdef043c802680709ffb42c2d2b434e8ba35c46ffa`.
+
+Independent verification reproduced the accepted tree by strict Git
+replay, confirmed 198 unchanged mode and blob pairs out of 201 paths,
+and passed live parity, whitespace and full candidate-wide documentation
+checks, including unchanged inbound links. The review traced P01–P05
+and challenged identity, authority, evidence failure and fallback cases.
+External link availability was NOT RUN. The I3-A verifier source tree
+`a8a925821760cb104ff4cda65eabf8e989bc20c1` and executable blob
+`d054c95e777e6da452781a76d94bbe8a1aaca004` are preserved. The 114-test
+independent I3-A coverage and owner-terminal Route B observations retain
+their recorded scope. Minimum-version compatibility, matching CI, live
+remote publication state and native compositor acceptance remain
+unestablished by this documentation work.
+
+**I3-B-P-OBS01 — reconciled in the closeout candidate.** The preceding
+I3-A closeout describes its historical pending-review checkpoint. The
+retained private `DR-W02-I3-A-F-INDEPENDENT-REVIEW.md`, SHA-256
+`2b4095cdb42f69c22cb82b2714ca9c667f952ebcd5ec6c3f964abb950bd635f6`,
+records independent PASS for exact tree
+`4d74d63f9022b0201f211ce6b7df24dd2a085af6` and the specification digest
+identified above. The I3-B reviewer verified this prerequisite and
+carried the STATUS observation forward for separately authorized
+reconciliation. STATUS now reflects that evidence.
+
+This closeout candidate requires focused independent documentation
+review. DR-W02-F and its portability and cold-start exercise remain
+pending. D3-C-I2 remains paused and technically unaccepted.
+
 ## I3.2 Purpose and command
 
 The command assembles a compact local transfer text and a structured record.
