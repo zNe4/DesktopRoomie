@@ -392,7 +392,9 @@ impl Renderer {
         let pixmap_resource = OwnedResource::default();
         let gc_result = (|| -> Result<_, Box<dyn std::error::Error>> {
             let gc = conn.generate_id()?;
-            conn.create_gc(gc, pixmap, &CreateGCAux::new())?.check()?;
+            // Full copies from this initialized pixmap need no copy-exposure notifications.
+            conn.create_gc(gc, pixmap, &CreateGCAux::new().graphics_exposures(0_u32))?
+                .check()?;
             Ok(gc)
         })();
         let gc = match gc_result {
@@ -539,6 +541,71 @@ mod tests {
     use super::*;
     use crate::presentation::{HitRegion, RowSpan, Size};
     use std::cell::RefCell;
+
+    #[test]
+    fn renderer_gc_disables_copy_exposures_on_the_wire() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+        use x11rb::protocol::xproto::{
+            Setup, CREATE_GC_REQUEST, CREATE_PIXMAP_REQUEST, GC, GET_INPUT_FOCUS_REQUEST,
+        };
+        use x11rb::rust_connection::{DefaultStream, RustConnection};
+
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (client, _) = DefaultStream::from_unix_stream(client).unwrap();
+        let conn = RustConnection::for_connected_stream(
+            client,
+            Setup {
+                resource_id_base: 0x20_0000,
+                resource_id_mask: 0x1f_ffff,
+                maximum_request_length: 4096,
+                ..Setup::default()
+            },
+        )
+        .unwrap();
+        // Answer the checks on the private socket and retain the actual CreateGC body.
+        let wire = std::thread::spawn(move || {
+            let mut gc = Vec::new();
+            for (sequence, opcode) in (1u16..).zip([
+                CREATE_PIXMAP_REQUEST,
+                GET_INPUT_FOCUS_REQUEST,
+                CREATE_GC_REQUEST,
+                GET_INPUT_FOCUS_REQUEST,
+            ]) {
+                let mut header = [0; 4];
+                peer.read_exact(&mut header).unwrap();
+                assert_eq!(header[0], opcode);
+                let length = usize::from(u16::from_ne_bytes([header[2], header[3]])) * 4;
+                let mut body = vec![0; length.checked_sub(4).unwrap()];
+                peer.read_exact(&mut body).unwrap();
+                if opcode == GET_INPUT_FOCUS_REQUEST {
+                    let mut reply = [0; 32];
+                    reply[0] = 1;
+                    reply[2..4].copy_from_slice(&sequence.to_ne_bytes());
+                    peer.write_all(&reply).unwrap();
+                } else if opcode == CREATE_GC_REQUEST {
+                    gc = body;
+                }
+            }
+            (gc, peer)
+        });
+        let renderer = Renderer::new(&conn, 1, Renderer::initial_extent()).unwrap();
+        let (gc, _peer) = wire.join().unwrap();
+        let (words, remainder) = gc.as_chunks::<4>();
+        assert!(remainder.is_empty());
+        let fields: Vec<_> = words.iter().copied().map(u32::from_ne_bytes).collect();
+        assert_eq!(
+            fields,
+            [
+                renderer.gc,
+                renderer.pixmap,
+                u32::from(GC::GRAPHICS_EXPOSURES),
+                0
+            ]
+        );
+    }
 
     #[test]
     fn renderer_theme_starts_lavender_and_alternates_adapter_palettes() {
