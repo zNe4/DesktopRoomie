@@ -60,6 +60,8 @@ Documentation-only changes require baseline/status, complete tracked/untracked s
 
 Actual X11-session checks depend on the WM and compositor. Automated tests cannot prove focus, click-through, managed movement or pointer recovery on the desktop; owner observations, injected failures and CI remain distinct. Preserve required meaningful pure-logic/transition tests and test identities; never weaken checks to accommodate a move. Record actual outcomes, pending/untested cases and accepted limitations without fabricating host acceptance.
 
+Native regression testing of previously accepted, unchanged behavior defaults to owner-driven manual testing, supplemented by existing logs and simple read-only state queries where necessary. Applying this default on a changed path requires independently reviewed equivalence for the behavior being reused. New correctness guarantees, causation claims, mandatory independent witnesses and explicit acceptance gates retain their specified evidence requirements. Specialized automated verification must justify its cost through a concrete correctness requirement or meaningful reduction in total effort. For each manual run, retain executable hashes, actual argv, session identity and raw logs. Record environment and source identities where material to the claim.
+
 ## Lifecycle
 
 Obtain architect resolution, independent design review and owner ratification for consequential decisions before implementation where required. Inspect the assigned baseline and contracts, verify the complete candidate, and retain exact identity.
