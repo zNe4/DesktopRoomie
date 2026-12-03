@@ -1,5 +1,6 @@
 use super::*;
 use crate::managed_supervisor::{Fixture, ManagedSupervisor};
+use crate::{managed_wait_choice, CpuFallback};
 use roomie_worker_supervisor::machine::{Failure, JobState, Phase, Policy, Shutdown, Transmission};
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -75,6 +76,13 @@ impl Host {
     }
 
     fn with_policy(args: &[&str], freshness: Duration) -> Self {
+        let mut host = Self::spawn(args, freshness);
+        host.until(|managed| managed.outcome().phase == Phase::Ready);
+        host.step();
+        host
+    }
+
+    fn spawn(args: &[&str], freshness: Duration) -> Self {
         let origin = Instant::now();
         let (mut runtime, window, presentation, _) = session(origin);
         runtime.managed = Some(
@@ -93,7 +101,7 @@ impl Host {
             )
             .unwrap(),
         );
-        let mut host = Self {
+        Self {
             runtime,
             window,
             presentation,
@@ -101,10 +109,7 @@ impl Host {
             origin,
             buffered: None,
             transport: CheckedTransport::default(),
-        };
-        host.until(|managed| managed.outcome().phase == Phase::Ready);
-        host.step();
-        host
+        }
     }
 
     fn scripted() -> (Self, UnixStream) {
@@ -127,7 +132,9 @@ impl Host {
     }
 
     fn step(&mut self) {
-        self.runtime.progress_managed(|| self.clock.get()).unwrap();
+        self.runtime
+            .progress_before_event_batch(|| self.clock.get(), None, &mut None::<()>, || Ok(None))
+            .unwrap();
     }
 
     fn until(&mut self, done: impl Fn(&ManagedSupervisor) -> bool) {
@@ -226,6 +233,35 @@ impl Host {
         assert!(self.runtime.body_input_ready());
     }
 
+    fn wait_for_worker_exit(&self) {
+        let (mut interest, _) = self.managed().interests().unwrap();
+        assert!(interest.process.is_some());
+        interest.socket = None;
+        interest.writable = false;
+        let ready = crate::x11::events::poll_managed(
+            None,
+            &interest,
+            Some(Instant::now() + Duration::from_secs(5)),
+        )
+        .unwrap();
+        assert!(ready.exited);
+        assert!(!self.managed().outcome().reaped);
+    }
+
+    fn present_cpu(&mut self, clock: [Instant; 2]) -> Result<(), HostError> {
+        assert!(self.runtime.cpu_fallback.selected());
+        assert!(self
+            .runtime
+            .frame_tick_ready(clock[0], &self.window, false, None)?);
+        self.transport.present(
+            &mut self.runtime,
+            &mut self.window,
+            &mut self.presentation,
+            FrameKind::Scheduled,
+            clock,
+        )
+    }
+
     fn shutdown(&mut self) -> Shutdown {
         let managed = self.runtime.managed.as_mut().unwrap();
         managed.begin_shutdown(self.clock.get()).unwrap();
@@ -316,6 +352,7 @@ fn frames_and_faults_follow_real_supervisor_drainage_and_receive_budget() {
                     .runtime
                     .progress_before_event_batch(
                         || host.clock.get(),
+                        None,
                         &mut buffered,
                         || {
                             host_turns.set(host_turns.get() + 1);
@@ -348,8 +385,9 @@ fn frames_and_faults_follow_real_supervisor_drainage_and_receive_budget() {
 
 #[test]
 fn final_observation_blocks_fault_but_a_fault_after_commit_keeps_history() {
-    for before in [true, false] {
+    for (before, fallback) in [(true, false), (false, false), (false, true)] {
         let (mut host, mut gate) = Host::scripted();
+        host.runtime.cpu_fallback_enabled = fallback;
         host.admit(300);
         gate_read(&mut gate, b'R');
         command(&mut gate, b'L');
@@ -392,7 +430,218 @@ fn final_observation_blocks_fault_but_a_fault_after_commit_keeps_history() {
         );
         assert!(host.managed().outstanding().is_none());
         assert!(host.managed().ready().is_none());
+        assert_eq!(
+            host.runtime.frame_timing.deadline(),
+            fallback.then(|| host.at(600))
+        );
+        if fallback {
+            assert_eq!(
+                host.runtime.cpu_fallback,
+                CpuFallback::Selected {
+                    session: 71,
+                    reason: Failure::BackendFault,
+                }
+            );
+            assert_eq!(host.runtime.frames.last_committed().unwrap().sequence, 1);
+            host.transport.trace.borrow_mut().clear();
+            host.set(600);
+            host.present_cpu([host.clock.get(); 2]).unwrap();
+            assert_eq!(host.runtime.frames.last_committed().unwrap().sequence, 2);
+            assert!(host.runtime.body_input_ready());
+        }
+        host.shutdown();
+    }
+}
+
+#[test]
+fn fallback_from_both_admission_observations_reaches_the_live_wait_with_only_a_cpu_deadline() {
+    for during_validation in [false, true] {
+        let (mut host, mut gate) = Host::scripted();
+        host.runtime.cpu_fallback_enabled = true;
+        host.admit(300);
+        gate_read(&mut gate, b'R');
+        command(&mut gate, b'L');
+        host.step();
+        assert!(host.managed().ready().is_some());
         assert_eq!(host.runtime.frame_timing.deadline(), None);
+        let body = host.window.window;
+
+        let mut gate = Some(gate);
+        if !during_validation {
+            drop(gate.take());
+            host.wait_for_worker_exit();
+        }
+        let (mut interest, _) = host.managed().interests().unwrap();
+        interest.socket = None;
+        interest.writable = false;
+        let committed = host
+            .turn(
+                None,
+                || Ok(None),
+                || {
+                    assert!(
+                        during_validation,
+                        "early observation already lost the worker"
+                    );
+                    drop(gate.take());
+                    // Wait for the fixture child to exit without progressing the
+                    // supervisor. Final admission must observe and reap it itself.
+                    assert!(
+                        crate::x11::events::poll_managed(
+                            None,
+                            &interest,
+                            Some(Instant::now() + Duration::from_secs(5)),
+                        )
+                        .unwrap()
+                        .exited
+                    );
+                },
+            )
+            .unwrap();
+        assert!(!committed);
+        host.confirm_no_mutation();
+        let outcome = host.managed().outcome();
+        let reason = outcome.failure.unwrap();
+        assert!(outcome.reaped);
+        assert_eq!(
+            host.runtime.cpu_fallback,
+            CpuFallback::Selected {
+                session: 71,
+                reason
+            }
+        );
+        let (interest, wait) = managed_wait_choice(&host.runtime, None, host.buffered.is_some())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (interest.socket, interest.process, interest.deadline),
+            (None, None, None)
+        );
+        assert!(!interest.writable);
+        assert_eq!(host.managed().interests().unwrap().1, None);
+        assert_eq!(wait, Some(host.at(600)));
+
+        host.set(600);
+        host.step();
+        let due = host.clock.get();
+        assert_eq!(host.runtime.frame_timing.deadline(), Some(due));
+        assert!(!host
+            .runtime
+            .frame_tick_ready(due, &host.window, false, Some(due))
+            .unwrap());
+        host.present_cpu([due; 2]).unwrap();
+        assert_eq!(host.window.window, body);
+        let committed = host.runtime.frames.require_committed().unwrap();
+        assert_eq!(
+            committed.identity,
+            FrameIdentity {
+                sequence: 1,
+                ..INITIAL
+            }
+        );
+        let expected = SyntheticProducer::new()
+            .prepare_frame(
+                &FrameRequest::new(
+                    committed.identity,
+                    ActionIntent {
+                        action: Action::Idle,
+                        facing: Facing::Neutral,
+                    },
+                    host.runtime.frames.initial_extent(),
+                    Duration::from_millis(600),
+                    Duration::from_millis(300),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(*host.transport.image.borrow(), expected.payload);
+        assert_eq!(committed.metadata, expected.metadata);
+        assert_eq!(*host.transport.trace.borrow(), CUTOVER);
+        assert!(host.runtime.body_input_ready());
+        assert_eq!(
+            host.runtime.cpu_fallback,
+            CpuFallback::Committed {
+                session: 71,
+                reason
+            }
+        );
+        assert_eq!(host.managed().outcome(), outcome);
+        assert_eq!(
+            managed_wait_choice(&host.runtime, None, false)
+                .unwrap()
+                .unwrap()
+                .1,
+            Some(host.at(900))
+        );
+    }
+}
+
+#[test]
+fn startup_failure_on_an_acquired_supervisor_waits_for_body_readiness() {
+    for mode in ["pre-init-fault", "stall-init"] {
+        let mut host = Host::spawn(&[mode, "71"], Duration::from_millis(200));
+        host.runtime.cpu_fallback_enabled = true;
+        host.runtime.body = BodyAvailability::AwaitingMap;
+        host.runtime
+            .interrupt_frame_eligibility(host.origin)
+            .unwrap();
+        if mode == "stall-init" {
+            host.step();
+            assert_eq!(host.runtime.cpu_fallback, CpuFallback::NotSelected);
+            host.set(3000);
+            host.step();
+        } else {
+            // A failure can already be present on the acquired supervisor
+            // before the owner evaluates any live transition.
+            let limit = Instant::now() + Duration::from_secs(5);
+            let managed = host.runtime.managed.as_mut().unwrap();
+            while managed.outcome().failure.is_none() {
+                assert!(Instant::now() < limit);
+                managed
+                    .progress(managed.wait_until(limit).unwrap(), host.origin)
+                    .unwrap();
+            }
+            assert_eq!(host.runtime.cpu_fallback, CpuFallback::NotSelected);
+            host.step();
+        }
+        let expected = if mode == "stall-init" {
+            Failure::InitializationTimeout
+        } else {
+            Failure::BackendFault
+        };
+        assert_eq!(host.managed().outcome().failure, Some(expected));
+        assert_eq!(
+            host.runtime.cpu_fallback,
+            CpuFallback::Selected {
+                session: 71,
+                reason: expected
+            }
+        );
+        assert_eq!(host.runtime.frame_timing.deadline(), None);
+        assert!(host.managed().outstanding().is_none());
+        assert!(host.transport.trace.borrow().is_empty());
+        assert!(!host
+            .runtime
+            .frame_tick_ready(host.clock.get(), &host.window, false, None)
+            .unwrap());
+        host.runtime.body = BodyAvailability::Ready;
+        let now = host.clock.get();
+        assert!(!host
+            .runtime
+            .frame_tick_ready(now, &host.window, false, None)
+            .unwrap());
+        let due = now + Duration::from_millis(300);
+        assert_eq!(host.runtime.frame_timing.deadline(), Some(due));
+        host.present_cpu([due; 2]).unwrap();
+        assert!(host.runtime.body_input_ready());
+        assert_eq!(
+            host.runtime.cpu_fallback,
+            CpuFallback::Committed {
+                session: 71,
+                reason: expected
+            }
+        );
+        host.clock.set(due);
         host.shutdown();
     }
 }
@@ -400,6 +649,7 @@ fn final_observation_blocks_fault_but_a_fault_after_commit_keeps_history() {
 #[test]
 fn ready_owner_turn_defers_for_lookahead_and_due_host_deadline() {
     let (mut host, mut gate) = Host::scripted();
+    host.runtime.cpu_fallback_enabled = true;
     host.admit(300);
     gate_read(&mut gate, b'R');
     command(&mut gate, b'F');
@@ -429,6 +679,7 @@ fn ready_owner_turn_defers_for_lookahead_and_due_host_deadline() {
     assert_eq!(host.buffered.take(), Some(34));
     assert!(host.managed().ready().is_none());
     host.confirm_no_mutation();
+    assert_eq!(host.runtime.cpu_fallback, CpuFallback::NotSelected);
     assert_eq!(host.runtime.frame_timing.deadline(), Some(host.at(600)));
     assert_eq!(host.shutdown(), Shutdown::Confirmed);
 }
@@ -437,6 +688,7 @@ fn ready_owner_turn_defers_for_lookahead_and_due_host_deadline() {
 fn deadline_equality_before_consumption_and_during_validation_retires_opportunities() {
     for during_validation in [false, true] {
         let (mut host, mut gate) = Host::scripted();
+        host.runtime.cpu_fallback_enabled = true;
         host.admit(300);
         gate_read(&mut gate, b'R');
         host.set(499);
@@ -501,6 +753,7 @@ fn deadline_equality_before_consumption_and_during_validation_retires_opportunit
         assert_eq!(reads.get(), usize::from(during_validation));
         assert!(host.managed().ready().is_none());
         assert_eq!(host.runtime.frame_timing.deadline(), Some(host.at(800)));
+        assert_eq!(host.runtime.cpu_fallback, CpuFallback::NotSelected);
         host.confirm_no_mutation();
         host.set(500);
         assert_eq!(host.shutdown(), Shutdown::Confirmed);
@@ -554,7 +807,7 @@ fn ineligible_host_batches_keep_supervision_live_and_pending_opportunity_retired
         let mut lookahead = None;
         let batch = host
             .runtime
-            .progress_before_event_batch(|| host.clock.get(), &mut lookahead, || Ok(Some(())))
+            .progress_before_event_batch(|| host.clock.get(), None, &mut lookahead, || Ok(Some(())))
             .unwrap();
         assert_eq!(batch.len(), 64);
         assert!(host.managed().outstanding().is_some());
@@ -567,7 +820,7 @@ fn ineligible_host_batches_keep_supervision_live_and_pending_opportunity_retired
     let mut lookahead = Some(1);
     let batch = host
         .runtime
-        .progress_before_event_batch(|| host.clock.get(), &mut lookahead, || Ok(Some(2)))
+        .progress_before_event_batch(|| host.clock.get(), None, &mut lookahead, || Ok(Some(2)))
         .unwrap();
     assert_eq!((batch.len(), batch[0], batch[1]), (64, 1, 2));
     assert!(host.managed().outstanding().is_none());
@@ -637,6 +890,7 @@ fn report_faults_and_process_exit_do_not_fabricate_settlement() {
 #[test]
 fn zero_byte_shutdown_withdrawal_and_host_publication_error_preserve_original_truth() {
     let mut withdrawn = Host::with_worker(&["no-render-expected"]);
+    withdrawn.runtime.cpu_fallback_enabled = true;
     withdrawn.set(300);
     assert!(!withdrawn.turn(None, || Ok(None), || {}).unwrap());
     let key = withdrawn.managed().outcome().job.unwrap().job;
@@ -649,8 +903,10 @@ fn zero_byte_shutdown_withdrawal_and_host_publication_error_preserve_original_tr
     assert_eq!(outcome.job.unwrap().job, key);
     assert_eq!(outcome.job.unwrap().state, JobState::RejectedBeforeDispatch);
     assert!(withdrawn.managed().outstanding().is_none());
+    assert_eq!(withdrawn.runtime.cpu_fallback, CpuFallback::NotSelected);
 
     let (mut host, mut gate) = Host::scripted();
+    host.runtime.cpu_fallback_enabled = true;
     host.transport.failure = Some(Step::Upload);
     host.transport.fail_safety = true;
     host.admit(300);
@@ -671,6 +927,7 @@ fn zero_byte_shutdown_withdrawal_and_host_publication_error_preserve_original_tr
         Some(Failure::BackendFault)
     );
     assert!(host.managed().outstanding().is_none());
+    assert_eq!(host.runtime.cpu_fallback, CpuFallback::NotSelected);
     host.shutdown();
 }
 
@@ -728,6 +985,7 @@ fn termination_can_be_unconfirmed_before_later_real_exit_and_reaping() {
 #[test]
 fn pre_dispatch_refusal_reconciles_d1_and_rearms_without_a_phantom_job() {
     let mut host = Host::with_worker(&["no-render-expected"]);
+    host.runtime.cpu_fallback_enabled = true;
     let request = host
         .presentation
         .frame_request(
@@ -746,7 +1004,208 @@ fn pre_dispatch_refusal_reconciles_d1_and_rearms_without_a_phantom_job() {
     assert_eq!(managed.outcome().unresolved, None);
     assert_eq!(managed.outcome().failure, Some(Failure::Clock));
     host.set(301);
+    host.step();
+    assert_eq!(host.runtime.cpu_fallback, CpuFallback::NotSelected);
+    assert_eq!(host.runtime.frame_timing.deadline(), None);
     host.shutdown();
+}
+
+#[test]
+fn clock_with_concurrent_worker_loss_retains_containment_but_later_clock_keeps_selection() {
+    for fallback_already_selected in [false, true] {
+        let (mut host, mut gate) = Host::scripted();
+        host.runtime.cpu_fallback_enabled = true;
+        host.admit(300);
+        gate_read(&mut gate, b'R');
+        command(
+            &mut gate,
+            if fallback_already_selected {
+                b'Q'
+            } else {
+                b'L'
+            },
+        );
+        host.set(400);
+        host.step();
+        let prior = if fallback_already_selected {
+            assert_eq!(
+                host.managed().outcome().failure,
+                Some(Failure::BackendFault)
+            );
+            CpuFallback::Selected {
+                session: 71,
+                reason: Failure::BackendFault,
+            }
+        } else {
+            assert_eq!(host.managed().outcome().failure, None);
+            CpuFallback::NotSelected
+        };
+        assert_eq!(host.runtime.cpu_fallback, prior);
+        let prior_deadline = host.runtime.frame_timing.deadline();
+        drop(gate);
+        host.wait_for_worker_exit();
+        // One successful owner progression sees EOF/unexpected exit and
+        // a supervisor time regression. The machine's Clock must win.
+        host.set(399);
+        host.step();
+        assert!(host.managed().outcome().reaped);
+        assert_eq!(host.managed().outcome().failure, Some(Failure::Clock));
+        assert_eq!(host.runtime.cpu_fallback, prior);
+        assert_eq!(host.runtime.frame_timing.deadline(), prior_deadline);
+        host.confirm_no_mutation();
+    }
+}
+
+#[test]
+fn host_errors_and_expiry_take_precedence_over_live_fallback_selection() {
+    for (during_validation, host_error) in [
+        (false, "early X11 lookahead"),
+        (true, "final X11 lookahead"),
+    ] {
+        let (mut host, mut gate) = Host::scripted();
+        host.runtime.cpu_fallback_enabled = true;
+        host.admit(300);
+        gate_read(&mut gate, b'R');
+        command(&mut gate, b'L');
+        host.step();
+        if !during_validation {
+            command(&mut gate, b'C');
+        }
+        let observations = Cell::new(0);
+        let error = host
+            .turn(
+                None,
+                || {
+                    let count = observations.get() + 1;
+                    observations.set(count);
+                    if count == if during_validation { 2 } else { 1 } {
+                        return Err(host_error.into());
+                    }
+                    Ok(None)
+                },
+                || command(&mut gate, b'C'),
+            )
+            .unwrap_err();
+        assert_eq!(error.to_string(), host_error);
+        assert_eq!(
+            host.managed().outcome().failure,
+            Some(Failure::BackendFault)
+        );
+        assert_eq!(host.runtime.cpu_fallback, CpuFallback::NotSelected);
+        host.confirm_no_mutation();
+        host.shutdown();
+    }
+
+    let (mut host, mut gate) = Host::scripted();
+    host.runtime.cpu_fallback_enabled = true;
+    host.admit(300);
+    gate_read(&mut gate, b'R');
+    command(&mut gate, b'Q');
+    let error = host
+        .runtime
+        .progress_before_event_batch(
+            || host.clock.get(),
+            None,
+            &mut None::<()>,
+            || Err("X11 batch read".into()),
+        )
+        .unwrap_err();
+    assert_eq!(error.to_string(), "X11 batch read");
+    assert_eq!(
+        host.managed().outcome().failure,
+        Some(Failure::BackendFault)
+    );
+    assert_eq!(host.runtime.cpu_fallback, CpuFallback::NotSelected);
+    host.confirm_no_mutation();
+    drop(gate);
+    host.shutdown();
+
+    let (mut host, mut gate) = Host::scripted();
+    host.runtime.cpu_fallback_enabled = true;
+    host.admit(300);
+    gate_read(&mut gate, b'R');
+    command(&mut gate, b'Q');
+    let duration = host.clock.get();
+    assert!(!host
+        .turn(Some(duration), || Ok(None), || panic!("expired owner"))
+        .unwrap());
+    assert_eq!(
+        host.managed().outcome().failure,
+        Some(Failure::BackendFault)
+    );
+    assert_eq!(host.runtime.cpu_fallback, CpuFallback::NotSelected);
+    drop(gate);
+    host.shutdown();
+
+    let (mut host, mut gate) = Host::scripted();
+    host.runtime.cpu_fallback_enabled = true;
+    host.admit(300);
+    gate_read(&mut gate, b'R');
+    command(&mut gate, b'Q');
+    let future = host.at(301);
+    host.runtime
+        .frame_timing
+        .update_eligibility(future, true)
+        .unwrap();
+    let error = host
+        .turn(None, || Ok(None), || panic!("owner clock fault"))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Frame clock moved backwards");
+    assert_eq!(
+        host.managed().outcome().failure,
+        Some(Failure::BackendFault)
+    );
+    assert_eq!(host.runtime.cpu_fallback, CpuFallback::NotSelected);
+    assert_eq!(host.runtime.frame_timing.deadline(), None);
+    host.confirm_no_mutation();
+    drop(gate);
+    host.shutdown();
+}
+
+#[test]
+fn fallback_publication_errors_keep_the_first_error_and_do_not_record_recovery() {
+    for failure in [
+        Some(Step::Upload),
+        Some(Step::Blit),
+        Some(Step::FinalShape),
+        None,
+    ] {
+        let (mut host, mut gate) = Host::scripted();
+        host.runtime.cpu_fallback_enabled = true;
+        host.admit(300);
+        gate_read(&mut gate, b'R');
+        command(&mut gate, b'Q');
+        host.step();
+        host.transport.failure = failure;
+        host.transport.fail_safety = true;
+        let due = host.at(600);
+        let completion = if failure.is_none() { host.at(599) } else { due };
+        let error = host.present_cpu([due, completion]).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            failure.map_or_else(
+                || "Frame clock moved backwards".into(),
+                |step| format!("{step:?}")
+            )
+        );
+        assert_eq!(
+            host.runtime.cpu_fallback,
+            CpuFallback::Selected {
+                session: 71,
+                reason: Failure::BackendFault,
+            }
+        );
+        assert!(!host.runtime.body_input_ready());
+        assert!(host.runtime.frames.committed().is_none());
+        assert!(host.runtime.frame_timing.deadline().is_none());
+        assert!(host
+            .transport
+            .trace
+            .borrow()
+            .ends_with(&[Step::SafetyEmpty, Step::SafetyRelease]));
+        drop(gate);
+        host.shutdown();
+    }
 }
 
 #[test]
@@ -818,6 +1277,7 @@ fn expired_exit_observation_preserves_uncertainty_after_later_exit() {
 #[test]
 fn late_correlated_terminal_reconciles_previously_observed_unresolved_work() {
     let (mut host, mut gate) = Host::scripted();
+    host.runtime.cpu_fallback_enabled = true;
     host.admit(300);
     gate_read(&mut gate, b'R');
     let identity = host.managed().outstanding().unwrap();
@@ -831,6 +1291,49 @@ fn late_correlated_terminal_reconciles_previously_observed_unresolved_work() {
     );
     host.step();
     assert_eq!(host.managed().unresolved(), Some(identity));
+    host.confirm_no_mutation();
+    let selected = CpuFallback::Selected {
+        session: 71,
+        reason: Failure::BackendFault,
+    };
+    assert_eq!(host.runtime.cpu_fallback, selected);
+    let due = host.at(600);
+    assert_eq!(host.runtime.frame_timing.deadline(), Some(due));
+    let (interest, deadline) = managed_wait_choice(&host.runtime, None, false)
+        .unwrap()
+        .unwrap();
+    assert!(interest.socket.is_some());
+    assert!(interest.process.is_some());
+    assert_eq!(
+        deadline,
+        Some(due.min(host.managed().interests().unwrap().1.unwrap()))
+    );
+    assert!(managed_wait_choice(&host.runtime, None, true)
+        .unwrap()
+        .is_none());
+    host.set(350);
+    assert!(!host
+        .runtime
+        .frame_tick_ready(host.clock.get(), &host.window, true, None)
+        .unwrap());
+    assert_eq!(host.runtime.frame_timing.deadline(), None);
+    host.set(375);
+    assert!(!host
+        .runtime
+        .frame_tick_ready(host.clock.get(), &host.window, false, None)
+        .unwrap());
+    let resumed = host.at(675);
+    assert_eq!(host.runtime.frame_timing.deadline(), Some(resumed));
+    host.set(675);
+    host.present_cpu([resumed; 2]).unwrap();
+    assert_eq!(host.managed().outstanding(), Some(identity));
+    assert_eq!(host.managed().unresolved(), Some(identity));
+    assert_eq!(
+        host.managed().outcome().job.unwrap().job.serial,
+        identity.serial
+    );
+    let committed = host.runtime.frames.last_committed();
+    assert_ne!(committed, Some(INITIAL));
     command(&mut gate, b'C');
     host.step();
     assert_eq!(
@@ -840,7 +1343,51 @@ fn late_correlated_terminal_reconciles_previously_observed_unresolved_work() {
     assert_eq!(host.managed().outstanding(), None);
     assert_eq!(host.managed().unresolved(), None);
     assert!(host.managed().ready().is_none());
-    host.confirm_no_mutation();
+    assert_eq!(host.runtime.frames.last_committed(), committed);
+    assert!(host.runtime.body_input_ready());
+    assert_eq!(host.runtime.frame_timing.deadline(), Some(host.at(975)));
+    assert_eq!(host.shutdown(), Shutdown::Confirmed);
+}
+
+#[test]
+fn opted_in_fallback_and_retirement_keep_the_host_turn_bounded_with_worker_work_pending() {
+    let (mut host, mut gate) = Host::scripted();
+    host.runtime.cpu_fallback_enabled = true;
+    host.admit(300);
+    gate_read(&mut gate, b'R');
+    command(&mut gate, b'G');
+    host.step();
+    assert!(host.managed().immediate());
+    let mut buffered = Some(0);
+    let mut next = 0;
+    let batch = host
+        .runtime
+        .progress_before_event_batch(
+            || host.clock.get(),
+            None,
+            &mut buffered,
+            || {
+                next += 1;
+                Ok(Some(next))
+            },
+        )
+        .unwrap();
+    assert_eq!(batch, (0..64).collect::<Vec<_>>());
+    assert!(host.managed().immediate());
+    assert!(host.runtime.cpu_fallback.selected());
+    let due = host.at(600);
+    assert_eq!(host.runtime.frame_timing.deadline(), Some(due));
+    assert!(managed_wait_choice(&host.runtime, None, false)
+        .unwrap()
+        .is_none());
+    host.set(600);
+    // At a drained X11 boundary the due CPU publication doesn't depend on
+    // the retiree's immediate-work or drainage flags.
+    host.present_cpu([due; 2]).unwrap();
+    assert!(host.managed().immediate());
+    assert!(host.runtime.body_input_ready());
+    host.until(|managed| !managed.immediate());
+    assert_eq!(host.runtime.frame_timing.deadline(), Some(host.at(900)));
     assert_eq!(host.shutdown(), Shutdown::Confirmed);
 }
 

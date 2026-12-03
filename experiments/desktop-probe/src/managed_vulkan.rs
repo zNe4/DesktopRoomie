@@ -113,6 +113,7 @@ pub struct NativeVulkanLaunch {
     adapter: AdapterClass,
     session: u64,
     duration: Option<u64>,
+    cpu_fallback: bool,
     report: PrivateReport,
     evidence: Option<EvidenceMode>,
     worker_identity: Option<FileIdentity>,
@@ -125,17 +126,23 @@ impl NativeVulkanLaunch {
     /// Every protocol u64 session value, including zero, is valid.
     /// Optional literals: `--evidence correctness` or
     /// `--evidence expected-initialization-rejection`. Omission uses I1-R1 mode.
+    /// The value-less `--cpu-fallback` is available only without evidence.
     pub fn parse(args: impl IntoIterator<Item = impl AsRef<str>>) -> Result<Self, String> {
         let mut options = BTreeMap::new();
         let mut manual_termination = false;
+        let mut cpu_fallback = false;
         let mut args = args.into_iter();
         while let Some(key) = args.next() {
             let key = key.as_ref();
-            if key == "--manual-termination" {
-                if manual_termination {
+            if let Some(flag) = match key {
+                "--manual-termination" => Some(&mut manual_termination),
+                "--cpu-fallback" => Some(&mut cpu_fallback),
+                _ => None,
+            } {
+                if *flag {
                     return Err(format!("duplicate native launch option {key}"));
                 }
-                manual_termination = true;
+                *flag = true;
                 continue;
             }
             if ![
@@ -197,6 +204,9 @@ impl NativeVulkanLaunch {
             _ => return Err("specify exactly one of --duration or --manual-termination".into()),
         };
         crate::probe_duration_deadline(Instant::now(), duration).map_err(|e| e.to_string())?;
+        if cpu_fallback && options.contains_key("--evidence") {
+            return Err("--cpu-fallback is only available without --evidence".into());
+        }
         if manual_termination && options.contains_key("--evidence") {
             return Err("--manual-termination is only available without --evidence".into());
         }
@@ -226,6 +236,7 @@ impl NativeVulkanLaunch {
             adapter,
             session,
             duration,
+            cpu_fallback,
             report,
             evidence,
             worker_identity,
@@ -246,6 +257,9 @@ impl NativeVulkanLaunch {
     }
     pub fn duration_seconds(&self) -> Option<u64> {
         self.duration
+    }
+    pub(crate) fn cpu_fallback(&self) -> bool {
+        self.cpu_fallback
     }
     pub fn report_directory(&self) -> &Path {
         &self.report.path

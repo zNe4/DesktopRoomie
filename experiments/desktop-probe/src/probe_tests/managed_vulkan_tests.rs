@@ -141,10 +141,11 @@ fn native_and_fixture_entries_share_owner_and_preserve_checked_startup_order() {
         ..source
             .find("/// Explicit experimental native entry")
             .unwrap()];
-    assert!(fixture.contains("run_managed_owner(fixture, duration_secs)"));
+    assert!(fixture.contains("run_managed_owner(fixture, duration_secs, false)"));
     let native = &source[source.find("pub fn run_managed_vulkan(").unwrap()
         ..source.find("struct ManagedOwnerResult").unwrap()];
-    assert!(native.contains("run_managed_owner("));
+    assert!(native.contains("run_managed_owner(fixture, duration, launch.cpu_fallback())"));
+    assert!(native.contains("run_managed_owner_observed(fixture, duration, &mut evidence, false)"));
     let owner = &source
         [source.find("fn run_owner(").unwrap()..source.find("/// Only a confirmed owner").unwrap()];
     assert!(

@@ -175,7 +175,7 @@ pub fn run_managed_fixture(
     fixture: Fixture<'_>,
     duration_secs: Option<u64>,
 ) -> Result<(), HostError> {
-    let result = run_managed_owner(fixture, duration_secs);
+    let result = run_managed_owner(fixture, duration_secs, false);
     if let Some(exit) = result
         .owner_exit
         .filter(|exit| *exit != control::ExitCode::Success)
@@ -205,9 +205,9 @@ pub fn run_managed_vulkan(
             };
             let duration = launch.duration_seconds();
             if evidence.is_some() {
-                run_managed_owner_observed(fixture, duration, &mut evidence)
+                run_managed_owner_observed(fixture, duration, &mut evidence, false)
             } else {
-                run_managed_owner(fixture, duration)
+                run_managed_owner(fixture, duration, launch.cpu_fallback())
             }
         }
         Err(error) => ManagedOwnerResult::failed(error.into()),
@@ -239,6 +239,7 @@ struct ManagedRetirement {
     supervisor: Option<ManagedSupervisor>,
     evidence: Option<Capture>,
     host_error: Option<HostError>,
+    cpu_fallback_enabled: bool,
 }
 
 #[cfg(feature = "managed-supervisor-fixture")]
@@ -256,8 +257,12 @@ impl ManagedOwnerResult {
 }
 
 #[cfg(feature = "managed-supervisor-fixture")]
-fn run_managed_owner(fixture: Fixture<'_>, duration_secs: Option<u64>) -> ManagedOwnerResult {
-    run_managed_owner_observed(fixture, duration_secs, &mut None)
+fn run_managed_owner(
+    fixture: Fixture<'_>,
+    duration_secs: Option<u64>,
+    cpu_fallback_enabled: bool,
+) -> ManagedOwnerResult {
+    run_managed_owner_observed(fixture, duration_secs, &mut None, cpu_fallback_enabled)
 }
 
 #[cfg(feature = "managed-supervisor-fixture")]
@@ -265,6 +270,7 @@ fn run_managed_owner_observed(
     fixture: Fixture<'_>,
     duration_secs: Option<u64>,
     evidence: &mut Option<Capture>,
+    cpu_fallback_enabled: bool,
 ) -> ManagedOwnerResult {
     let (conn, screen_num) = match x11rb::connect(None) {
         Ok(connection) => connection,
@@ -275,6 +281,7 @@ fn run_managed_owner_observed(
     };
     let mut retired = ManagedRetirement {
         evidence: evidence.take(),
+        cpu_fallback_enabled,
         ..ManagedRetirement::default()
     };
     let exit = run_owner(
@@ -398,6 +405,9 @@ fn run_owner(
             #[cfg(feature = "managed-supervisor-fixture")]
             if let Some(fixture) = fixture {
                 let mut managed = ManagedSupervisor::spawn(fixture, Instant::now())?;
+                runtime.cpu_fallback_enabled = retired
+                    .as_ref()
+                    .is_some_and(|retired| retired.cpu_fallback_enabled);
                 managed.evidence = retired
                     .as_deref_mut()
                     .and_then(|retired| retired.evidence.take());
@@ -484,6 +494,12 @@ fn run_owner(
     if let Some(retired) = retired {
         retired.supervisor = managed;
         retired.host_error = outcome.err();
+        if retired.cpu_fallback_enabled {
+            runtime
+                .as_ref()
+                .map_or(CpuFallback::NotSelected, |runtime| runtime.cpu_fallback)
+                .log_final();
+        }
     }
     if failed {
         control::ExitCode::LocalFailure
@@ -901,6 +917,43 @@ struct ProbeRuntime {
     pending_map_input: Option<u64>,
     #[cfg(feature = "managed-supervisor-fixture")]
     managed: Option<ManagedSupervisor>,
+    #[cfg(feature = "managed-supervisor-fixture")]
+    cpu_fallback_enabled: bool,
+    #[cfg(feature = "managed-supervisor-fixture")]
+    cpu_fallback: CpuFallback,
+}
+
+#[cfg(feature = "managed-supervisor-fixture")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CpuFallback {
+    NotSelected,
+    Selected {
+        session: u64,
+        reason: roomie_worker_supervisor::machine::Failure,
+    },
+    Committed {
+        session: u64,
+        reason: roomie_worker_supervisor::machine::Failure,
+    },
+}
+
+#[cfg(feature = "managed-supervisor-fixture")]
+impl CpuFallback {
+    fn selected(self) -> bool {
+        self != Self::NotSelected
+    }
+
+    fn log_final(self) {
+        match self {
+            Self::NotSelected => eprintln!("[MANAGED] CPU fallback final: not selected"),
+            Self::Selected { session, reason } => eprintln!(
+                "[MANAGED] CPU fallback final: selected without a scheduled CPU commit, session={session}, reason={reason:?}"
+            ),
+            Self::Committed { session, reason } => eprintln!(
+                "[MANAGED] CPU fallback final: scheduled CPU commit observed, session={session}, reason={reason:?}"
+            ),
+        }
+    }
 }
 
 /// Read-only host facts disjoint from the frame, input fence and capture
@@ -1013,6 +1066,10 @@ impl ProbeRuntime {
             pending_map_input: None,
             #[cfg(feature = "managed-supervisor-fixture")]
             managed: None,
+            #[cfg(feature = "managed-supervisor-fixture")]
+            cpu_fallback_enabled: false,
+            #[cfg(feature = "managed-supervisor-fixture")]
+            cpu_fallback: CpuFallback::NotSelected,
         }
     }
 
@@ -5620,7 +5677,7 @@ fn run_probe(
                     if !window.is_viewable(conn)? {
                         runtime.native_unavailable(conn, window)?;
                         #[cfg(feature = "managed-supervisor-fixture")]
-                        runtime.progress_managed(Instant::now)?;
+                        runtime.progress_managed(Instant::now, duration_deadline)?;
                         continue;
                     }
                     let actual = window.query_actual_root_geometry(conn, root)?;
@@ -5704,10 +5761,14 @@ fn run_probe(
         // Service one bounded worker turn before any of the batch continuations.
         // Host deadlines and immediate host termination retain precedence.
         #[cfg(feature = "managed-supervisor-fixture")]
-        let batch =
-            runtime.progress_before_event_batch(Instant::now, &mut buffered_event, || {
-                Ok(conn.poll_for_event_with_sequence()?)
-            })?;
+        let fallback_before_batch = runtime.cpu_fallback.selected();
+        #[cfg(feature = "managed-supervisor-fixture")]
+        let batch = runtime.progress_before_event_batch(
+            Instant::now,
+            duration_deadline,
+            &mut buffered_event,
+            || Ok(conn.poll_for_event_with_sequence()?),
+        )?;
         #[cfg(not(feature = "managed-supervisor-fixture"))]
         let batch = drain_events_bounded(&mut buffered_event, 64, || {
             conn.poll_for_event_with_sequence()
@@ -6430,7 +6491,11 @@ fn run_probe(
             continue;
         }
         #[cfg(feature = "managed-supervisor-fixture")]
-        if runtime.managed.is_some() {
+        let gpu_turn = runtime.managed.is_some() && !runtime.cpu_fallback.selected();
+        #[cfg(not(feature = "managed-supervisor-fixture"))]
+        let gpu_turn = false;
+        #[cfg(feature = "managed-supervisor-fixture")]
+        if gpu_turn {
             let body = window.window;
             let maximum_request_bytes = runtime.animated_shape_limit.expect("fixture canvas limit");
             let committed = runtime.managed_presentation_turn(
@@ -6483,32 +6548,28 @@ fn run_probe(
                     buffered_event = Some(event);
                 }
             }
-            if let Some(managed) = &runtime.managed {
-                if buffered_event.is_none() && !managed.immediate() {
-                    let (interest, deadline) = managed.interests()?;
-                    let deadline = probe_deadline(runtime, duration_deadline)
-                        .into_iter()
-                        .chain(remote_deadline(owner))
-                        .chain(runtime.frame_timing.deadline())
-                        .chain(deadline)
-                        .min();
-                    x11::events::wait_managed(Some(conn), &interest, deadline)?;
-                }
-            }
-            continue;
         }
         let host_deadline = probe_deadline(runtime, duration_deadline)
             .into_iter()
             .chain(remote_deadline(owner))
             .min();
+        // A transition during worker-before-batch progression can already
+        // have a due deadline. Give the next owner turn the CPU publication.
+        #[cfg(feature = "managed-supervisor-fixture")]
+        let cpu_dispatch_allowed = runtime.managed.is_none() || fallback_before_batch;
+        #[cfg(not(feature = "managed-supervisor-fixture"))]
+        let cpu_dispatch_allowed = true;
         // Only a drained batch, settled movement and an empty lookahead can
         // reach recurring presentation. Existing deadlines still win ties.
-        if runtime.frame_tick_ready(
-            Instant::now(),
-            window,
-            owner.active().is_some(),
-            host_deadline,
-        )? {
+        if !gpu_turn
+            && runtime.frame_tick_ready(
+                Instant::now(),
+                window,
+                owner.active().is_some(),
+                host_deadline,
+            )?
+            && cpu_dispatch_allowed
+        {
             runtime.present_frame(
                 conn,
                 window,
@@ -6521,6 +6582,15 @@ fn run_probe(
                 buffered_event = Some(event);
                 continue;
             }
+        }
+        #[cfg(feature = "managed-supervisor-fixture")]
+        if runtime.managed.is_some() {
+            if let Some((interest, deadline)) =
+                managed_wait_choice(runtime, host_deadline, buffered_event.is_some())?
+            {
+                x11::events::wait_managed(Some(conn), &interest, deadline)?;
+            }
+            continue;
         }
         let timeout = host_deadline
             .into_iter()
@@ -6613,6 +6683,28 @@ fn probe_duration_deadline(
 
 fn probe_deadline(runtime: &ProbeRuntime, duration: Option<Instant>) -> Option<Instant> {
     frame_host_state!(runtime).deadline(duration)
+}
+
+#[cfg(feature = "managed-supervisor-fixture")]
+fn managed_wait_choice(
+    runtime: &ProbeRuntime,
+    host_deadline: Option<Instant>,
+    buffered_event: bool,
+) -> Result<Option<(roomie_worker_supervisor::WaitInterest, Option<Instant>)>, HostError> {
+    let managed = runtime
+        .managed
+        .as_ref()
+        .expect("managed wait requires a supervisor");
+    if buffered_event || managed.immediate() {
+        return Ok(None);
+    }
+    let (interest, retirement_deadline) = managed.interests()?;
+    let deadline = host_deadline
+        .into_iter()
+        .chain(runtime.frame_timing.deadline())
+        .chain(retirement_deadline)
+        .min();
+    Ok(Some((interest, deadline)))
 }
 
 fn publish_ready_if(

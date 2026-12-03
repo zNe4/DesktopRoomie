@@ -1074,18 +1074,21 @@ fn live_factory_and_recurring_submission_stay_behind_owner_and_event_boundaries(
     let tick = probe.find("FrameKind::Scheduled").unwrap();
     assert_eq!(probe.matches("FrameKind::Scheduled").count(), 1);
     let before_tick = &probe[..tick];
-    let flush = before_tick
+    let before_producers = before_tick.split_once("let gpu_turn").unwrap().0;
+    let flush = before_producers
         .rfind("runtime.flush_move(conn, window)?")
         .unwrap();
-    let lookahead = before_tick
+    let lookahead = before_producers
         .rfind("conn.poll_for_event_with_sequence()?")
         .unwrap();
-    assert!(before_tick.rfind("service_owner_operation(").unwrap() < flush);
+    assert!(before_producers.rfind("service_owner_operation(").unwrap() < flush);
     assert!(flush < lookahead);
-    assert!(before_tick[lookahead..].contains("buffered_event = Some(event)"));
-    assert!(before_tick[lookahead..].contains("continue;"));
+    assert!(before_producers[lookahead..].contains("buffered_event = Some(event)"));
+    assert!(before_producers[lookahead..].contains("continue;"));
     assert!(before_tick[lookahead..].contains(".chain(remote_deadline(owner))"));
     assert!(before_tick[lookahead..].contains("runtime.frame_tick_ready("));
+    assert!(before_tick.contains("if !gpu_turn"));
+    assert!(before_tick.contains("&& cpu_dispatch_allowed"));
     assert!(probe[tick..].contains(".chain(runtime.frame_timing.deadline())"));
     assert!(probe[tick..].contains("wait_x11(conn, timeout)"));
 }

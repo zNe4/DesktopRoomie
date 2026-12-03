@@ -3,7 +3,10 @@ use std::time::Instant;
 use x11rb::connection::Connection;
 
 #[cfg(feature = "managed-supervisor-fixture")]
-use super::{look_ahead, FinalFrameAdmission, Kind, ManagedSupervisor};
+use roomie_worker_supervisor::machine::Failure;
+
+#[cfg(feature = "managed-supervisor-fixture")]
+use super::{look_ahead, CpuFallback, FinalFrameAdmission, Kind};
 use super::{AnimatedCoverage, FrameHostState, HostError, InputFence, ProbeRuntime};
 use crate::body_presentation::{BodyPresentation, BodyProducer, FrameKind};
 use crate::presentation::{FrameProducer, FrameRequest, PreparedFrame};
@@ -27,15 +30,51 @@ impl ProbeRuntime {
         window: &ManagedProbeWindow,
         owner_busy: bool,
     ) -> Result<(), HostError> {
+        self.refresh_frame_host_eligibility(now, window, owner_busy)?;
+        #[cfg(feature = "managed-supervisor-fixture")]
+        self.update_managed_opportunity(now, false)?;
+        Ok(())
+    }
+
+    fn refresh_frame_host_eligibility(
+        &mut self,
+        now: Instant,
+        window: &ManagedProbeWindow,
+        owner_busy: bool,
+    ) -> Result<(), HostError> {
         let eligible = self.frame_eligible(window, owner_busy);
         self.frame_timing.update_eligibility(now, eligible)?;
         #[cfg(feature = "managed-supervisor-fixture")]
         if let Some(managed) = &mut self.managed {
             managed.set_eligible_at(eligible, Some(now))?;
-            self.frame_timing
-                .update_opportunity(now, managed.can_request())?;
         }
         Ok(())
+    }
+
+    #[cfg(feature = "managed-supervisor-fixture")]
+    fn update_managed_opportunity(
+        &mut self,
+        now: Instant,
+        observed_live: bool,
+    ) -> Result<(), HostError> {
+        let Some(managed) = &self.managed else {
+            return Ok(());
+        };
+        if self.cpu_fallback.selected() {
+            return Ok(());
+        }
+        let outcome = managed.outcome();
+        if observed_live && self.cpu_fallback_enabled && self.frames.committed().is_some() {
+            if let Some(reason) = outcome.failure.filter(|reason| *reason != Failure::Clock) {
+                self.frame_timing.update_opportunity(now, true)?;
+                let session = outcome.session;
+                self.cpu_fallback = CpuFallback::Selected { session, reason };
+                eprintln!("[MANAGED] CPU fallback selected: session={session}, reason={reason:?}");
+                return Ok(());
+            }
+        }
+        self.frame_timing
+            .update_opportunity(now, managed.can_request())
     }
 
     pub(super) fn interrupt_frame_eligibility(&mut self, now: Instant) -> Result<(), HostError> {
@@ -47,14 +86,31 @@ impl ProbeRuntime {
     }
 
     #[cfg(feature = "managed-supervisor-fixture")]
-    pub(super) fn progress_managed(
+    fn observe_managed(
         &mut self,
         mut now: impl FnMut() -> Instant,
+    ) -> Result<Option<Instant>, HostError> {
+        let Some(managed) = &mut self.managed else {
+            return Ok(None);
+        };
+        if self.cpu_fallback.selected() && managed.outcome().reaped {
+            return Ok(None);
+        }
+        managed.observe(&mut now)?;
+        Ok(Some(now()))
+    }
+
+    #[cfg(feature = "managed-supervisor-fixture")]
+    pub(super) fn progress_managed(
+        &mut self,
+        now: impl FnMut() -> Instant,
+        duration_deadline: Option<Instant>,
     ) -> Result<(), HostError> {
-        if let Some(managed) = &mut self.managed {
-            managed.observe(&mut now)?;
-            self.frame_timing
-                .update_opportunity(now(), managed.can_request())?;
+        if let Some(observed) = self.observe_managed(now)? {
+            self.update_managed_opportunity(
+                observed,
+                duration_deadline.is_none_or(|deadline| observed < deadline),
+            )?;
         }
         Ok(())
     }
@@ -63,11 +119,19 @@ impl ProbeRuntime {
     pub(super) fn progress_before_event_batch<T>(
         &mut self,
         now: impl FnMut() -> Instant,
+        duration_deadline: Option<Instant>,
         buffered: &mut Option<T>,
         peek: impl FnMut() -> Result<Option<T>, HostError>,
     ) -> Result<Vec<T>, HostError> {
-        self.progress_managed(now)?;
-        drain_events_bounded(buffered, 64, peek)
+        let observed = self.observe_managed(now)?;
+        let batch = drain_events_bounded(buffered, 64, peek)?;
+        if let Some(observed) = observed {
+            self.update_managed_opportunity(
+                observed,
+                duration_deadline.is_none_or(|deadline| observed < deadline),
+            )?;
+        }
+        Ok(batch)
     }
 
     /// The owner calls this only at the existing safe presentation boundary.
@@ -107,7 +171,14 @@ impl ProbeRuntime {
         managed.observe(now)?;
         let empty = look_ahead(buffered, &mut peek)?;
         let observed = now();
-        self.refresh_frame_eligibility(observed, window, owner_busy())?;
+        self.refresh_frame_host_eligibility(observed, window, owner_busy())?;
+        self.update_managed_opportunity(
+            observed,
+            duration_deadline.is_none_or(|deadline| observed < deadline),
+        )?;
+        if self.cpu_fallback.selected() {
+            return Ok(false);
+        }
         let eligible = self.frame_eligible(window, owner_busy());
         let managed = self.managed.as_mut().expect("selected managed fixture");
         if !empty
@@ -243,11 +314,11 @@ impl ProbeRuntime {
         }
         let committed = result?;
         if !committed {
-            let idle = self
-                .managed
-                .as_ref()
-                .is_some_and(ManagedSupervisor::can_request);
-            self.frame_timing.update_opportunity(now(), idle)?;
+            let observed = now();
+            self.update_managed_opportunity(
+                observed,
+                duration_deadline.is_none_or(|deadline| observed < deadline),
+            )?;
         }
         Ok(committed)
     }
@@ -339,8 +410,17 @@ impl ProbeRuntime {
                     .map(x11::render::PreparedPublication::Committed)
             },
             fence,
-        )
-        .map(|_| ())
+        )?;
+        #[cfg(feature = "managed-supervisor-fixture")]
+        if kind == FrameKind::Scheduled {
+            if let CpuFallback::Selected { session, reason } = self.cpu_fallback {
+                self.cpu_fallback = CpuFallback::Committed { session, reason };
+                eprintln!(
+                    "[MANAGED] First scheduled CPU fallback commit: session={session}, reason={reason:?}"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Accept an already prepared candidate with its original owner request.

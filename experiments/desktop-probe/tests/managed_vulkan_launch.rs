@@ -590,6 +590,47 @@ fn invalid_launcher_arguments_exit_before_x11_or_child_spawn() {
     assert!(stderr.contains("unknown native launch option"));
     assert!(!stderr.contains("X11"));
 }
+
+#[test]
+fn cpu_fallback_is_value_less_and_supports_both_non_evidence_termination_modes() {
+    for manual in [false, true] {
+        let files = Files::new();
+        let mut args = files.args();
+        if manual {
+            args.truncate(args.len() - 2);
+            args.push("--manual-termination".into());
+        }
+        args.insert(0, "--cpu-fallback".into());
+        let launch = NativeVulkanLaunch::parse(args).unwrap();
+        assert_eq!(launch.duration_seconds(), (!manual).then_some(2));
+        assert!(launch.report_directory().is_dir());
+    }
+}
+
+#[test]
+fn cpu_fallback_rejects_duplicates_values_and_both_evidence_modes_before_mkdir() {
+    for rejected in [
+        &["--cpu-fallback"][..],
+        &["true"],
+        &["--evidence", "correctness"],
+        &["--evidence", "expected-initialization-rejection"],
+    ] {
+        let files = Files::new();
+        let mut args = files.args();
+        args.push("--cpu-fallback".into());
+        args.extend(rejected.iter().copied().map(String::from));
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_managed-vulkan-probe"))
+            .args(args)
+            .env_clear()
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{rejected:?}");
+        assert!(String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("[NATIVE ARGUMENTS]"));
+        assert!(!files.root.join("fresh report").exists());
+    }
+}
 #[test]
 fn ordinary_help_and_manifest_default_run_remain_compatible() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_desktop-probe"))

@@ -955,7 +955,7 @@ fn native_loop_routes_expose_and_buffered_events_before_frame_wait() {
     assert!(edge.contains("if !interrupted {\n                runtime.flush_move(conn, window)?;"));
     assert!(edge.trim_end().ends_with("continue;\n        }"));
     let (after_move, rest) = rest
-        .split_once("let host_deadline = probe_deadline")
+        .split_once("#[cfg(feature = \"managed-supervisor-fixture\")]\n        let gpu_turn")
         .unwrap();
     assert!(
         after_move.find("conn.flush()?").unwrap()
@@ -964,6 +964,15 @@ fn native_loop_routes_expose_and_buffered_events_before_frame_wait() {
     assert!(after_move.trim_end().ends_with("continue;\n        }"));
 
     let (after_present, wait) = rest.split_once("let timeout = host_deadline").unwrap();
+    let (_, managed) = after_present.split_once("if gpu_turn {").unwrap();
+    let (managed, cpu) = managed
+        .split_once("let host_deadline = probe_deadline")
+        .unwrap();
+    assert!(managed.contains("runtime.managed_presentation_turn("));
+    assert!(managed.contains("conn.poll_for_event_with_sequence()?"));
+    assert!(cpu.contains("managed_wait_choice(runtime, host_deadline, buffered_event.is_some())"));
+    assert!(cpu.contains("wait_managed(Some(conn), &interest, deadline)?"));
+    assert!(cpu.contains(".chain(remote_deadline(owner))"));
     let scheduled = after_present.split_once("FrameKind::Scheduled").unwrap().1;
     assert!(scheduled.contains("conn.poll_for_event_with_sequence()?"));
     assert!(scheduled.contains("buffered_event = Some(event);\n                continue;"));
