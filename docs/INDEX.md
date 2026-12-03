@@ -52,6 +52,7 @@ Source inspection: [implemented modules](../experiments/desktop-probe/src/). Hos
 - [A01-C1-C-B2-D3-P ratified architecture specification](plans/A01-C1-C-B2-D3-P-SPECIFICATION.md).
 - [Ratified D3-B-P specification](plans/A01-C1-C-B2-D3-B-P-SPECIFICATION.md).
 - [D3-B acceptance record](A01-C1-C-B2-D3-B-ACCEPTANCE.md).
+- A01-C1-C-B2-D3-C: [experimental managed Vulkan acceptance](A01-C1-C-B2-D3-C-ACCEPTANCE.md).
 - A01-C1-B-B4: [B4 acceptance record](A01-C1-B-B4-ACCEPTANCE.md).
 - [A00-M03.4 integrated A00 acceptance](DesktopRoomie-A00-M03.4-integrated-acceptance.md).
 - [A00-M03.4 host architecture decision](DesktopRoomie-A00-M03.4-host-architecture-decision.md).
