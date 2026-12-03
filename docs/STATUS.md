@@ -2,7 +2,7 @@
 
 ## Accepted foundation and Git identity
 
-**D3-C — TECHNICALLY ACCEPTED — OWNER APPROVED, 2026-12-03.** The experimental managed Vulkan product tree `9894533328ad81fb09493943751ee0388dc313bd` is unpublished. The [acceptance record](A01-C1-C-B2-D3-C-ACCEPTANCE.md) owns the qualified C-G01–C-G13 credit, evidence identities and limits. Final documentation review is pending. The separately ratified manual-first WORKFLOW text is present at its exact reviewed hash in the working tree. The private D3-C-F review entry records the installation boundary and routes to the policy receipt. Formal installation commit and activation are pending.
+**D3-C — TECHNICALLY ACCEPTED — OWNER APPROVED, 2026-12-03.** Published on `a01` at `23aab7ec4a0e544c753b502bf21431e657931fdf`, including the accepted experimental managed Vulkan product tree `9894533328ad81fb09493943751ee0388dc313bd`. Independent documentation and published-SHA reviews passed. Matching CI run 47035383070 succeeded. The accepted C-G01–C-G13 credit, executable identities and native limits remain in the [D3-C acceptance and publication record](A01-C1-C-B2-D3-C-ACCEPTANCE.md#publication-reconciliation).
 
 **D3-B — TECHNICALLY ACCEPTED — OWNER APPROVED, 2026-11-24.** The accepted GPU-free managed supervisor fixture is included in `4dc65ca8a80d1b0bd29a88b29cb3724b78eaeeaa`. Its [acceptance record](A01-C1-C-B2-D3-B-ACCEPTANCE.md) owns the exact I0/I1 patches, independent 14-gate source review, frozen test identities and limitations. Earlier accepted D3-A/D2 and A00 results retain their own [acceptance records](INDEX.md#acceptance-and-historical-explanation); a later documentation HEAD is not a new tested executable.
 
@@ -17,7 +17,9 @@ contains the independently approved tree
 passed, F01–F04 are closed and matching CI run 46288845229 succeeded.
 See the [activation evidence route](plans/DR-W03-SPECIFICATION.md#candidate-and-activation).
 The workflow applies to new eligible assignments. Prior restrictions and
-specific mission gates remain in force.
+specific mission gates remain in force. The manual-first native regression
+amendment is active locally since 2026-12-03 at 04:23:47 UTC and is
+included in the published D3-C ancestry. [Activation and publication reconciliation](A01-C1-C-B2-D3-C-ACCEPTANCE.md#publication-reconciliation).
 
 **DR-W02-F — OWNER ACCEPTED, 2026-11-29.** The
 [final validation and acceptance closeout](plans/DR-W02-SPECIFICATION.md#dr-w02-f-final-validation-and-acceptance)
@@ -62,13 +64,13 @@ limits.
 
 **DR-W01 — OWNER ACCEPTED, 2026-11-26.** The owner granted acceptance following DR-W01-D-R1 independent assessment PASS, including successful cold-start and incremental-review exercises. Exact accepted C-R1 cumulative patch SHA-256: `a6a6f20ddcc5330fd064e3a9c88741c935d817a2c7ad08c5e20f78fb22b5ea1b`, over `4dc65ca8a80d1b0bd29a88b29cb3724b78eaeeaa` on `dr-w01`. The [final acceptance record](plans/DR-W01-SPECIFICATION.md#12-final-acceptance-and-dr-w01-f-closeout--2026-11-26) owns candidate inventory, review provenance, preservation and limitations. At the DR-W01-F checkpoint, the closeout awaited focused independent review and the live remote check returned no `dr-w01` ref.
 
-**Next development stage: D3-D**, subject to a separate assignment. Phase skipping is assigned to D3-E. The earlier D3-C-I2 checkpoint `197126db36190cfe72f46febfed7ae31c947b8a7` remains a historical preservation anchor.
+**D3-D-RF + D3-D-I — LOCAL IMPLEMENTATION CANDIDATE.** The owner ratified [revision 1.1 and N01](plans/A01-C1-C-B2-D3-D-P-SPECIFICATION.md) on 2026-12-03. RF checkpoint `09bc7d5459015807c3564fb529e93dd0fbd20a48` isolates the presentation methods in the same runtime. Tested implementation commit `1ff1809179a52a1539e19f9d2c4a09e8b8d151c9` adds experimental, opt-in CPU fallback after qualifying supervisor failure. Separate RF equivalence and behavioral review, publication and matching CI, and owner-native acceptance are pending. Phase skipping is assigned to D3-E. The earlier D3-C-I2 checkpoint `197126db36190cfe72f46febfed7ae31c947b8a7` remains a historical preservation anchor.
 
 ## Host and material limitations
 
 The accepted host foundation is Rust/x11rb on Archcraft/Openbox 3.6.1/X11/Picom v13, with later scoped owner observations on Arch Linux/X11/Openbox/Picom. [A00 integrated acceptance](DesktopRoomie-A00-M03.4-integrated-acceptance.md) and [host ADR](DesktopRoomie-A00-M03.4-host-architecture-decision.md) own its qualifications, including explicitly untested display scaling. Other WMs, Wayland, arbitrary/mixed DPI, physical failures and scanout are not established by those records. [ENVIRONMENT](../experiments/desktop-probe/ENVIRONMENT.md) is a dated host snapshot, not a fresh measurement.
 
-D3-C adds owner-accepted experimental managed Vulkan publication. Automatic CPU fallback/restart remain unimplemented, and production transport selection and production empty-SHAPE acceptance remain gated. Headless D2 stress measured 57.7 Hz against 60 Hz. Strict 60 Hz readiness remains unestablished. [D3-C acceptance](A01-C1-C-B2-D3-C-ACCEPTANCE.md), [D2-C evidence](A01-C1-C-B2-D2-C-ACCEPTANCE.md)
+D3-C adds owner-accepted experimental managed Vulkan publication. D3-D’s experimental CPU fallback awaits independent and native acceptance. Automatic Vulkan restart remains outside the scope, and production transport selection and production empty-SHAPE acceptance remain gated. Headless D2 stress measured 57.7 Hz against 60 Hz. Strict 60 Hz readiness remains unestablished. [D3-C acceptance](A01-C1-C-B2-D3-C-ACCEPTANCE.md), [D2-C evidence](A01-C1-C-B2-D2-C-ACCEPTANCE.md)
 
 Retained-monitor identity, finite deadlines assuming a responsive X server, no WM-fighting retries, layer confirmation rather than absolute/fullscreen precedence, original-workspace Show/Bring Top and explicit Here/Recover remain qualified by their [contracts and evidence](INDEX.md#context-and-mission-contracts). The probe is not a complete companion. Brain, integrated private Spine content, runtime memory/services, persistent simulation and cross-device abstractions remain outside this foundation; headless/private renderer experiments do not imply desktop integration. [Implemented ownership and deliberate absences](ARCHITECTURE.md), [accepted obligations](INVARIANTS.md).
 

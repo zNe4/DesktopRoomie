@@ -1,6 +1,16 @@
 # D3-C acceptance — experimental managed Vulkan publication
 
-**Technically accepted by the owner on 2026-12-03.** The accepted product tree is `9894533328ad81fb09493943751ee0388dc313bd` over `a01` baseline `bad4a2ca05e53195aa22fe6c4f4fa9ec61838043`. The earlier I2 checkpoint is historical. Final documentation review is pending. The accepted product tree is unpublished and has no matching CI result.
+**Technically accepted by the owner on 2026-12-03.** The accepted product tree is `9894533328ad81fb09493943751ee0388dc313bd` over `a01` baseline `bad4a2ca05e53195aa22fe6c4f4fa9ec61838043`. The earlier I2 checkpoint is historical. At the original acceptance checkpoint, final documentation review, publication and matching CI were pending. See the [publication reconciliation](#publication-reconciliation).
+
+## Publication reconciliation
+
+The accepted product bytes are included in published `a01` commit `23aab7ec4a0e544c753b502bf21431e657931fdf`, tree `d3943b322e97a2a718c4ed1a06062b0e63bac696`. The live `origin` ref was verified at this SHA on D3-D admission. The published tree and accepted product tree differ only in the five reviewed documentation paths.
+
+The independent D3-C-F documentation review passed (SHA-256 `32acfe42054175c1d5531bf2e3018feb932d48cb23e79f7e409a39bc55c1de05`). The retained independent published-SHA review passed (SHA-256 `46e09c2125c620b60e3f621325e0e885b4a0681541b157eb1cc3a45ab4b0c5c3`) and verified that CI completed successfully on the exact published SHA. Job `144010149053` passed revision recording, formatting, build, Clippy and tests. [Desktop probe CI run 47035383070](https://github.com/zNe4/DesktopRoomie/actions/runs/47035383070)
+
+The manual-first amendment took effect locally on 2026-12-03 at 04:23:47 UTC. Installation commit `d3758539c64f1bdb98f7d6ed825f648dfa4803f8` is the parent of the published D3-C commit. The owner activation receipt binds the installed WORKFLOW to SHA-256 `cbba5cd4612ce64fde24e2dfa409efc5cb63de1cdb3a46ba17e3b34b4e797e7b` and preserves existing mission gates. [Effective WORKFLOW](WORKFLOW.md#effective-authority)
+
+These publication and policy facts leave the accepted executable identities, qualified native evidence and historical findings in this record intact.
 
 ## Decision and evidence identity
 
@@ -61,4 +71,4 @@ Openbox's off-workspace representation permits Iconic and Unmapped after HIDDEN 
 
 The recordings were inspected only for metadata. Phase skipping is an owner observation assigned to D3-E. Skip rate, cause and strict 60 Hz readiness remain unestablished. D3-C establishes experimental publication on the exercised X11/Openbox/Picom host. Production transport selection, production empty-SHAPE safety, physical scanout and automatic CPU fallback/restart remain outside this acceptance.
 
-D3-D is the next development stage and requires a separate assignment. Final documentation review, Git publication and matching CI are separate from this technical acceptance.
+The [D3-D design record](plans/A01-C1-C-B2-D3-D-P-SPECIFICATION.md) identifies the separately ratified successor scope. The [publication reconciliation](#publication-reconciliation) records D3-C documentation review, publication and matching CI separately from native technical acceptance.

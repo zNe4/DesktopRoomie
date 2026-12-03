@@ -28,7 +28,7 @@ Preserve the accepted RF boundaries as review obligations, subject to future exp
 
 - Keep one active owner operation in `ControlWindow.active` and one runtime `LayerController` in `ProbeRuntime`; local/remote adapters borrow authority rather than create parallel state owners.
 - Keep pure codecs and operation evidence separate from native X11 resources. Preserve explicit parent API re-exports when reviewing those boundaries.
-- Keep runtime scheduler ordering and fatal policy coordinated in `lib.rs`. Shared X11 wait/drain helpers do not independently own scheduling, deadline selection or operation progression.
+- Keep the owner event loop, coordination of runtime scheduler ordering, composition of wait interests and deadlines, and fatal finalization in `lib.rs`. Private `runtime_presentation.rs` may contain `ProbeRuntime` presentation eligibility, opportunity management, bounded managed progression and checked publication methods. These methods may apply the existing host-deadline precedence and frame-admission guards using host facts and deadlines supplied by the owner, and implement the existing bounded worker-before-X11-batch progression at the call boundary selected by the owner loop. They operate on the same runtime and introduce no independent scheduler or state owner. Shared X11 wait/drain helpers do not independently own scheduling, deadline selection or operation progression.
 - Preserve test identity, fixture access and meaningful source-sensitive coverage when moving code/tests; do not weaken checks to accommodate a source move.
 - Do not create dependency cycles, parallel state owners, generic utilities dumping grounds or frameworks merely to reduce file size. Further extraction needs a concrete architectural need and separate approval.
 
