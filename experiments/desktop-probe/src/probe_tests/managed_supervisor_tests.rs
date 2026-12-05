@@ -419,6 +419,7 @@ fn final_observation_blocks_fault_but_a_fault_after_commit_keeps_history() {
             assert_eq!(*host.transport.image.borrow(), expected.payload);
             let historical = host.runtime.frames.last_committed();
             assert_ne!(historical, Some(INITIAL));
+            host.set(610);
             command(&mut gate, b'C');
             host.step();
             assert_eq!(host.runtime.frames.last_committed(), historical);
@@ -444,10 +445,11 @@ fn final_observation_blocks_fault_but_a_fault_after_commit_keeps_history() {
             );
             assert_eq!(host.runtime.frames.last_committed().unwrap().sequence, 1);
             host.transport.trace.borrow_mut().clear();
-            host.set(600);
-            host.present_cpu([host.clock.get(); 2]).unwrap();
+            host.present_cpu([host.at(610), host.at(627)]).unwrap();
             assert_eq!(host.runtime.frames.last_committed().unwrap().sequence, 2);
             assert!(host.runtime.body_input_ready());
+            assert_eq!(host.runtime.frame_timing.deadline(), Some(host.at(900)));
+            host.set(627);
         }
         host.shutdown();
     }
@@ -465,6 +467,7 @@ fn fallback_from_both_admission_observations_reaches_the_live_wait_with_only_a_c
         assert!(host.managed().ready().is_some());
         assert_eq!(host.runtime.frame_timing.deadline(), None);
         let body = host.window.window;
+        host.set(450);
 
         let mut gate = Some(gate);
         if !during_validation {
@@ -529,7 +532,8 @@ fn fallback_from_both_admission_observations_reaches_the_live_wait_with_only_a_c
             .runtime
             .frame_tick_ready(due, &host.window, false, Some(due))
             .unwrap());
-        host.present_cpu([due; 2]).unwrap();
+        host.present_cpu([due, host.at(619)]).unwrap();
+        host.set(619);
         assert_eq!(host.window.window, body);
         let committed = host.runtime.frames.require_committed().unwrap();
         assert_eq!(
@@ -647,6 +651,63 @@ fn startup_failure_on_an_acquired_supervisor_waits_for_body_readiness() {
 }
 
 #[test]
+fn readiness_arms_the_next_slot_and_host_loss_prevents_dispatch_at_that_deadline() {
+    let gate = Gate::new();
+    let mut host = Host::spawn(
+        &["managed-script", gate.path.to_str().unwrap()],
+        Duration::from_millis(200),
+    );
+    let mut stream = gate.accept();
+    host.set(540);
+    host.runtime
+        .refresh_frame_eligibility(host.clock.get(), &host.window, false)
+        .unwrap();
+    assert_eq!(host.managed().outcome().phase, Phase::Starting);
+    assert_eq!(host.runtime.frame_timing.deadline(), None);
+    host.until(|managed| managed.can_request());
+    assert_eq!(host.runtime.frame_timing.deadline(), Some(host.at(600)));
+    assert!(!host.turn(None, || Ok(None), || {}).unwrap());
+    host.admit(600);
+    gate_read(&mut stream, b'R');
+    command(&mut stream, b'F');
+    host.set(617);
+    host.step();
+    assert_eq!(
+        host.managed().ready().unwrap().request.active_elapsed(),
+        Duration::from_millis(600)
+    );
+    assert!(host.turn(None, || Ok(None), || {}).unwrap());
+
+    // Lose host readiness before the next eligibility refresh. Wait may see
+    // the previously armed deadline, but it confers no dispatch authority.
+    host.runtime.unavailable(false);
+    let due = host.at(900);
+    assert_eq!(
+        managed_wait_choice(&host.runtime, None, false)
+            .unwrap()
+            .unwrap()
+            .1,
+        Some(due)
+    );
+    host.set(900);
+    for _ in 0..2 {
+        assert!(!host
+            .turn(None, || Ok(None), || panic!("host unavailable"))
+            .unwrap());
+        assert!(host.managed().outstanding().is_none());
+        assert_eq!(host.runtime.frame_timing.deadline(), None);
+        assert_eq!(
+            managed_wait_choice(&host.runtime, None, false)
+                .unwrap()
+                .unwrap()
+                .1,
+            None
+        );
+    }
+    assert_eq!(host.shutdown(), Shutdown::Confirmed);
+}
+
+#[test]
 fn ready_owner_turn_defers_for_lookahead_and_due_host_deadline() {
     let (mut host, mut gate) = Host::scripted();
     host.runtime.cpu_fallback_enabled = true;
@@ -752,7 +813,15 @@ fn deadline_equality_before_consumption_and_during_validation_retires_opportunit
         assert!(!turn(&clock).unwrap());
         assert_eq!(reads.get(), usize::from(during_validation));
         assert!(host.managed().ready().is_none());
-        assert_eq!(host.runtime.frame_timing.deadline(), Some(host.at(800)));
+        let deadline = host.at(600);
+        assert_eq!(host.runtime.frame_timing.deadline(), Some(deadline));
+        assert_eq!(
+            managed_wait_choice(&host.runtime, None, false)
+                .unwrap()
+                .unwrap()
+                .1,
+            Some(deadline)
+        );
         assert_eq!(host.runtime.cpu_fallback, CpuFallback::NotSelected);
         host.confirm_no_mutation();
         host.set(500);
@@ -826,10 +895,11 @@ fn ineligible_host_batches_keep_supervision_live_and_pending_opportunity_retired
     assert!(host.managed().outstanding().is_none());
     assert!(host.managed().ready().is_none());
     assert_eq!(host.runtime.frame_timing.deadline(), None);
+    host.set(740);
     host.runtime
         .refresh_frame_eligibility(host.clock.get(), &host.window, false)
         .unwrap();
-    assert_eq!(host.runtime.frame_timing.deadline(), Some(host.at(1000)));
+    assert_eq!(host.runtime.frame_timing.deadline(), Some(host.at(940)));
     assert_eq!(host.shutdown(), Shutdown::Confirmed);
 }
 
@@ -1213,35 +1283,47 @@ fn expiration_does_not_pause_elapsed_time_or_retry_the_same_opportunity() {
     let (mut host, mut gate) = Host::scripted();
     host.admit(300);
     gate_read(&mut gate, b'R');
-    host.set(700);
+    host.set(1010);
     host.step();
     assert_eq!(host.runtime.frame_timing.deadline(), None);
     command(&mut gate, b'F');
     host.step();
-    assert_eq!(host.runtime.frame_timing.deadline(), Some(host.at(1000)));
+    assert_eq!(host.runtime.frame_timing.deadline(), Some(host.at(1200)));
     assert!(!host.turn(None, || Ok(None), || {}).unwrap());
     assert!(host.managed().outstanding().is_none());
-    host.admit(1000);
+    // Wake after another boundary. Admit only once using actual elapsed time.
+    host.admit(1510);
     gate_read(&mut gate, b'R');
     command(&mut gate, b'F');
     host.step();
     let ready = host.managed().ready().unwrap();
-    assert_eq!(ready.request.active_elapsed(), Duration::from_millis(1000));
+    assert_eq!(ready.request.active_elapsed(), Duration::from_millis(1510));
     assert_eq!(ready.request.active_delta(), Duration::from_millis(300));
     assert_eq!(host.runtime.frame_timing.deadline(), None);
+    host.set(1533);
+    assert!(host.turn(None, || Ok(None), || {}).unwrap());
+    assert_eq!(host.runtime.frame_timing.deadline(), Some(host.at(1800)));
+    assert!(!host
+        .turn(None, || Ok(None), || panic!("no catch-up"))
+        .unwrap());
+    assert!(host.managed().outstanding().is_none());
     assert_eq!(host.shutdown(), Shutdown::Confirmed);
 }
 
 #[test]
 fn transient_refusal_consumes_one_opportunity_and_rearms_one_period() {
     let mut host = Host::with_policy(&["no-render-expected"], Duration::ZERO);
-    host.set(300);
+    host.set(347);
     assert!(!host.turn(None, || Ok(None), || {}).unwrap());
     assert_eq!(host.managed().outstanding(), None);
     assert_eq!(host.managed().outcome().job, None);
     assert_eq!(host.runtime.frame_timing.deadline(), Some(host.at(600)));
     assert!(!host.turn(None, || Ok(None), || {}).unwrap());
     assert_eq!(host.runtime.frame_timing.deadline(), Some(host.at(600)));
+    host.set(600);
+    assert!(!host.turn(None, || Ok(None), || {}).unwrap());
+    assert_eq!(host.managed().outcome().job, None);
+    assert_eq!(host.runtime.frame_timing.deadline(), Some(host.at(900)));
     assert_eq!(host.shutdown(), Shutdown::Confirmed);
 }
 
@@ -1322,9 +1404,9 @@ fn late_correlated_terminal_reconciles_previously_observed_unresolved_work() {
         .runtime
         .frame_tick_ready(host.clock.get(), &host.window, false, None)
         .unwrap());
-    let resumed = host.at(675);
+    let resumed = host.at(625);
     assert_eq!(host.runtime.frame_timing.deadline(), Some(resumed));
-    host.set(675);
+    host.set(625);
     host.present_cpu([resumed; 2]).unwrap();
     assert_eq!(host.managed().outstanding(), Some(identity));
     assert_eq!(host.managed().unresolved(), Some(identity));
@@ -1345,7 +1427,7 @@ fn late_correlated_terminal_reconciles_previously_observed_unresolved_work() {
     assert!(host.managed().ready().is_none());
     assert_eq!(host.runtime.frames.last_committed(), committed);
     assert!(host.runtime.body_input_ready());
-    assert_eq!(host.runtime.frame_timing.deadline(), Some(host.at(975)));
+    assert_eq!(host.runtime.frame_timing.deadline(), Some(host.at(925)));
     assert_eq!(host.shutdown(), Shutdown::Confirmed);
 }
 
@@ -1410,15 +1492,59 @@ fn all_returned_fixture_phases_match_independent_cpu_reference_and_checked_cover
         )
         .unwrap();
     let mut cpu = SyntheticProducer::new();
-    for turn in 1..=5 {
-        host.admit(turn * 300);
+    assert_eq!(
+        cpu.capabilities().frame_period(),
+        Some(Duration::from_millis(300))
+    );
+    let mut previous_elapsed = Duration::ZERO;
+    let mut relative_deadline = 300;
+    let mut previous_relative_slot = 0;
+    let mut relative_skipped = false;
+    for turn in 1..=20 {
+        let boundary = turn * 300;
+        let slip = if turn <= 5 { 0 } else { turn % 3 };
+        let work = [13, 18, 29][(turn % 3) as usize];
+        assert_eq!(
+            host.runtime.frame_timing.deadline(),
+            Some(host.at(boundary))
+        );
+        host.admit(boundary + slip);
         gate_read(&mut gate, b'R');
         command(&mut gate, b'F');
+        host.set(boundary + slip + work);
         host.step();
         let ready = host.managed().ready().unwrap();
+        let elapsed = ready.request.active_elapsed();
+        assert_eq!(elapsed.as_millis() / 300, u128::from(turn));
+        assert_eq!(
+            elapsed - Duration::from_millis(boundary),
+            host.at(boundary + slip) - host.at(boundary)
+        );
+        assert_eq!(
+            ready.request.active_delta(),
+            (elapsed - previous_elapsed).min(Duration::from_millis(300))
+        );
         let reference = cpu.prepare_frame(&ready.request).unwrap();
         assert_eq!(ready.frame.payload, reference.payload);
         assert_eq!(ready.frame.metadata, reference.metadata);
+        if turn <= 5 {
+            for (active_elapsed, expected) in [
+                (elapsed - Duration::from_nanos(1), &prior),
+                (elapsed + Duration::from_nanos(1), &reference),
+            ] {
+                let adjacent = FrameRequest::new(
+                    ready.request.identity(),
+                    ready.request.intent(),
+                    ready.request.extent(),
+                    active_elapsed,
+                    Duration::ZERO,
+                )
+                .unwrap();
+                let frame = cpu.prepare_frame(&adjacent).unwrap();
+                assert_eq!(frame.payload, expected.payload);
+                assert_eq!(frame.metadata, expected.metadata);
+            }
+        }
         let changed = prior.metadata.hit_region() != reference.metadata.hit_region();
         assert!(host.turn(None, || Ok(None), || {}).unwrap());
         let trace: &[Step] = if changed { &CUTOVER } else { &IMAGE_ONLY };
@@ -1428,12 +1554,33 @@ fn all_returned_fixture_phases_match_independent_cpu_reference_and_checked_cover
             host.runtime.frames.require_committed().unwrap().metadata,
             reference.metadata,
         );
+        let next = Some(host.at(boundary + 300));
+        assert_eq!(host.runtime.frame_timing.deadline(), next);
+        assert!(host.managed().can_request());
         assert_eq!(
-            host.runtime.frame_timing.deadline(),
-            Some(host.at((turn + 1) * 300))
+            managed_wait_choice(&host.runtime, None, false)
+                .unwrap()
+                .unwrap()
+                .1,
+            next
         );
+        assert!(!host
+            .turn(None, || Ok(None), || panic!("consumed slot"))
+            .unwrap());
+        assert!(host.managed().outstanding().is_none());
+        assert_eq!(host.runtime.frame_timing.deadline(), next);
         host.transport.trace.borrow_mut().clear();
         prior = reference;
+        previous_elapsed = elapsed;
+
+        // Replay the same work and wake slips using completion-relative rearm.
+        let relative_request = relative_deadline + slip;
+        let relative_slot = relative_request / 300;
+        relative_skipped |= relative_slot > previous_relative_slot + 1;
+        previous_relative_slot = relative_slot;
+        relative_deadline = relative_request + work + 300;
     }
+    assert!(relative_skipped);
+    assert!(previous_relative_slot > 20);
     assert_eq!(host.shutdown(), Shutdown::Confirmed);
 }

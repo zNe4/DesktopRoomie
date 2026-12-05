@@ -155,8 +155,8 @@ impl FrameProducer for BodyProducer {
     }
 }
 
-/// Elapsed active time follows eligibility for every producer. A frame period
-/// also lets an eligible session arm one recurring deadline.
+/// Elapsed active time follows eligibility for every producer. Periodic
+/// opportunities lie on the active-time lattice.
 pub(crate) struct FrameTiming {
     period: Option<Duration>,
     last_observed: Option<Instant>,
@@ -231,13 +231,7 @@ impl FrameTiming {
             self.deadline = None;
         } else if self.deadline.is_none() {
             self.observe(now)?;
-            self.deadline = self
-                .period
-                .map(|period| {
-                    now.checked_add(period)
-                        .ok_or("Frame period exceeds supported monotonic deadline")
-                })
-                .transpose()?;
+            self.deadline = self.next_deadline(now)?;
         }
         Ok(())
     }
@@ -267,12 +261,7 @@ impl FrameTiming {
         self.observe(now)?;
         match (self.active_since, eligible) {
             (None, true) => {
-                if let Some(period) = self.period {
-                    self.deadline = Some(
-                        now.checked_add(period)
-                            .ok_or("Frame period exceeds supported monotonic deadline")?,
-                    );
-                }
+                self.deadline = self.next_deadline(now)?;
                 self.active_since = Some(now);
             }
             (Some(_), false) => {
@@ -303,6 +292,27 @@ impl FrameTiming {
         self.elapsed
             .checked_add(interval)
             .ok_or_else(|| "Frame active elapsed time exhausted".into())
+    }
+
+    fn next_deadline(&self, now: Instant) -> Result<Option<Instant>, HostError> {
+        let Some(period) = self.period else {
+            return Ok(None);
+        };
+        let period = period.as_nanos();
+        let remainder = self
+            .elapsed_at(now)?
+            .as_nanos()
+            .checked_rem(period)
+            .ok_or("Frame period must be positive")?;
+        let remaining = period - remainder;
+        const NANOS_PER_SECOND: u128 = Duration::from_secs(1).as_nanos();
+        let delay = Duration::new(
+            u64::try_from(remaining / NANOS_PER_SECOND)?,
+            u32::try_from(remaining % NANOS_PER_SECOND)?,
+        );
+        Ok(Some(now.checked_add(delay).ok_or(
+            "Frame period exceeds supported monotonic deadline",
+        )?))
     }
 
     fn request_times(
@@ -338,8 +348,7 @@ impl FrameTiming {
         self.observe(now)?;
         self.elapsed = self.elapsed_at(now)?;
         self.last_request_elapsed = request_elapsed;
-        // Rearm from successful presentation, even after an overrun or a
-        // click. A resumed session also starts a full new period.
+        // Fold active time before rearming at the same completion observation.
         self.active_since = None;
         self.deadline = None;
         self.update(now, eligible_after)

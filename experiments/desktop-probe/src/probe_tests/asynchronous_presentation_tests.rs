@@ -209,7 +209,7 @@ fn immediate_fake_completion_uses_shared_image_only_publication_and_timing() {
         f.runtime.frames.require_committed().unwrap().identity,
         job.request().identity()
     );
-    assert_eq!(f.runtime.frame_timing.deadline(), Some(f.at(602)));
+    assert_eq!(f.runtime.frame_timing.deadline(), Some(f.at(600)));
     assert!(f.handoff.take_ready().is_none());
     assert!(f.handoff.outstanding().is_none());
 }
@@ -344,7 +344,7 @@ fn pause_resume_reused_sequence_keeps_original_request_and_rejects_old_job() {
             .unwrap()
             .payload
     );
-    assert_eq!(f.runtime.frame_timing.deadline(), Some(f.at(1712)));
+    assert_eq!(f.runtime.frame_timing.deadline(), Some(f.at(1650)));
 }
 
 #[test]

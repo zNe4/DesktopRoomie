@@ -535,7 +535,7 @@ fn recurring_deadline_caps_delta_and_rearms_after_completion_without_catch_up() 
         true,
     )
     .unwrap();
-    assert_eq!(runtime.frame_timing.deadline(), Some(start + ms(32)));
+    assert_eq!(runtime.frame_timing.deadline(), Some(start + ms(25)));
 
     assert!(runtime
         .frame_tick_ready(start + ms(88), &window, false, None)
@@ -549,8 +549,8 @@ fn recurring_deadline_caps_delta_and_rearms_after_completion_without_catch_up() 
         true,
     )
     .unwrap();
-    assert_eq!(runtime.frame_timing.deadline(), Some(start + ms(120)));
-    for millis in [110, 111, 119] {
+    assert_eq!(runtime.frame_timing.deadline(), Some(start + ms(115)));
+    for millis in [110, 111, 114] {
         assert!(!runtime
             .frame_tick_ready(start + ms(millis), &window, false, None)
             .unwrap());
@@ -574,6 +574,51 @@ fn recurring_deadline_caps_delta_and_rearms_after_completion_without_catch_up() 
             .sequence,
         2
     );
+}
+
+#[test]
+fn sustained_cpu_pacing_preserves_slots_with_variable_work_and_wake_slip() {
+    let start = Instant::now();
+    let (mut presentation, mut runtime) = session(Some(PERIOD), start);
+    let window = crate::tests::test_window();
+    ready(&mut runtime);
+    runtime
+        .refresh_frame_eligibility(start, &window, false)
+        .unwrap();
+    let mut previous_elapsed = Duration::ZERO;
+    for slot in 1..=15 {
+        let boundary = PERIOD * slot;
+        let slip = ms(u64::from(slot % 3));
+        let elapsed = boundary + slip;
+        let wake = start + elapsed;
+        let completion = wake + ms(u64::from(2 + slot % 4));
+        assert_eq!(runtime.frame_timing.deadline(), Some(start + boundary));
+        assert!(runtime
+            .frame_tick_ready(wake, &window, false, None)
+            .unwrap());
+        present(
+            &mut presentation,
+            &mut runtime,
+            FrameKind::Scheduled,
+            wake,
+            completion,
+            true,
+        )
+        .unwrap();
+        let request = presentation.producer.requests[slot as usize];
+        assert_eq!(request.active_elapsed() - boundary, slip);
+        assert_eq!(
+            request.active_delta(),
+            (elapsed - previous_elapsed).min(PERIOD)
+        );
+        assert_eq!(
+            runtime.frame_timing.deadline(),
+            Some(start + boundary + PERIOD)
+        );
+        assert!(!runtime.frame_timing.due(completion));
+        previous_elapsed = elapsed;
+    }
+    assert_eq!(presentation.producer.requests.len(), 16);
 }
 
 #[test]
@@ -601,9 +646,9 @@ fn redraw_uses_zero_delta_and_moves_the_deadline_from_successful_presentation() 
         (redraw.active_elapsed(), redraw.active_delta()),
         (ms(9), Duration::ZERO)
     );
-    assert_eq!(runtime.frame_timing.deadline(), Some(start + ms(23)));
+    assert_eq!(runtime.frame_timing.deadline(), Some(start + ms(20)));
     assert!(!runtime
-        .frame_tick_ready(start + ms(22), &window, false, None)
+        .frame_tick_ready(start + ms(19), &window, false, None)
         .unwrap());
 }
 
@@ -632,20 +677,20 @@ fn hidden_and_input_fenced_time_is_excluded_across_the_same_generation() {
     assert!(!runtime
         .frame_tick_ready(start + ms(110), &window, false, None)
         .unwrap());
-    assert_eq!(runtime.frame_timing.deadline(), Some(start + ms(120)));
+    assert_eq!(runtime.frame_timing.deadline(), Some(start + ms(112)));
     assert_eq!(
         runtime.frames.require_committed().unwrap().identity,
         original
     );
     assert!(runtime
-        .frame_tick_ready(start + ms(120), &window, false, None)
+        .frame_tick_ready(start + ms(112), &window, false, None)
         .unwrap());
     present(
         &mut presentation,
         &mut runtime,
         FrameKind::Scheduled,
-        start + ms(120),
-        start + ms(120),
+        start + ms(112),
+        start + ms(112),
         true,
     )
     .unwrap();
@@ -653,7 +698,7 @@ fn hidden_and_input_fenced_time_is_excluded_across_the_same_generation() {
     assert_eq!(resumed.identity(), original.checked_next().unwrap());
     assert_eq!(
         (resumed.active_elapsed(), resumed.active_delta()),
-        (ms(18), PERIOD)
+        (PERIOD, PERIOD)
     );
     assert_eq!(runtime.input_fence.enabled_after, Some(20));
 }
@@ -846,6 +891,91 @@ fn clock_regression_and_deadline_overflow_stop_scheduling() {
     assert!(error.to_string().contains("monotonic deadline"));
     assert!(timing.stopped);
     assert_eq!(timing.deadline(), None);
+}
+
+#[test]
+fn lattice_arithmetic_is_exact_for_submillisecond_and_large_durations() {
+    let start = Instant::now();
+    let ns = Duration::from_nanos;
+    let mut timing = FrameTiming::new(Some(ns(1_500)));
+    timing.update_eligibility(start, true).unwrap();
+    assert_eq!(timing.deadline(), Some(start + ns(1_500)));
+    let tie = start + ns(1_500);
+    timing.presented(ns(1_500), tie, true).unwrap();
+    assert_eq!(timing.deadline(), Some(tie + ns(1_500)));
+    timing.update_eligibility(tie + ns(125), false).unwrap();
+    let resumed = start + ms(1);
+    timing.update_eligibility(resumed, true).unwrap();
+    assert_eq!(timing.deadline(), Some(resumed + ns(1_375)));
+
+    // This period exceeds u64 nanoseconds, and the remaining delay does too.
+    let period = Duration::new(30_000_000_000, 1_500);
+    let mut timing = FrameTiming::new(Some(period));
+    timing.elapsed = ns(125);
+    timing.update_eligibility(start, true).unwrap();
+    assert_eq!(
+        timing.deadline(),
+        Some(start + Duration::new(30_000_000_000, 1_375))
+    );
+
+    let mut timing = FrameTiming::new(Some(Duration::MAX));
+    timing.elapsed = Duration::MAX - ns(1);
+    timing.update_eligibility(start, true).unwrap();
+    assert_eq!(timing.deadline(), Some(start + ns(1)));
+    let error = timing.update_eligibility(start + ns(2), false).unwrap_err();
+    assert!(error.to_string().contains("active elapsed time exhausted"));
+    assert!(timing.stopped);
+    assert_eq!(timing.deadline(), None);
+}
+
+#[test]
+fn zero_period_fails_closed_before_arming() {
+    let mut timing = FrameTiming::new(Some(Duration::ZERO));
+    let error = timing.update_eligibility(Instant::now(), true).unwrap_err();
+    assert!(error.to_string().contains("period must be positive"));
+    assert!(timing.stopped);
+    assert_eq!(timing.deadline(), None);
+}
+
+#[test]
+fn post_commit_lattice_deadline_overflow_revokes_authority_and_fences() {
+    let start = Instant::now();
+    let (mut presentation, mut runtime) = session(Some(Duration::MAX), start);
+    ready(&mut runtime);
+    let (request, frame) = presentation
+        .prepare_with(
+            FrameKind::Redraw,
+            &runtime.frames,
+            &mut runtime.frame_timing,
+            || start,
+        )
+        .unwrap();
+    let identity = request.identity();
+    let fences = std::cell::Cell::new(0);
+    let error = runtime
+        .publish_prepared_with(
+            request,
+            frame,
+            true,
+            || start,
+            |frames, request, frame, _, _, _| {
+                frames.publish_with(request, frame, |_, _| Ok(()), |_| Ok(()))?;
+                Ok(crate::x11::render::PreparedPublication::Committed(Some(21)))
+            },
+            |runtime| {
+                assert!(runtime.frames.committed().is_none());
+                assert!(runtime.input_fence.blocked);
+                fences.set(fences.get() + 1);
+                Err("secondary fence error".into())
+            },
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("monotonic deadline"));
+    assert_eq!(fences.get(), 1);
+    assert_eq!(runtime.frames.last_committed(), Some(identity));
+    assert!(!runtime.body_input_ready());
+    assert!(runtime.frame_timing.stopped);
+    assert_eq!(runtime.frame_timing.deadline(), None);
 }
 
 #[test]
@@ -1116,10 +1246,10 @@ fn asynchronous_opportunity_consumption_and_rearming_preserve_active_elapsed() {
     timing.update_eligibility(at(151), false).unwrap();
     assert_eq!(timing.deadline(), None);
     timing.update_eligibility(at(900), true).unwrap();
-    assert!(!timing.due(at(909)));
-    assert!(timing.due(at(910)));
+    assert!(!timing.due(at(908)));
+    assert!(timing.due(at(909)));
     assert_eq!(
-        timing.elapsed_at(at(910)).unwrap(),
-        Duration::from_millis(161)
+        timing.elapsed_at(at(909)).unwrap(),
+        Duration::from_millis(160)
     );
 }
