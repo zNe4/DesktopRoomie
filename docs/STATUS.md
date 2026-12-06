@@ -2,6 +2,8 @@
 
 ## Accepted foundation and Git identity
 
+**D3-E-B — TECHNICALLY ACCEPTED — OWNER APPROVED, 2026-12-06.** The published product candidate is `499658d982cad2c1798e7917f3526ab109f44178` on `a01`, tree `1f9a3022abd653b98df25502c29f3a66753e435a`. Matching CI 47578960734, independent implementation review and qualified independent native review passed. Integrity reconciliation satisfied the owner’s acceptance condition. The [D3-E-B acceptance record](A01-C1-C-B2-D3-E-B-ACCEPTANCE.md) gives the qualified scope and [cadence-only supersession](A01-C1-C-B2-D3-E-B-ACCEPTANCE.md#cadence-only-supersession). The documentation successor awaits review and publication authorization.
+
 **D3-D — TECHNICALLY ACCEPTED — OWNER APPROVED, 2026-12-04.** The published executable candidate is `f68d2f9b64af6ae6ba6545af9de5077ff45f5346` on `a01`, tree `eda62c6a919cac727642fc06b8617c831680800d`. Independent implementation review and matching CI run 47172954748 passed. The owner accepted the completed native evidence following independent assessment PASS. The [D3-D acceptance record](A01-C1-C-B2-D3-D-ACCEPTANCE.md) retains the exact evidence, controlled failure and healthy Vulkan dispositions, and qualifications.
 
 **D3-C — TECHNICALLY ACCEPTED — OWNER APPROVED, 2026-12-03.** Published on `a01` at `23aab7ec4a0e544c753b502bf21431e657931fdf`, including the accepted experimental managed Vulkan product tree `9894533328ad81fb09493943751ee0388dc313bd`. Independent documentation and published-SHA reviews passed. Matching CI run 47035383070 succeeded. The accepted C-G01–C-G13 credit, executable identities and native limits remain in the [D3-C acceptance and publication record](A01-C1-C-B2-D3-C-ACCEPTANCE.md#publication-reconciliation).
@@ -66,7 +68,7 @@ limits.
 
 **DR-W01 — OWNER ACCEPTED, 2026-11-26.** The owner granted acceptance following DR-W01-D-R1 independent assessment PASS, including successful cold-start and incremental-review exercises. Exact accepted C-R1 cumulative patch SHA-256: `a6a6f20ddcc5330fd064e3a9c88741c935d817a2c7ad08c5e20f78fb22b5ea1b`, over `4dc65ca8a80d1b0bd29a88b29cb3724b78eaeeaa` on `dr-w01`. The [final acceptance record](plans/DR-W01-SPECIFICATION.md#12-final-acceptance-and-dr-w01-f-closeout--2026-11-26) owns candidate inventory, review provenance, preservation and limitations. At the DR-W01-F checkpoint, the closeout awaited focused independent review and the live remote check returned no `dr-w01` ref.
 
-**D3-E — NEXT SEPARATELY ASSIGNED ENGINEERING MISSION.** Phase skipping remains unresolved. The [D3-E gate](plans/A01-C1-C-B2-D3-P-SPECIFICATION.md#d3-e--managed-pacing-and-transport-evaluation) requires reviewed performance evidence. The earlier D3-C-I2 checkpoint `197126db36190cfe72f46febfed7ae31c947b8a7` remains a historical preservation anchor.
+**D3-E — BROADER ENGINEERING PENDING.** D3-E-B is complete within its [accepted pacing scope](A01-C1-C-B2-D3-E-B-ACCEPTANCE.md). E-F03-A and E-F03-B remain separate open startup findings. The [broader D3-E gate](plans/A01-C1-C-B2-D3-P-SPECIFICATION.md#d3-e--managed-pacing-and-transport-evaluation) requires reviewed performance evidence under a separate assignment. The earlier D3-C-I2 checkpoint `197126db36190cfe72f46febfed7ae31c947b8a7` remains a historical preservation anchor.
 
 ## Host and material limitations
 

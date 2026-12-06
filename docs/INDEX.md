@@ -55,6 +55,7 @@ Source inspection: [implemented modules](../experiments/desktop-probe/src/). Hos
 - A01-C1-C-B2-D3-C: [experimental managed Vulkan acceptance](A01-C1-C-B2-D3-C-ACCEPTANCE.md).
 - [Ratified D3-D specification and N01](plans/A01-C1-C-B2-D3-D-P-SPECIFICATION.md) for structural preparation, failure containment and qualified CPU fallback.
 - A01-C1-C-B2-D3-D: [qualified CPU fallback acceptance](A01-C1-C-B2-D3-D-ACCEPTANCE.md).
+- A01-C1-C-B2-D3-E-B: [shared periodic pacing acceptance](A01-C1-C-B2-D3-E-B-ACCEPTANCE.md) and the [cadence-only supersession of D3-P, D3-D-P and D3-B-P](A01-C1-C-B2-D3-E-B-ACCEPTANCE.md#cadence-only-supersession).
 - A01-C1-B-B4: [B4 acceptance record](A01-C1-B-B4-ACCEPTANCE.md).
 - [A00-M03.4 integrated A00 acceptance](DesktopRoomie-A00-M03.4-integrated-acceptance.md).
 - [A00-M03.4 host architecture decision](DesktopRoomie-A00-M03.4-host-architecture-decision.md).
