@@ -48,7 +48,7 @@ impl CallerOutcome {
                 if response.detail.progress.placement_deferred {
                     format!("{action} on another workspace; original workspace/layer preserved; placement deferred, input unavailable; not necessarily visible here")
                 } else {
-                    format!("{action} here; original workspace/layer preserved; placement verified, input ready")
+                    format!("{action} here; original workspace/layer preserved; placement verified, input coverage verified")
                 }
             }
             Self::Terminal(response)
@@ -104,7 +104,7 @@ fn recover_diagnostic(response: &TerminalResponse) -> String {
                 (false, true) => "; restoration confirmed earlier",
                 (false, false) => "",
             };
-            format!("same existing body confirmed on caller's frozen workspace, not minimized and Above; placement verified, input ready{transitions}")
+            format!("same existing body confirmed on caller's frozen workspace, not minimized and Above; placement verified, input coverage verified{transitions}")
         }
         Status::Partial => {
             let transitions = match (history.relocation_confirmed, history.restoration_confirmed) {
@@ -141,7 +141,7 @@ fn here_terminal_diagnostic(response: &TerminalResponse, reason: &str) -> String
     let d = response.detail;
     match response.status {
         Status::Success if d.progress.placement_deferred => "existing body confirmed on caller's frozen workspace while remaining genuinely minimized; layer preserved; placement/input deferred".into(),
-        Status::Success => format!("existing body {} on caller's frozen workspace; layer and minimization semantics preserved; placement verified, input ready",
+        Status::Success => format!("existing body {} on caller's frozen workspace; layer and minimization semantics preserved; placement verified, input coverage verified",
             if d.placement.history.relocation_confirmed { "relocated and confirmed" } else { "confirmed" }),
         Status::Partial => format!("partial — actual relocation was confirmed earlier, but the complete final Bring Here postcondition was not retained; {reason}"),
         Status::Failed => format!("failed — complete Bring Here was not confirmed; no accepted relocation history; {reason}{}",
@@ -175,9 +175,9 @@ fn bring_top_diagnostic(response: &TerminalResponse) -> String {
     };
     match response.status {
         Status::Success if !d.progress.host_mutation_dispatched => format!("already not minimized + Above {location}; original workspace preserved; no restoration/layer request needed{}",
-            if d.progress.placement_deferred { "; placement deferred, input unavailable" } else { "" }),
+            if d.progress.placement_deferred { "; placement deferred, input unavailable" } else { "; input coverage verified" }),
         Status::Success => format!("not minimized + Above confirmed {location}; original workspace preserved{}",
-            if d.progress.placement_deferred { "; placement deferred, input unavailable" } else { "" }),
+            if d.progress.placement_deferred { "; placement deferred, input unavailable" } else { "; input coverage verified" }),
         Status::Partial if !d.progress.not_minimized_confirmed => format!("partial — restoration was confirmed earlier; current state is unverified or no longer not minimized ({:?}); {reason}; current effective layer: {state}", d.visibility),
         Status::Partial if d.reason == Reason::LayoutChanged => format!("partial — restoration was confirmed earlier; workspace/layout preservation failed; current body {location}; current effective layer: {state}"),
         Status::Partial if d.progress.above_confirmed => format!("partial — restoration was confirmed; Above is currently confirmed {location}, but the operation failed; {reason}"),

@@ -76,6 +76,26 @@ impl ManagedProbeWindow {
         initial_origin: Point,
         initial_extent: ClientExtent,
     ) -> Result<(Self, u64), Box<dyn std::error::Error>> {
+        let body = Self::create_unmapped(conn, root, visual_id, initial_origin, initial_extent)?;
+        match body.map(conn) {
+            Ok(sequence) => Ok((body, sequence)),
+            Err(error) => {
+                eprintln!("[ERROR] Window mapping failed: {error}");
+                if let Err(cleanup) = body.destroy(conn) {
+                    eprintln!("[ERROR] Partial window initialization cleanup: {cleanup}");
+                }
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) fn create_unmapped(
+        conn: &impl Connection,
+        root: Window,
+        visual_id: Visualid,
+        initial_origin: Point,
+        initial_extent: ClientExtent,
+    ) -> Result<Self, crate::HostError> {
         let wire_x =
             i16::try_from(initial_origin.x).map_err(|_| "Unsupported X11 startup x coordinate")?;
         let wire_y =
@@ -150,7 +170,7 @@ impl ManagedProbeWindow {
             #[cfg(test)]
             height,
         };
-        let initialization: Result<(u32, u32, u64), Box<dyn std::error::Error>> = (|| {
+        let initialization: Result<(u32, u32), Box<dyn std::error::Error>> = (|| {
             // Set WM_NORMAL_HINTS (UserSpecified position and size) to direct Openbox placement
             let mut size_hints = x11rb::properties::WmSizeHints::new();
             size_hints.position = Some((
@@ -247,23 +267,14 @@ impl ManagedProbeWindow {
             // 8. Keep the mapped body noninteractive until presentation and placement are verified.
             empty_body_input_shape(conn, window)?;
 
-            // 9. Map window to screen
-            let map = conn.map_window(window)?;
-            let map_sequence = map.sequence_number();
-            map.check()?;
-            conn.flush()?;
-
-            Ok((wm_delete_window, wm_protocols, map_sequence))
+            Ok((wm_delete_window, wm_protocols))
         })();
         match initialization {
-            Ok((wm_delete_window, wm_protocols, map_sequence)) => Ok((
-                Self {
-                    wm_delete_window,
-                    wm_protocols,
-                    ..probe
-                },
-                map_sequence,
-            )),
+            Ok((wm_delete_window, wm_protocols)) => Ok(Self {
+                wm_delete_window,
+                wm_protocols,
+                ..probe
+            }),
             Err(error) => {
                 eprintln!("[ERROR] Window initialization failed: {error}");
                 if let Err(cleanup) = probe.destroy(conn) {
@@ -272,6 +283,14 @@ impl ManagedProbeWindow {
                 Err(error)
             }
         }
+    }
+
+    pub(crate) fn map(&self, conn: &impl Connection) -> Result<u64, crate::HostError> {
+        let map = conn.map_window(self.window)?;
+        let sequence = map.sequence_number();
+        map.check()?;
+        conn.flush()?;
+        Ok(sequence)
     }
 
     pub fn x(&self) -> i32 {

@@ -3424,7 +3424,7 @@ fn public_placement_roundtrip_uses_actual_cli_caller_admission_owner_and_correla
                             "same existing body",
                             "frozen workspace",
                             "not minimized and Above",
-                            "placement verified, input ready",
+                            "placement verified, input coverage verified",
                         ] {
                             assert!(text.contains(meaning), "{text}");
                         }
@@ -3539,7 +3539,7 @@ fn public_recover_failures_preserve_history_and_terminal_correlation() {
             }),
             "{text}"
         );
-        assert!(!text.contains("input ready"));
+        assert!(!text.contains("input coverage verified"));
         if fault == PublicFault::NativeDispatch {
             assert!(reply.detail.progress.host_mutation_dispatched);
             assert!(text.contains("may have reached the WM and later state may still change"));
@@ -3959,7 +3959,7 @@ fn recover_diagnostics_distinguish_every_history_partition_and_reason_at_the_act
                 text.contains(&format!("({:?})", response.detail.stage)),
                 "{text}"
             );
-            assert!(!text.contains("input ready"));
+            assert!(!text.contains("input coverage verified"));
             assert_eq!(
                 outcome.exit_code() as i32,
                 if fault == PublicFault::Layout { 7 } else { 9 }

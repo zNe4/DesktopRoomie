@@ -148,10 +148,8 @@ fn native_and_fixture_entries_share_owner_and_preserve_checked_startup_order() {
     assert!(native.contains("run_managed_owner_observed(fixture, duration, &mut evidence, false)"));
     let owner = &source
         [source.find("fn run_owner(").unwrap()..source.find("/// Only a confirmed owner").unwrap()];
-    assert!(
-        owner.find("owner_presentation_startup_with(").unwrap()
-            < owner.find("ManagedSupervisor::spawn(").unwrap()
-    );
+    assert!(owner.contains("owner_presentation_startup_with("));
+    assert!(owner.contains("|owner, presentation| start(owner, Some(presentation), None)"));
     assert!(owner.find("ManagedSupervisor::spawn(").unwrap() < owner.find("start_body(").unwrap());
     let body = &source
         [source.find("fn start_body(").unwrap()..source.find("fn finish_probe_with").unwrap()];

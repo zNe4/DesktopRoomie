@@ -1710,7 +1710,7 @@ fn public_admission_dispatch_and_completion_preserve_each_layer_and_minimization
                     assert_eq!(host.count("shape"), 0);
                     assert_eq!(host.count("geometry"), 0);
                 } else {
-                    assert!(diagnostic.contains("placement verified, input ready"));
+                    assert!(diagnostic.contains("placement verified, input coverage verified"));
                     assert_eq!(diagnostic.contains("relocated"), remote);
                     assert_eq!(host.count("shape"), usize::from(remote));
                 }

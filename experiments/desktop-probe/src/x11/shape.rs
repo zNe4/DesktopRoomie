@@ -13,6 +13,41 @@ pub fn restore_body_input_shape(
     restore_body_input_shape_with(window, region, |request| request.send(conn))
 }
 
+pub(crate) fn restore_direct_input_shape(
+    conn: &impl Connection,
+    window: Window,
+    region: &HitRegion,
+) -> Result<u64, crate::HostError> {
+    let rectangles = band_rectangles(input_rectangles(region)?);
+    validate_input_request_size(&rectangles, conn.maximum_request_bytes())?;
+    set_body_input_rectangles(conn, window, rectangles)
+}
+
+/// Merge consecutive rows with identical horizontal spans without inserting
+/// coverage across transparent gaps.
+fn band_rectangles(rows: Vec<Rectangle>) -> Vec<Rectangle> {
+    let mut bands: Vec<Rectangle> = Vec::new();
+    let mut previous = 0..0;
+    for row in rows.chunk_by(|a, b| a.y == b.y) {
+        let last = &mut bands[previous.clone()];
+        if last.len() == row.len()
+            && last.iter().zip(row).all(|(a, b)| {
+                i32::from(a.y) + i32::from(a.height) == i32::from(b.y)
+                    && a.x == b.x
+                    && a.width == b.width
+            })
+        {
+            for rectangle in last {
+                rectangle.height += 1;
+            }
+        } else {
+            previous = bands.len()..bands.len() + row.len();
+            bands.extend_from_slice(row);
+        }
+    }
+    bands
+}
+
 fn restore_body_input_shape_with(
     window: Window,
     region: &HitRegion,

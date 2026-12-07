@@ -371,6 +371,10 @@ impl ControlWindow {
         )
     }
 
+    pub(crate) fn is_starting(&self) -> bool {
+        self.descriptor.lifecycle == Lifecycle::Starting
+    }
+
     pub fn publish_ready(&mut self, conn: &impl Connection) -> Result<()> {
         self.publish(
             conn,

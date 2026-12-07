@@ -942,9 +942,19 @@ fn native_loop_routes_expose_and_buffered_events_before_frame_wait() {
         .split_once("Event::ClientMessage(ev) if wm_delete_event")
         .unwrap()
         .0;
-    assert!(expose.contains("renderer.paint(conn, window.window, &runtime.frames)"));
-    assert!(expose.contains("runtime.invalidate_frame_and_fence(conn, window);"));
+    assert!(expose.contains("repaint_body(runtime, renderer, conn, window)?"));
     assert!(!expose.contains("present_frame("));
+    assert!(!expose.contains("presenter."));
+    let repaint = source
+        .split_once("fn repaint_body(")
+        .unwrap()
+        .1
+        .split_once("fn restore_body_region(")
+        .unwrap()
+        .0;
+    assert!(repaint.contains(".paint(conn, window.window, &runtime.frames)"));
+    assert!(repaint.contains("runtime.invalidate_frame_and_fence(conn, window);"));
+    assert!(repaint.contains("direct.request_redraw(Instant::now())"));
 
     let lookahead = probe.split_once("// Look one event ahead").unwrap().1;
     let (edge, rest) = lookahead
@@ -973,6 +983,28 @@ fn native_loop_routes_expose_and_buffered_events_before_frame_wait() {
     assert!(cpu.contains("managed_wait_choice(runtime, host_deadline, buffered_event.is_some())"));
     assert!(cpu.contains("wait_managed(Some(conn), &interest, deadline)?"));
     assert!(cpu.contains(".chain(remote_deadline(owner))"));
+    let direct = cpu
+        .split_once("if let Some((target, presenter))")
+        .unwrap()
+        .1;
+    let direct_present = direct.split_once("presenter.present()").unwrap();
+    assert!(direct_present.0.contains("now >= deadline"));
+    assert!(direct_present
+        .0
+        .contains("runtime.direct_service_at(window, owner.active().is_some())"));
+    assert!(
+        direct_present
+            .0
+            .rfind("conn.poll_for_event_with_sequence()?")
+            .unwrap()
+            < direct_present
+                .0
+                .rfind("direct_startup_deadline.is_some_and")
+                .unwrap()
+    );
+    assert!(direct_present
+        .1
+        .contains("buffered_event = conn.poll_for_event_with_sequence()?;"));
     let scheduled = after_present.split_once("FrameKind::Scheduled").unwrap().1;
     assert!(scheduled.contains("conn.poll_for_event_with_sequence()?"));
     assert!(scheduled.contains("buffered_event = Some(event);\n                continue;"));

@@ -3,6 +3,7 @@
 mod body_presentation;
 mod cli;
 mod control;
+pub mod direct;
 mod geometry;
 mod interaction;
 mod layer;
@@ -158,6 +159,7 @@ pub fn run_cli(args: impl IntoIterator<Item = impl AsRef<str>>) {
         delay_secs,
         duration_secs,
         synthetic_animation,
+        None,
         #[cfg(feature = "managed-supervisor-fixture")]
         None,
     );
@@ -291,6 +293,7 @@ fn run_managed_owner_observed(
         None,
         duration_secs,
         true,
+        None,
         Some((fixture, &mut retired)),
     );
     let host = if exit == control::ExitCode::Success {
@@ -349,6 +352,7 @@ fn finish_managed_owner_with(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_owner(
     conn: &x11rb::rust_connection::RustConnection,
     screen: &x11rb::protocol::xproto::Screen,
@@ -356,13 +360,14 @@ fn run_owner(
     delay_secs: Option<u64>,
     duration_secs: Option<u64>,
     synthetic_animation: bool,
+    mut direct: Option<direct::Launch<'_>>,
     #[cfg(feature = "managed-supervisor-fixture")] fixture: Option<(
         Fixture<'_>,
         &mut ManagedRetirement,
     )>,
 ) -> control::ExitCode {
     #[cfg(feature = "managed-supervisor-fixture")]
-    let (fixture, mut retired) = fixture.unzip();
+    let (mut fixture, mut retired) = fixture.unzip();
     let mut owner = match ControlWindow::create(conn, screen, screen_num) {
         Ok(owner) => owner,
         Err(error) => {
@@ -377,54 +382,69 @@ fn run_owner(
     let mut body = None;
     let mut renderer = None;
     let mut runtime = None;
-    let startup = owner_presentation_startup_with(
-        &mut owner,
-        |owner| owner.acquire(conn),
-        |owner| {
-            if let Some(delay) = delay_secs {
-                println!("[Startup Delay] Waiting {delay} second(s) before creating and mapping probe window...");
-                owner.delay(conn, delay)?;
-            }
-            owner.verify_startup_ownership(conn)
-        },
-        || {
-            Ok(if synthetic_animation {
-                BodyProducer::Synthetic(SyntheticProducer::new())
-            } else {
-                BodyProducer::Procedural(ProceduralProducer::new(Palette::default()))
-            })
-        },
-        |owner, mut presentation| {
-            let runtime = runtime.insert(ProbeRuntime::with_presentation(
-                presentation.initial_extent(),
-                presentation.timing(),
-            ));
-            // Resolve the negotiated limit once, before candidate preflight.
-            runtime.animated_shape_limit =
-                synthetic_animation.then(|| conn.maximum_request_bytes());
-            #[cfg(feature = "managed-supervisor-fixture")]
-            if let Some(fixture) = fixture {
-                let mut managed = ManagedSupervisor::spawn(fixture, Instant::now())?;
-                runtime.cpu_fallback_enabled = retired
-                    .as_ref()
-                    .is_some_and(|retired| retired.cpu_fallback_enabled);
-                managed.evidence = retired
-                    .as_deref_mut()
-                    .and_then(|retired| retired.evidence.take());
-                runtime.managed = Some(managed);
-            }
-            start_body(
-                conn,
-                screen,
-                duration_secs,
-                owner,
-                &mut body,
-                &mut renderer,
-                runtime,
-                &mut presentation,
-            )
-        },
-    );
+    let verify = |owner: &mut ControlWindow| {
+        if let Some(delay) = delay_secs {
+            println!("[Startup Delay] Waiting {delay} second(s) before creating and mapping probe window...");
+            owner.delay(conn, delay)?;
+        }
+        owner.verify_startup_ownership(conn)
+    };
+    let mut start = |owner: &mut ControlWindow,
+                     mut presentation: Option<BodyPresentation<BodyProducer>>,
+                     direct: Option<&mut direct::Launch<'_>>| {
+        let (extent, timing) = match (&presentation, &direct) {
+            (Some(presentation), None) => (presentation.initial_extent(), presentation.timing()),
+            (None, Some(direct)) => (direct.extent, FrameTiming::new(None)),
+            _ => unreachable!("one body source per owner"),
+        };
+        let runtime = runtime.insert(ProbeRuntime::with_presentation(extent, timing));
+        runtime.animated_shape_limit = synthetic_animation.then(|| conn.maximum_request_bytes());
+        #[cfg(feature = "managed-supervisor-fixture")]
+        if let Some(fixture) = fixture.take() {
+            let mut managed = ManagedSupervisor::spawn(fixture, Instant::now())?;
+            runtime.cpu_fallback_enabled = retired
+                .as_ref()
+                .is_some_and(|retired| retired.cpu_fallback_enabled);
+            managed.evidence = retired
+                .as_deref_mut()
+                .and_then(|retired| retired.evidence.take());
+            runtime.managed = Some(managed);
+        }
+        start_body(
+            conn,
+            screen,
+            screen_num,
+            duration_secs,
+            owner,
+            &mut body,
+            &mut renderer,
+            runtime,
+            presentation.as_mut(),
+            direct,
+        )
+    };
+    let startup = if let Some(direct) = &mut direct {
+        owner_startup_with(
+            &mut owner,
+            |owner| owner.acquire(conn),
+            verify,
+            |owner| start(owner, None, Some(direct)),
+        )
+    } else {
+        owner_presentation_startup_with(
+            &mut owner,
+            |owner| owner.acquire(conn),
+            verify,
+            || {
+                Ok(if synthetic_animation {
+                    BodyProducer::Synthetic(SyntheticProducer::new())
+                } else {
+                    BodyProducer::Procedural(ProceduralProducer::new(Palette::default()))
+                })
+            },
+            |owner, presentation| start(owner, Some(presentation), None),
+        )
+    };
     let duplicate = matches!(startup, Ok(Acquisition::Duplicate));
     if duplicate {
         eprintln!(
@@ -465,11 +485,20 @@ fn run_owner(
                 runtime.frame_timing.stop();
                 abort_layer(&mut runtime.layers, "shutdown");
                 runtime.correction = None;
-                let cancellation = body
-                    .as_mut()
-                    .map_or(Ok(()), |body| runtime.cancel(conn, body, "shutdown"));
+                let cancellation = body.as_mut().map_or(Ok(()), |body| {
+                    if direct.is_some() && runtime.body != BodyAvailability::Destroyed {
+                        runtime.fence_visibility_input(conn, body)
+                    } else {
+                        runtime.cancel(conn, body, "shutdown")
+                    }
+                });
                 x11::resource::cleanup_all([
                     Box::new(|| cancellation),
+                    Box::new(|| {
+                        direct.as_mut().map_or(Ok(()), |direct| {
+                            direct::call("shutdown", || direct.presenter.shutdown())
+                        })
+                    }),
                     Box::new(|| {
                         renderer
                             .as_ref()
@@ -562,12 +591,14 @@ fn owner_cleanup_with<T>(
 fn start_body(
     conn: &x11rb::rust_connection::RustConnection,
     screen: &x11rb::protocol::xproto::Screen,
+    screen_num: usize,
     duration_secs: Option<u64>,
     owner: &mut ControlWindow,
     body_resource: &mut Option<ManagedProbeWindow>,
     renderer_resource: &mut Option<Renderer>,
     runtime: &mut ProbeRuntime,
-    presentation: &mut BodyPresentation<BodyProducer>,
+    mut presentation: Option<&mut BodyPresentation<BodyProducer>>,
+    direct: Option<&mut direct::Launch<'_>>,
 ) -> Result<(), HostError> {
     let atoms = x11::monitors::LayoutAtoms::subscribe(conn, screen.root)?;
     let layout = query_desktop_layout(conn, screen.root, &atoms, None)?;
@@ -628,15 +659,26 @@ fn start_body(
     }
 
     // Save each successful resource immediately so all later failures reach ordered cleanup.
-    let (body, map_sequence) = ManagedProbeWindow::create(
-        conn,
-        screen.root,
-        alpha_vis.visual_id,
-        requested_origin,
-        extent,
-    )?;
-    *body_resource = Some(body);
-    runtime.arm_map_input_sync(map_sequence);
+    if direct.is_some() {
+        direct::validate_extent(extent)?;
+        *body_resource = Some(ManagedProbeWindow::create_unmapped(
+            conn,
+            screen.root,
+            alpha_vis.visual_id,
+            requested_origin,
+            extent,
+        )?);
+    } else {
+        let (body, map_sequence) = ManagedProbeWindow::create(
+            conn,
+            screen.root,
+            alpha_vis.visual_id,
+            requested_origin,
+            extent,
+        )?;
+        *body_resource = Some(body);
+        runtime.arm_map_input_sync(map_sequence);
+    }
     let probe_window = body_resource.as_mut().unwrap();
     owner.publish_body(conn, probe_window.window)?;
 
@@ -654,16 +696,19 @@ fn start_body(
     println!("  Input shape: empty until presentation and placement are verified");
     println!("  Awaiting MapNotify confirmation from window manager...");
 
-    *renderer_resource = Some(Renderer::new(conn, probe_window.window, extent)?);
-    let renderer = renderer_resource.as_ref().unwrap();
-    runtime.present_frame(
-        conn,
-        probe_window,
-        renderer,
-        presentation,
-        FrameKind::Initial,
-        false,
-    )?;
+    if direct.is_some() {
+        runtime.direct = Some(direct::StaticBody::new(extent, Instant::now()));
+    } else {
+        let renderer = renderer_resource.insert(Renderer::new(conn, probe_window.window, extent)?);
+        runtime.present_frame(
+            conn,
+            probe_window,
+            renderer,
+            presentation.as_deref_mut().expect("CPU body presentation"),
+            FrameKind::Initial,
+            false,
+        )?;
+    }
 
     #[cfg(feature = "managed-supervisor-fixture")]
     if let Some(managed) = &mut runtime.managed {
@@ -673,6 +718,8 @@ fn start_body(
     println!("\n[Running Probe]");
     if let Some(sec) = duration_secs {
         println!("  Probe running for {} seconds (or until closed)...", sec);
+    } else if direct.is_some() {
+        println!("  Fixed direct pose. Left drag moves the body; right-click opens Above/Normal/Below/Dismiss/Quit.");
     } else if runtime.animated_shape_limit.is_some() {
         println!("  Experimental CPU animation. Left drag moves the body; right-click opens Above/Normal/Below/Dismiss/Quit.");
     } else {
@@ -688,9 +735,23 @@ fn start_body(
         &atoms,
         selected_monitor,
         probe_window,
-        renderer,
+        renderer_resource.as_ref(),
         runtime,
         presentation,
+        direct.map(|launch| {
+            (
+                direct::NativeTarget {
+                    display: launch.display,
+                    screen: screen_num,
+                    root: screen.root,
+                    window: probe_window.window,
+                    depth: 32,
+                    visual: alpha_vis.visual_id,
+                    extent,
+                },
+                &mut *launch.presenter as &mut dyn direct::Presenter,
+            )
+        }),
         owner,
         valid_bounds,
         layout.usable_area,
@@ -900,6 +961,7 @@ struct InputPlacement {
 
 struct ProbeRuntime {
     frames: FrameGeometry,
+    direct: Option<direct::StaticBody>,
     frame_timing: FrameTiming,
     animated_shape_limit: Option<usize>,
     interaction: InteractionManager,
@@ -1049,6 +1111,7 @@ impl ProbeRuntime {
     fn with_presentation(extent: ClientExtent, frame_timing: FrameTiming) -> Self {
         Self {
             frames: FrameGeometry::new(extent),
+            direct: None,
             frame_timing,
             animated_shape_limit: None,
             interaction: InteractionManager::new(),
@@ -1125,7 +1188,7 @@ impl ProbeRuntime {
             return Ok(());
         }
         self.synchronize_map_input_with(event, window.window, sequence, |runtime| {
-            restore(runtime.frames.require_committed()?.metadata.hit_region())
+            restore(runtime.require_body_region()?)
         })
     }
 
@@ -1212,8 +1275,9 @@ impl ProbeRuntime {
         snapshot: &x11::visibility::VisibilitySnapshot,
         placement: &InputPlacement,
     ) -> Result<(), HostError> {
+        let direct = self.direct.is_some();
         self.restore_visibility_input_with(window, snapshot.evidence, placement, |region| {
-            x11::shape::restore_body_input_shape(conn, window.window, region)
+            restore_body_region(conn, window.window, region, direct)
         })
     }
 
@@ -1225,13 +1289,13 @@ impl ProbeRuntime {
         placement: &InputPlacement,
         restore: impl FnOnce(&HitRegion) -> Result<u64, HostError>,
     ) -> Result<(), HostError> {
-        let metadata = &self.frames.require_committed()?.metadata;
+        let extent = self.require_body_region()?.extent();
         if !self.visibility_dispatch_eligible()
             || self.body != BodyAvailability::Ready
             || control::classify(evidence).visibility != control::Visibility::NotMinimizedHere
             || placement.selected_monitor == 0
             || placement.selected_monitor != placement.observed_monitor
-            || placement.geometry.size() != metadata.extent().size()
+            || placement.geometry.size() != extent.size()
             || placement.geometry.origin() != window.confirmed_origin()
             || !placement.bounds.contains(placement.geometry.origin())
             || !window.in_flight_moves.is_empty()
@@ -1241,11 +1305,14 @@ impl ProbeRuntime {
         // A failed check can mean the server applied the shape: retain logical
         // blocking and invalidate empty-fence proof until explicitly fenced again.
         self.input_fence.empty_confirmed = false;
-        let sequence = restore(metadata.hit_region())?;
+        let sequence = restore(self.require_body_region()?)?;
         self.input_fence.enabled_after = Some(sequence);
         self.pending_map_input = None; // checked restoration supplies the post-map input region
         self.input_fence.blocked = false;
         self.input_fence.automatic_correction_blocked = false;
+        if let Some(direct) = self.direct.as_mut() {
+            direct.request_redraw(Instant::now());
+        }
         Ok(())
     }
 
@@ -1416,6 +1483,9 @@ impl ProbeRuntime {
         self.body = if destroyed {
             self.frame_timing.stop();
             self.frames.invalidate();
+            if let Some(direct) = &mut self.direct {
+                direct.invalidate();
+            }
             self.pending_map_input = None;
             self.input_fence.blocked = true;
             BodyAvailability::Destroyed
@@ -1438,18 +1508,63 @@ impl ProbeRuntime {
         Ok(())
     }
     fn committed_size(&self) -> Result<Size, HostError> {
-        Ok(self.frames.require_committed()?.metadata.extent().size())
+        self.direct.as_ref().map_or_else(
+            || Ok(self.frames.require_committed()?.metadata.extent().size()),
+            |direct| Ok(direct.extent.size()),
+        )
+    }
+
+    fn body_region(&self) -> Option<&HitRegion> {
+        match &self.direct {
+            Some(direct) => direct.region.as_ref(),
+            None => self
+                .frames
+                .committed()
+                .map(|frame| frame.metadata.hit_region()),
+        }
+    }
+
+    fn require_body_region(&self) -> Result<&HitRegion, HostError> {
+        self.body_region()
+            .ok_or_else(|| "Body has no valid coverage".into())
+    }
+
+    fn direct_startup_ready(&self, window: &ManagedProbeWindow) -> bool {
+        self.direct.as_ref().is_some_and(|direct| direct.presented)
+            && self.body_input_ready()
+            && self.input_obligations_settled()
+            && self.layers.pending().is_none()
+            && window.in_flight_moves.is_empty()
+    }
+
+    fn direct_service_at(&self, window: &ManagedProbeWindow, owner_busy: bool) -> Option<Instant> {
+        let direct = self.direct.as_ref()?;
+        if owner_busy
+            || self.layers.pending().is_some()
+            || !self.input_obligations_settled()
+            || !window.in_flight_moves.is_empty()
+        {
+            return None;
+        }
+        if (direct.sample_deadline.is_some() && self.body == BodyAvailability::AwaitingMap)
+            || self.body_input_ready()
+        {
+            direct.service_at
+        } else {
+            None
+        }
     }
 
     fn body_input_ready(&self) -> bool {
         !self.input_fence.blocked
             && self.body == BodyAvailability::Ready
             && self.input_fence.enabled_after.is_some()
-            && self.frames.committed().is_some()
+            && self.body_region().is_some()
     }
 
     fn accepts_input(&self) -> bool {
         self.body_input_ready()
+            && self.direct.as_ref().is_none_or(|direct| direct.presented)
             && self.menu.is_none()
             && !matches!(self.pointer.owner(), Some(CaptureOwner::Menu { .. }))
     }
@@ -1457,9 +1572,8 @@ impl ProbeRuntime {
     fn body_hit(&self, point: Point) -> bool {
         self.accepts_input()
             && self
-                .frames
-                .committed()
-                .is_some_and(|frame| frame.metadata.hit_region().contains(point))
+                .body_region()
+                .is_some_and(|region| region.contains(point))
     }
 
     fn rejects_body_event(&self, event: &Event, body: u32, sequence: u64) -> bool {
@@ -1540,6 +1654,9 @@ impl ProbeRuntime {
         fence: impl FnOnce(&mut Self) -> Result<(), HostError>,
     ) {
         self.frames.invalidate();
+        if let Some(direct) = &mut self.direct {
+            direct.invalidate();
+        }
         self.input_fence.blocked = true;
         self.frame_timing.stop();
         if let Err(cleanup) = fence(self) {
@@ -4898,7 +5015,9 @@ impl<C: Connection> VisibilityHost for NativeVisibility<'_, C> {
         placement: &InputPlacement,
         deadline: Option<Instant>,
     ) -> Result<bool, HostError> {
-        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+        if deadline.is_some_and(|dl| Instant::now() >= dl)
+            || (self.runtime.direct.is_some() && self.runtime.body_region().is_none())
+        {
             return Ok(false);
         }
         self.window.confirmed_origin = placement.geometry.origin();
@@ -5607,9 +5726,10 @@ fn run_probe(
     atoms: &x11::monitors::LayoutAtoms,
     selected_monitor: u32,
     window: &mut ManagedProbeWindow,
-    renderer: &Renderer,
+    renderer: Option<&Renderer>,
     runtime: &mut ProbeRuntime,
-    presentation: &mut BodyPresentation<BodyProducer>,
+    mut presentation: Option<&mut BodyPresentation<BodyProducer>>,
+    mut direct: Option<(direct::NativeTarget<'_>, &mut dyn direct::Presenter)>,
     owner: &mut ControlWindow,
     initial_bounds: crate::geometry::ValidOriginBounds,
     initial_area: crate::geometry::Rect,
@@ -5622,6 +5742,8 @@ fn run_probe(
     let mut bounds = initial_bounds;
     let mut buffered_event = None;
     let duration_deadline = probe_duration_deadline(Instant::now(), duration_secs)?;
+    let mut last_direct_visibility = None;
+    let mut direct_startup_deadline = None;
     // Every native failure, including all Event::Error sites and poll/read/
     // dispatch failures, leaves through this boundary before global cleanup.
     // Intentional lifecycle exits use the existing ProbeTermination separately.
@@ -5630,6 +5752,18 @@ fn run_probe(
         if duration_deadline.is_some_and(|dl| now >= dl) {
             // Ordered owner cleanup publishes Closing before layer/input teardown.
             return Ok(Some(ProbeTermination::DurationExpired));
+        }
+        if owner.is_starting() && direct_startup_deadline.is_some_and(|deadline| now >= deadline) {
+            return Err(
+                "Direct initial map, checked coverage or first returned present timed out".into(),
+            );
+        }
+        if direct.is_some() && last_direct_visibility != Some(runtime.body) {
+            println!(
+                "[DIRECT] Host body availability={:?} at {now:?}",
+                runtime.body
+            );
+            last_direct_visibility = Some(runtime.body);
         }
         if let Some((Event::Error(error), _)) = &buffered_event {
             return Err(format!("Asynchronous X11 error: {error:?}").into());
@@ -5691,7 +5825,7 @@ fn run_probe(
                 }
             } else {
                 let window_id = window.window;
-                let frames = &runtime.frames;
+                let expected = runtime.committed_size();
                 let confirmation = check_confirmation_timeout_with(
                     &mut runtime.confirmation_deadline,
                     window,
@@ -5702,7 +5836,7 @@ fn run_probe(
                         let actual = ManagedProbeWindow::query_window_actual_root_geometry(
                             conn, window_id, root,
                         )?;
-                        if actual.size() != frames.require_committed()?.metadata.extent().size() {
+                        if actual.size() != *expected.as_ref().map_err(|error| error.to_string())? {
                             return Err("Body resized during movement verification".into());
                         }
                         Ok((actual.origin(), actual.size()))
@@ -5757,7 +5891,9 @@ fn run_probe(
                 area: &mut usable_area,
             })?;
         }
-        publish_ready_if(runtime.body, || owner.publish_ready(conn))?;
+        if direct.is_none() {
+            publish_ready_if(runtime.body, || owner.publish_ready(conn))?;
+        }
         // Service one bounded worker turn before any of the batch continuations.
         // Host deadlines and immediate host termination retain precedence.
         #[cfg(feature = "managed-supervisor-fixture")]
@@ -5858,6 +5994,15 @@ fn run_probe(
                     }
                 }
                 continue;
+            }
+            if let (Some(direct), Event::MapNotify(map)) = (&mut runtime.direct, &event) {
+                if map.window == window.window
+                    && map.event == window.window
+                    && map.response_type & 0x80 == 0
+                    && !map.override_redirect
+                {
+                    direct.request_redraw(Instant::now());
+                }
             }
             if visibility_event(&event, root, window.window, &visibility_atoms, atoms) {
                 if let Some(operation) = owner.active_mut() {
@@ -6127,22 +6272,18 @@ fn run_probe(
                     if window.verified_visible(conn, layout.current_desktop, atoms.wm_desktop)? {
                         // The initial checked blit can precede the WM's actual map.
                         // Paint the same committed frame now that the body is viewable.
-                        if let Err(error) = renderer.paint(conn, window.window, &runtime.frames) {
-                            runtime.invalidate_frame_and_fence(conn, window);
-                            return Err(error);
-                        }
+                        repaint_body(runtime, renderer, conn, window)?;
                         runtime.body = BodyAvailability::Validating;
                         runtime.placement(conn, root, window, &bounds)?;
                         // Openbox can require a checked post-map SHAPE update.
                         // If placement needed a correction, the ordinary fenced
                         // restore path will do this only after confirmation.
+                        let direct_body = runtime.direct.is_some();
                         if let Err(error) = runtime.synchronize_placed_map_input_with(
                             &ev,
                             window,
                             sequence,
-                            |region| {
-                                x11::shape::restore_body_input_shape(conn, window.window, region)
-                            },
+                            |region| restore_body_region(conn, window.window, region, direct_body),
                         ) {
                             runtime.invalidate_frame_and_fence(conn, window);
                             return Err(error);
@@ -6237,8 +6378,12 @@ fn run_probe(
                         runtime.sync_safety(previous);
                         continue;
                     }
+                    let point = Point::new(ev.event_x.into(), ev.event_y.into());
                     let on_body = ev.same_screen
-                        && runtime.body_hit(Point::new(ev.event_x.into(), ev.event_y.into()));
+                        && match &runtime.direct {
+                            Some(direct) => ev.root == root && direct.extent.contains(point),
+                            None => runtime.body_hit(point),
+                        };
                     match ev.detail {
                         1 if on_body
                             && held_buttons(ev.state) == 0
@@ -6366,16 +6511,18 @@ fn run_probe(
                         HostAction::ReleaseGrabAndToggleColor { time } => {
                             runtime.pointer.release_if_held(conn, time)?;
                             runtime.safety.clear();
-                            if let Some(palette) = presentation.click_palette() {
-                                runtime.present_frame(
-                                    conn,
-                                    window,
-                                    renderer,
-                                    presentation,
-                                    FrameKind::Redraw,
-                                    owner.active().is_some(),
-                                )?;
-                                println!("[INPUT] Click completed: {}", palette.name());
+                            if let Some(presentation) = presentation.as_deref_mut() {
+                                if let Some(palette) = presentation.click_palette() {
+                                    runtime.present_frame(
+                                        conn,
+                                        window,
+                                        renderer.expect("CPU renderer"),
+                                        presentation,
+                                        FrameKind::Redraw,
+                                        owner.active().is_some(),
+                                    )?;
+                                    println!("[INPUT] Click completed: {}", palette.name());
+                                }
                             }
                         }
                         HostAction::ReleaseGrab { time } => {
@@ -6390,10 +6537,7 @@ fn run_probe(
                     if let Some(managed) = &mut runtime.managed {
                         managed.record(Kind::Expose, None, None);
                     }
-                    if let Err(error) = renderer.paint(conn, window.window, &runtime.frames) {
-                        runtime.invalidate_frame_and_fence(conn, window);
-                        return Err(error);
-                    }
+                    repaint_body(runtime, renderer, conn, window)?;
                 }
                 Event::ClientMessage(ev) if wm_delete_event(&ev, window) => {
                     return Ok(Some(ProbeTermination::WmClose));
@@ -6425,7 +6569,9 @@ fn run_probe(
         if runtime.body == BodyAvailability::Destroyed {
             return Ok(None);
         }
-        publish_ready_if(runtime.body, || owner.publish_ready(conn))?;
+        if direct.is_none() {
+            publish_ready_if(runtime.body, || owner.publish_ready(conn))?;
+        }
         if let Some(popup) = runtime.menu.as_mut() {
             popup.repaint_if_changed(conn, runtime.interaction.state())?;
         }
@@ -6496,6 +6642,8 @@ fn run_probe(
         let gpu_turn = false;
         #[cfg(feature = "managed-supervisor-fixture")]
         if gpu_turn {
+            let renderer = renderer.expect("managed renderer");
+            let presentation = presentation.as_deref_mut().expect("managed presentation");
             let body = window.window;
             let maximum_request_bytes = runtime.animated_shape_limit.expect("fixture canvas limit");
             let committed = runtime.managed_presentation_turn(
@@ -6553,6 +6701,119 @@ fn run_probe(
             .into_iter()
             .chain(remote_deadline(owner))
             .min();
+        let mut direct_deadline = None;
+        if let Some((target, presenter)) = direct.as_mut() {
+            let now = Instant::now();
+            if host_deadline.is_some_and(|deadline| now >= deadline) {
+                continue;
+            }
+            if owner.is_starting() && runtime.direct_startup_ready(window) {
+                owner.verify_startup_ownership(conn)?;
+                if let Some(event) = conn.poll_for_event_with_sequence()? {
+                    buffered_event = Some(event);
+                    continue;
+                }
+                let now = Instant::now();
+                if host_deadline.is_none_or(|deadline| now < deadline)
+                    && direct_startup_deadline.is_none_or(|deadline| now < deadline)
+                {
+                    owner.publish_ready(conn)?;
+                    direct_startup_deadline = None;
+                    println!("[DIRECT] Startup Ready published at {now:?}");
+                }
+                continue;
+            }
+            direct_deadline = runtime.direct_service_at(window, owner.active().is_some());
+            if direct_deadline.is_some_and(|deadline| now >= deadline) {
+                let state = runtime.direct.as_mut().expect("direct state");
+                if let Some(deadline) = state.sample_deadline {
+                    if state.prepared && now >= deadline {
+                        return Err("Direct startup alpha sample did not settle in time".into());
+                    }
+                    if !state.prepared {
+                        direct::call("setup", || presenter.prepare(*target))?;
+                        let returned = Instant::now();
+                        state.prepared = true;
+                        state.sample_deadline = Some(returned + direct::SAMPLE_LIMIT);
+                        state.service_at = Some(returned);
+                    } else if state.region.is_none() {
+                        let sample = direct::call("alpha poll", || presenter.poll_alpha())?;
+                        let returned = Instant::now();
+                        if returned >= deadline {
+                            return Err("Direct startup alpha sample exceeded its deadline".into());
+                        }
+                        state.service_at = Some((returned + direct::SAMPLE_POLL).min(deadline));
+                        if let Some(sample) = sample {
+                            let region = direct::alpha_region(state.extent, sample)?;
+                            println!(
+                                "[DIRECT] Static coverage sampled: empty={}, spans={}",
+                                region.spans().is_empty(),
+                                region.spans().len()
+                            );
+                            state.region = Some(region);
+                            state.service_at = Some(returned);
+                        }
+                    } else {
+                        // This is the only application point for the pre-map sample.
+                        // Checked setup created the body fenced, and service resumed
+                        // with host events and deadlines checked after GPU polling.
+                        owner.verify_startup_ownership(conn)?;
+                        if let Some(event) = conn.poll_for_event_with_sequence()? {
+                            buffered_event = Some(event);
+                            continue;
+                        }
+                        let now = Instant::now();
+                        if host_deadline.is_some_and(|deadline| now >= deadline) {
+                            continue;
+                        }
+                        if now >= deadline {
+                            return Err(
+                                "Direct initial map exceeded the startup sampling deadline".into(),
+                            );
+                        }
+                        let sequence = window.map(conn)?;
+                        direct_startup_deadline = Some(Instant::now() + Duration::from_secs(5));
+                        state.sample_deadline = None;
+                        state.service_at = None;
+                        runtime.arm_map_input_sync(sequence);
+                        println!("[DIRECT] Initial MapWindow checked at {now:?}");
+                    }
+                } else {
+                    if !window.verified_visible(
+                        conn,
+                        query_desktop_layout(conn, root, atoms, Some(selected_monitor))?
+                            .current_desktop,
+                        atoms.wm_desktop,
+                    )? {
+                        runtime.native_unavailable(conn, window)?;
+                        continue;
+                    }
+                    let actual = window.query_actual_root_geometry(conn, root)?;
+                    if actual.size() != state.extent.size() {
+                        runtime.invalidate_frame_and_fence(conn, window);
+                        return Err("Direct presentation body resized".into());
+                    }
+                    if !bounds.contains(actual.origin()) {
+                        runtime.placement(conn, root, window, &bounds)?;
+                        continue;
+                    }
+                    if let Some(event) = conn.poll_for_event_with_sequence()? {
+                        buffered_event = Some(event);
+                        continue;
+                    }
+                    if host_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                        continue;
+                    }
+                    if direct_startup_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                        continue;
+                    }
+                    let outcome = direct::call("present", || presenter.present())?;
+                    state.finish_present(outcome, Instant::now())?;
+                }
+                buffered_event = conn.poll_for_event_with_sequence()?;
+                continue;
+            }
+        }
         // A transition during worker-before-batch progression can already
         // have a due deadline. Give the next owner turn the CPU publication.
         #[cfg(feature = "managed-supervisor-fixture")]
@@ -6562,6 +6823,7 @@ fn run_probe(
         // Only a drained batch, settled movement and an empty lookahead can
         // reach recurring presentation. Existing deadlines still win ties.
         if !gpu_turn
+            && direct.is_none()
             && runtime.frame_tick_ready(
                 Instant::now(),
                 window,
@@ -6573,8 +6835,8 @@ fn run_probe(
             runtime.present_frame(
                 conn,
                 window,
-                renderer,
-                presentation,
+                renderer.expect("CPU renderer"),
+                presentation.as_deref_mut().expect("CPU presentation"),
                 FrameKind::Scheduled,
                 false,
             )?;
@@ -6595,6 +6857,8 @@ fn run_probe(
         let timeout = host_deadline
             .into_iter()
             .chain(runtime.frame_timing.deadline())
+            .chain(direct_deadline)
+            .chain(direct_startup_deadline)
             .min();
         wait_x11(conn, timeout)?;
     })();
@@ -6705,6 +6969,43 @@ fn managed_wait_choice(
         .chain(retirement_deadline)
         .min();
     Ok(Some((interest, deadline)))
+}
+
+fn repaint_body(
+    runtime: &mut ProbeRuntime,
+    renderer: Option<&Renderer>,
+    conn: &impl Connection,
+    window: &mut ManagedProbeWindow,
+) -> Result<(), HostError> {
+    if let Some(direct) = runtime.direct.as_mut() {
+        direct.request_redraw(Instant::now());
+    } else if let Err(error) =
+        renderer
+            .expect("CPU renderer")
+            .paint(conn, window.window, &runtime.frames)
+    {
+        runtime.invalidate_frame_and_fence(conn, window);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn restore_body_region(
+    conn: &impl Connection,
+    window: u32,
+    region: &HitRegion,
+    direct: bool,
+) -> Result<u64, HostError> {
+    if direct {
+        let sequence = x11::shape::restore_direct_input_shape(conn, window, region)?;
+        println!(
+            "[DIRECT] Checked input coverage installed: empty={} sequence={sequence}",
+            region.spans().is_empty()
+        );
+        Ok(sequence)
+    } else {
+        x11::shape::restore_body_input_shape(conn, window, region)
+    }
 }
 
 fn publish_ready_if(
