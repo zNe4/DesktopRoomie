@@ -1219,7 +1219,18 @@ fn live_factory_and_recurring_submission_stay_behind_owner_and_event_boundaries(
     assert!(before_tick[lookahead..].contains("runtime.frame_tick_ready("));
     assert!(before_tick.contains("if !gpu_turn"));
     assert!(before_tick.contains("&& cpu_dispatch_allowed"));
-    assert!(probe[tick..].contains(".chain(runtime.frame_timing.deadline())"));
+    let wait = probe[tick..]
+        .split_once("let presentation_deadline =")
+        .unwrap()
+        .1;
+    let (choose, compose) = wait.split_once("let timeout = host_deadline").unwrap();
+    assert!(choose.contains("if direct.is_some()"));
+    assert!(choose
+        .split_once("else")
+        .unwrap()
+        .1
+        .contains("runtime.frame_timing.deadline()"));
+    assert!(compose.contains(".chain(presentation_deadline)"));
     assert!(probe[tick..].contains("wait_x11(conn, timeout)"));
 }
 

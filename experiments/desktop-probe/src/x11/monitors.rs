@@ -1,5 +1,9 @@
 use x11rb::connection::Connection;
-use x11rb::protocol::randr::{ConnectionExt as RandrExt, NotifyMask};
+use x11rb::errors::ReplyError;
+use x11rb::protocol::randr::{
+    Connection as OutputConnection, ConnectionExt as RandrExt, ModeFlag, ModeInfo, NotifyMask,
+    SetConfig,
+};
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ChangeWindowAttributesAux, ConnectionExt as XprotoExt, EventMask,
     GetPropertyReply, Window,
@@ -156,6 +160,105 @@ fn select_monitor(
     }
 }
 
+pub(crate) fn retained_refresh(
+    conn: &impl Connection,
+    root: Window,
+    selected: Atom,
+) -> Result<f64, HostError> {
+    let monitor = select_monitor(&query_monitors(conn, root)?, Some(selected))?;
+    monitor_refresh(conn, root, &monitor)
+}
+
+pub(crate) fn monitor_refresh(
+    conn: &impl Connection,
+    root: Window,
+    monitor: &MonitorGeometry,
+) -> Result<f64, HostError> {
+    let resources = available_mode_reply(conn.randr_get_screen_resources_current(root)?.reply())?;
+    let mut rates = Vec::new();
+    if let Some(resources) = resources {
+        for &output in &monitor.outputs {
+            if !resources.outputs.contains(&output) {
+                continue;
+            }
+            let info = available_mode_reply(
+                conn.randr_get_output_info(output, resources.config_timestamp)?
+                    .reply(),
+            )?;
+            let Some(info) = info.filter(|info| {
+                info.status == SetConfig::SUCCESS
+                    && info.connection == OutputConnection::CONNECTED
+                    && resources.crtcs.contains(&info.crtc)
+            }) else {
+                continue;
+            };
+            let crtc = available_mode_reply(
+                conn.randr_get_crtc_info(info.crtc, resources.config_timestamp)?
+                    .reply(),
+            )?;
+            if let Some(crtc) = crtc.filter(|crtc| {
+                crtc.status == SetConfig::SUCCESS
+                    && crtc.mode != 0
+                    && crtc.outputs.contains(&output)
+            }) {
+                rates.extend(
+                    resources
+                        .modes
+                        .iter()
+                        .filter(|mode| mode.id == crtc.mode)
+                        .filter_map(mode_rate),
+                );
+            }
+        }
+    }
+    let (rate, fallback, conflicting) = refresh_choice(&rates);
+    if fallback || conflicting {
+        eprintln!(
+            "[DIRECT] Retained monitor 0x{:x} rate={rate:.6} Hz fallback={fallback} active_output_rates={rates:?}",
+            monitor.name_atom,
+        );
+    }
+    Ok(rate)
+}
+
+fn available_mode_reply<T>(reply: Result<T, ReplyError>) -> Result<Option<T>, HostError> {
+    match reply {
+        Ok(reply) => Ok(Some(reply)),
+        Err(ReplyError::X11Error(error)) => {
+            eprintln!("[DIRECT] RandR mode data unavailable: {error:?}");
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn mode_rate(mode: &ModeInfo) -> Option<f64> {
+    let total = u64::from(mode.htotal).checked_mul(u64::from(mode.vtotal))?;
+    if total == 0 || mode.dot_clock == 0 {
+        return None;
+    }
+    let multiplier = if mode.mode_flags.contains(ModeFlag::INTERLACE) {
+        2.0
+    } else {
+        1.0
+    };
+    let divisor = if mode.mode_flags.contains(ModeFlag::DOUBLE_SCAN) {
+        2.0
+    } else {
+        1.0
+    };
+    Some(f64::from(mode.dot_clock) * multiplier / (total as f64 * divisor))
+}
+
+fn refresh_choice(rates: &[f64]) -> (f64, bool, bool) {
+    let rate = rates.iter().copied().min_by(f64::total_cmp);
+    (
+        rate.unwrap_or(60.0),
+        rate.is_none(),
+        rate.is_some_and(|min| rates.iter().any(|rate| (rate - min).abs() > 0.000_001)),
+    )
+}
+
 fn intersect_workarea(
     monitor: &MonitorGeometry,
     workarea: Option<Rect>,
@@ -290,6 +393,35 @@ mod tests {
             value: values.iter().flat_map(|v| v.to_ne_bytes()).collect(),
         }
     }
+    #[test]
+    fn active_mode_math_preserves_fractions_and_selects_lowest_valid_rate() {
+        let mut mode = ModeInfo {
+            dot_clock: 148_351_500,
+            htotal: 2200,
+            vtotal: 1125,
+            ..Default::default()
+        };
+        let normal = mode_rate(&mode).unwrap();
+        assert!((normal - 59.94).abs() < 0.000_001);
+        mode.mode_flags = ModeFlag::INTERLACE;
+        assert_eq!(mode_rate(&mode), Some(normal * 2.0));
+        mode.mode_flags = ModeFlag::DOUBLE_SCAN;
+        assert_eq!(mode_rate(&mode), Some(normal / 2.0));
+        mode.mode_flags = ModeFlag::DOUBLE_SCAN | ModeFlag::INTERLACE;
+        assert_eq!(mode_rate(&mode), Some(normal));
+        mode.vtotal = 0;
+        assert!(mode_rate(&mode).is_none());
+        mode.vtotal = 1125;
+        mode.dot_clock = 0;
+        assert!(mode_rate(&mode).is_none());
+        assert_eq!(
+            refresh_choice(&[144.0, normal, 60.0]),
+            (normal, false, true)
+        );
+        assert_eq!(refresh_choice(&[normal, normal]), (normal, false, false));
+        assert_eq!(refresh_choice(&[]), (60.0, true, false));
+    }
+
     #[test]
     fn primary_change_preserves_identity_and_removal_is_an_error() {
         let monitors = vec![monitor(1, false), monitor(2, true)];

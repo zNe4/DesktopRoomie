@@ -236,6 +236,65 @@ impl FrameTiming {
         Ok(())
     }
 
+    pub(crate) fn rearm_direct(&mut self, now: Instant, period: Duration) -> Result<(), HostError> {
+        if self.period != Some(period) {
+            self.observe(now)?;
+            self.period = Some(period);
+            self.deadline = if self.active_since.is_some() {
+                self.next_deadline(now)?
+            } else {
+                None
+            };
+        }
+        Ok(())
+    }
+
+    pub(crate) fn direct_times(
+        &mut self,
+        now: Instant,
+    ) -> Result<(Duration, Duration, Duration), HostError> {
+        const DELAY_ALLOWANCE: Duration = Duration::from_millis(100);
+        self.observe(now)?;
+        if !self.due(now) {
+            return Err("No recurring frame is due".into());
+        }
+        let period = self.period.ok_or("Missing recurring direct frame period")?;
+        let elapsed = self.elapsed_at(now)?;
+        // A direct pose uses elapsed eligible time since the last evaluation.
+        // The lattice only decides when to offer a render.
+        let delta = elapsed
+            .checked_sub(self.last_request_elapsed)
+            .ok_or("Frame active elapsed time moved backwards")?
+            .min(period + DELAY_ALLOWANCE);
+        Ok((elapsed, delta, period))
+    }
+
+    pub(crate) fn finish_direct_opportunity(
+        &mut self,
+        evaluated_at: Option<Duration>,
+        returned: Instant,
+    ) -> Result<u128, HostError> {
+        // Refusal consumes this opportunity too. Count extra lattice slots
+        // coalesced before dispatch or while the native call was in progress.
+        self.observe(returned)?;
+        let scheduled = self
+            .deadline
+            .ok_or("No recurring direct frame is scheduled")?;
+        let period = self.period.ok_or("Missing recurring direct frame period")?;
+        let skipped = returned
+            .checked_duration_since(scheduled)
+            .ok_or("Direct frame returned before its deadline")?
+            .as_nanos()
+            / period.as_nanos();
+        if let Some(elapsed) = evaluated_at {
+            // Consume all elapsed time at this evaluation, including any
+            // excess dropped by the delay cap or the coverage limit.
+            self.last_request_elapsed = elapsed;
+        }
+        self.deadline = self.next_deadline(returned)?;
+        Ok(skipped)
+    }
+
     pub(crate) fn stop(&mut self) {
         self.stopped = true;
         self.active_since = None;
@@ -280,6 +339,10 @@ impl FrameTiming {
         }
         self.last_observed = Some(now);
         Ok(())
+    }
+
+    pub(crate) fn settled_elapsed(&self) -> Duration {
+        self.elapsed
     }
 
     fn elapsed_at(&self, now: Instant) -> Result<Duration, HostError> {

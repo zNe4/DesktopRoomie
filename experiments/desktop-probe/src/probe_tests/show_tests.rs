@@ -472,6 +472,35 @@ fn local_show_restores_using_the_committed_extent_and_refuses_legacy_dimensions(
     }
 }
 #[test]
+fn local_show_and_bring_top_restore_empty_or_nonempty_direct_coverage() {
+    for empty in [false, true] {
+        for command in [Command::Show, Command::BringTop] {
+            let mut h = Fake::new(visible());
+            crate::direct::install_test_coverage(&mut h.runtime, h.window.window, h.now, empty);
+            for pause in [Duration::from_millis(1), Duration::from_secs(3600)] {
+                h.fence().unwrap();
+                h.now += pause;
+                let mut op = h.command_operation(command);
+                let mut result = service_remote_with(&mut op, &mut h).unwrap();
+                if result.is_none() {
+                    h.now += Duration::from_millis(10);
+                    result = service_remote_with(&mut op, &mut h).unwrap();
+                }
+                let result = result.unwrap();
+                assert_eq!(result.status(), Status::Success);
+                assert!(result.detail().progress.input_ready);
+                assert!(h.runtime.body_input_ready());
+                assert_eq!(h.runtime.body_hit(Point::new(1, 1)), !empty);
+                if command == Command::BringTop {
+                    assert_eq!(h.current.layer, L::Above);
+                }
+            }
+            assert_eq!(h.count("enable"), 2);
+        }
+    }
+}
+
+#[test]
 fn recover_service_cannot_call_any_body_host_method() {
     let command = Command::Recover;
     let mut host = Fake::new(visible());

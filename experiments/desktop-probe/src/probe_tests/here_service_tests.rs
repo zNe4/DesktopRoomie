@@ -355,6 +355,28 @@ fn safe_local_noop_is_fresh_and_has_zero_mutations_for_all_layers() {
 }
 
 #[test]
+fn local_here_restores_checked_direct_coverage_after_fence() {
+    for empty in [false, true] {
+        let mut host = Fake::new(false, false, L::Normal);
+        crate::direct::install_test_coverage(
+            &mut host.runtime,
+            host.window.window,
+            host.now,
+            empty,
+        );
+        host.fence().unwrap();
+        host.now += Duration::from_secs(3600);
+        let mut op = host.operation();
+        let result = host.run(&mut op).unwrap();
+        assert!(result.detail().progress.input_ready);
+        check_result(result, Status::Success, false);
+        assert_eq!(host.count("shape"), 1);
+        assert_eq!(host.count("desktop"), 0);
+        assert_eq!(host.runtime.body_hit(Point::new(1, 1)), !empty);
+    }
+}
+
+#[test]
 fn bring_here_verifies_and_restores_the_admitted_committed_extent() {
     let mut h = Fake::new(true, false, L::Normal);
     h.use_small_committed_frame();
@@ -5140,6 +5162,26 @@ pub(crate) mod recover_tests {
             }
         }
         panic!("scripted WM evidence did not settle");
+    }
+
+    #[test]
+    fn recover_admits_above_with_restored_empty_direct_coverage() {
+        let mut host = Host::new(false, false, L::Normal);
+        crate::direct::install_test_coverage(
+            &mut host.here.runtime,
+            host.here.window.window,
+            host.here.now,
+            true,
+        );
+        host.here.fence().unwrap();
+        let mut op = host.operation();
+        let result = host.run(&mut op).unwrap();
+        assert_result(&op, result, Status::Success, false, false);
+        assert_eq!(host.here.count("shape"), 1);
+        assert_eq!(host.here.count("above"), 1);
+        assert_eq!(op.recover_phase, RecoverPhase::Top);
+        assert!(host.here.runtime.body_input_ready());
+        assert!(!host.here.runtime.body_hit(Point::new(1, 1)));
     }
 
     #[test]

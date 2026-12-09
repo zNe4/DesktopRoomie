@@ -99,6 +99,58 @@ fn loss_during_delay_blocks_body_and_reaches_cleanup() {
 }
 
 #[test]
+fn direct_owner_teardown_releases_before_presenter_and_destroys_window_after_failure() {
+    let calls = RefCell::new(Vec::new());
+    let error = owner_cleanup_with(
+        &mut (),
+        |_| {
+            calls.borrow_mut().push("closing");
+            Ok(())
+        },
+        || {
+            calls.borrow_mut().push("fence and release");
+            body_cleanup_with(
+                Err("pointer release uncertain".into()),
+                || {
+                    calls.borrow_mut().push("stop presenter");
+                    Err("WSI loss".into())
+                },
+                || {
+                    calls.borrow_mut().push("release renderer");
+                    Ok(())
+                },
+                || {
+                    calls.borrow_mut().push("destroy body");
+                    Ok(())
+                },
+            )
+        },
+        |_| {
+            calls.borrow_mut().push("destroy control");
+            Ok(())
+        },
+        || {
+            calls.borrow_mut().push("flush");
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "pointer release uncertain");
+    assert_eq!(
+        *calls.borrow(),
+        [
+            "closing",
+            "fence and release",
+            "stop presenter",
+            "release renderer",
+            "destroy body",
+            "destroy control",
+            "flush",
+        ]
+    );
+}
+
+#[test]
 fn closing_precedes_teardown_and_control_is_last_even_after_failures() {
     for original_failure in [false, true] {
         let calls = RefCell::new(Vec::new());

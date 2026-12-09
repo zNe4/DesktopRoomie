@@ -148,9 +148,38 @@ fn native_and_fixture_entries_share_owner_and_preserve_checked_startup_order() {
     assert!(native.contains("run_managed_owner_observed(fixture, duration, &mut evidence, false)"));
     let owner = &source
         [source.find("fn run_owner(").unwrap()..source.find("/// Only a confirmed owner").unwrap()];
-    assert!(owner.contains("owner_presentation_startup_with("));
-    assert!(owner.contains("|owner, presentation| start(owner, Some(presentation), None)"));
-    assert!(owner.find("ManagedSupervisor::spawn(").unwrap() < owner.find("start_body(").unwrap());
+    let (start, dispatch) = owner.split_once("let startup =").unwrap();
+    let verify = start
+        .split_once("let verify =")
+        .unwrap()
+        .1
+        .split_once("let mut start =")
+        .unwrap()
+        .0;
+    assert!(verify.contains("owner.verify_startup_ownership(conn)"));
+    assert!(start.find("ManagedSupervisor::spawn(").unwrap() < start.find("start_body(").unwrap());
+    let managed_dispatch = dispatch
+        .split_once("owner_presentation_startup_with(")
+        .unwrap()
+        .1;
+    assert!(managed_dispatch.contains("|owner| owner.acquire(conn),\n            verify,"));
+    assert!(
+        managed_dispatch.contains("|owner, presentation| start(owner, Some(presentation), None)")
+    );
+    let (startup, rest) = source
+        .split_once("fn owner_startup_with")
+        .unwrap()
+        .1
+        .split_once("fn owner_presentation_startup_with")
+        .unwrap();
+    let owned = startup
+        .split_once("if outcome == Acquisition::Owned")
+        .unwrap();
+    assert!(owned.0.contains("let outcome = acquire(owner)?;"));
+    assert!(owned.1.find("delay(owner)?;").unwrap() < owned.1.find("body(owner)?;").unwrap());
+    let wrapper = rest.split_once("fn owner_cleanup_with").unwrap().0;
+    assert!(wrapper.contains("owner_startup_with(owner, acquire, delay, |owner|"));
+    assert!(wrapper.contains("body(owner, BodyPresentation::new(factory()?)?)"));
     let body = &source
         [source.find("fn start_body(").unwrap()..source.find("fn finish_probe_with").unwrap()];
     assert!(body.find("present_frame(").unwrap() < body.find("run_probe(").unwrap());

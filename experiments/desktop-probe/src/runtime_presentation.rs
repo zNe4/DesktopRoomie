@@ -21,6 +21,7 @@ impl ProbeRuntime {
     pub(super) fn frame_eligible(&self, window: &ManagedProbeWindow, owner_busy: bool) -> bool {
         frame_host_state!(self).permits_frame(owner_busy, window.in_flight_moves.is_empty())
             && self.body_input_ready()
+            && self.direct.as_ref().is_none_or(|direct| direct.presented)
             && !self.pointer.is_grabbed()
     }
 

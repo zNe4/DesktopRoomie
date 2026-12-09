@@ -492,20 +492,20 @@ fn run_owner(
                         runtime.cancel(conn, body, "shutdown")
                     }
                 });
-                x11::resource::cleanup_all([
-                    Box::new(|| cancellation),
-                    Box::new(|| {
+                body_cleanup_with(
+                    cancellation,
+                    || {
                         direct.as_mut().map_or(Ok(()), |direct| {
                             direct::call("shutdown", || direct.presenter.shutdown())
                         })
-                    }),
-                    Box::new(|| {
+                    },
+                    || {
                         renderer
                             .as_ref()
                             .map_or(Ok(()), |renderer| renderer.destroy(conn))
-                    }),
-                    Box::new(|| body.as_ref().map_or(Ok(()), |body| body.destroy(conn))),
-                ])
+                    },
+                    || body.as_ref().map_or(Ok(()), |body| body.destroy(conn)),
+                )
             },
             |owner| owner.destroy(conn),
             || Ok(conn.flush()?),
@@ -584,6 +584,20 @@ fn owner_cleanup_with<T>(
         Box::new(body_cleanup),
         Box::new(|| control_cleanup(owner)),
         Box::new(flush),
+    ])
+}
+
+fn body_cleanup_with(
+    fence_and_release: Result<(), HostError>,
+    stop_presenter: impl FnOnce() -> Result<(), HostError>,
+    destroy_renderer: impl FnOnce() -> Result<(), HostError>,
+    destroy_window: impl FnOnce() -> Result<(), HostError>,
+) -> Result<(), HostError> {
+    x11::resource::cleanup_all([
+        Box::new(|| fence_and_release),
+        Box::new(stop_presenter),
+        Box::new(destroy_renderer),
+        Box::new(destroy_window),
     ])
 }
 
@@ -696,8 +710,17 @@ fn start_body(
     println!("  Input shape: empty until presentation and placement are verified");
     println!("  Awaiting MapNotify confirmation from window manager...");
 
-    if direct.is_some() {
-        runtime.direct = Some(direct::StaticBody::new(extent, Instant::now()));
+    if let Some(launch) = direct.as_ref() {
+        let now = Instant::now();
+        let mut state = direct::DirectBody::new(extent, probe_window.window, launch.settings, now);
+        let monitor = layout
+            .primary_monitor
+            .as_ref()
+            .ok_or("Missing retained startup monitor")?;
+        let refresh = x11::monitors::monitor_refresh(conn, screen.root, monitor)?;
+        let period = state.configure_rate(refresh)?;
+        runtime.frame_timing.rearm_direct(now, period)?;
+        runtime.direct = Some(state);
     } else {
         let renderer = renderer_resource.insert(Renderer::new(conn, probe_window.window, extent)?);
         runtime.present_frame(
@@ -719,7 +742,7 @@ fn start_body(
     if let Some(sec) = duration_secs {
         println!("  Probe running for {} seconds (or until closed)...", sec);
     } else if direct.is_some() {
-        println!("  Fixed direct pose. Left drag moves the body; right-click opens Above/Normal/Below/Dismiss/Quit.");
+        println!("  Animated direct presentation. Left drag moves the body; right-click opens Above/Normal/Below/Dismiss/Quit.");
     } else if runtime.animated_shape_limit.is_some() {
         println!("  Experimental CPU animation. Left drag moves the body; right-click opens Above/Normal/Below/Dismiss/Quit.");
     } else {
@@ -961,7 +984,7 @@ struct InputPlacement {
 
 struct ProbeRuntime {
     frames: FrameGeometry,
-    direct: Option<direct::StaticBody>,
+    direct: Option<direct::DirectBody>,
     frame_timing: FrameTiming,
     animated_shape_limit: Option<usize>,
     interaction: InteractionManager,
@@ -1222,6 +1245,10 @@ impl ProbeRuntime {
         self.pending_map_input = None; // stale startup MapNotify cannot enable a remap
         let empty = empty();
         self.input_fence.empty_confirmed = empty.is_ok();
+        let revoke = self
+            .direct
+            .as_mut()
+            .map_or(Ok(()), direct::DirectBody::revoke_application);
         // Mandatory cleanup proceeds even if the native fence failed. Such failure
         // never grants dispatch eligibility or permits logical input to resume.
         self.menu_generation = self.menu_generation.wrapping_add(1);
@@ -1242,6 +1269,7 @@ impl ProbeRuntime {
             ("empty input SHAPE", empty.map(|_| ())),
             ("pointer release", release),
             ("popup cleanup", cleanup),
+            ("direct sample revocation", revoke),
         ] {
             if let Err(error) = result {
                 eprintln!("[INPUT FENCE] {step}: {error}");
@@ -1478,10 +1506,19 @@ impl ProbeRuntime {
         }
         Ok(status)
     }
+    fn stop_frame_timing(&mut self) {
+        if self.direct.is_some() {
+            if let Err(error) = self.frame_timing.update_eligibility(Instant::now(), false) {
+                eprintln!("[DIRECT] Final active time: {error}");
+            }
+        }
+        self.frame_timing.stop();
+    }
+
     fn unavailable(&mut self, destroyed: bool) {
         abort_layer(&mut self.layers, "body unavailable");
         self.body = if destroyed {
-            self.frame_timing.stop();
+            self.stop_frame_timing();
             self.frames.invalidate();
             if let Some(direct) = &mut self.direct {
                 direct.invalidate();
@@ -1516,7 +1553,7 @@ impl ProbeRuntime {
 
     fn body_region(&self) -> Option<&HitRegion> {
         match &self.direct {
-            Some(direct) => direct.region.as_ref(),
+            Some(direct) => direct.region(),
             None => self
                 .frames
                 .committed()
@@ -1537,7 +1574,12 @@ impl ProbeRuntime {
             && window.in_flight_moves.is_empty()
     }
 
-    fn direct_service_at(&self, window: &ManagedProbeWindow, owner_busy: bool) -> Option<Instant> {
+    fn direct_service_at(
+        &self,
+        window: &ManagedProbeWindow,
+        owner_busy: bool,
+        now: Instant,
+    ) -> Option<Instant> {
         let direct = self.direct.as_ref()?;
         if owner_busy
             || self.layers.pending().is_some()
@@ -1546,13 +1588,32 @@ impl ProbeRuntime {
         {
             return None;
         }
-        if (direct.sample_deadline.is_some() && self.body == BodyAvailability::AwaitingMap)
-            || self.body_input_ready()
-        {
-            direct.service_at
-        } else {
-            None
+        if self.body == BodyAvailability::AwaitingMap && direct.startup_sample_deadline.is_some() {
+            return Some(direct.poll_at(now).unwrap_or(now));
         }
+        if !frame_host_state!(self).permits_frame(owner_busy, true) || !self.body_input_ready() {
+            return None;
+        }
+        direct
+            .poll_at(now)
+            .into_iter()
+            .chain(direct.redraw_at())
+            .chain(direct.recurring_at(self.frame_timing.deadline()))
+            .min()
+    }
+
+    fn initial_body_hit(
+        &self,
+        event: &x11rb::protocol::xproto::ButtonPressEvent,
+        root: u32,
+    ) -> bool {
+        let point = Point::new(event.event_x.into(), event.event_y.into());
+        event.response_type & 0x80 == 0
+            && event.same_screen
+            && match &self.direct {
+                Some(direct) => event.root == root && direct.extent.contains(point),
+                None => self.body_hit(point),
+            }
     }
 
     fn body_input_ready(&self) -> bool {
@@ -1658,7 +1719,7 @@ impl ProbeRuntime {
             direct.invalidate();
         }
         self.input_fence.blocked = true;
-        self.frame_timing.stop();
+        self.stop_frame_timing();
         if let Err(cleanup) = fence(self) {
             eprintln!("[INPUT] Frame authority safety cleanup: {cleanup}");
         }
@@ -5744,6 +5805,7 @@ fn run_probe(
     let duration_deadline = probe_duration_deadline(Instant::now(), duration_secs)?;
     let mut last_direct_visibility = None;
     let mut direct_startup_deadline = None;
+    let mut direct_rate_changed = false;
     // Every native failure, including all Event::Error sites and poll/read/
     // dispatch failures, leaves through this boundary before global cleanup.
     // Intentional lifecycle exits use the existing ProbeTermination separately.
@@ -5910,6 +5972,14 @@ fn run_probe(
             conn.poll_for_event_with_sequence()
         })?;
         for (event, sequence) in batch {
+            if direct.is_some()
+                && matches!(
+                    &event,
+                    Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_)
+                )
+            {
+                direct_rate_changed = true;
+            }
             runtime.refresh_frame_eligibility(Instant::now(), window, owner.active().is_some())?;
             if owner.handle_event(conn, &event)? {
                 return Ok(Some(ProbeTermination::ControlEndpointLost));
@@ -6378,12 +6448,7 @@ fn run_probe(
                         runtime.sync_safety(previous);
                         continue;
                     }
-                    let point = Point::new(ev.event_x.into(), ev.event_y.into());
-                    let on_body = ev.same_screen
-                        && match &runtime.direct {
-                            Some(direct) => ev.root == root && direct.extent.contains(point),
-                            None => runtime.body_hit(point),
-                        };
+                    let on_body = runtime.initial_body_hit(&ev, root);
                     match ev.detail {
                         1 if on_body
                             && held_buttons(ev.state) == 0
@@ -6707,6 +6772,16 @@ fn run_probe(
             if host_deadline.is_some_and(|deadline| now >= deadline) {
                 continue;
             }
+            let owner_busy = owner.active().is_some();
+            if direct_rate_changed && !owner_busy {
+                direct_rate_changed = false;
+                let refresh = x11::monitors::retained_refresh(conn, root, selected_monitor)?;
+                let state = runtime.direct.as_mut().expect("direct state");
+                let period = state.configure_rate(refresh)?;
+                runtime.frame_timing.rearm_direct(Instant::now(), period)?;
+                // RandR replies can buffer host events too.
+                continue;
+            }
             if owner.is_starting() && runtime.direct_startup_ready(window) {
                 owner.verify_startup_ownership(conn)?;
                 if let Some(event) = conn.poll_for_event_with_sequence()? {
@@ -6723,93 +6798,117 @@ fn run_probe(
                 }
                 continue;
             }
-            direct_deadline = runtime.direct_service_at(window, owner.active().is_some());
+
+            runtime.refresh_frame_eligibility(now, window, owner_busy)?;
+            direct_deadline = runtime.direct_service_at(window, owner_busy, now);
             if direct_deadline.is_some_and(|deadline| now >= deadline) {
                 let state = runtime.direct.as_mut().expect("direct state");
-                if let Some(deadline) = state.sample_deadline {
-                    if state.prepared && now >= deadline {
-                        return Err("Direct startup alpha sample did not settle in time".into());
-                    }
-                    if !state.prepared {
-                        direct::call("setup", || presenter.prepare(*target))?;
-                        let returned = Instant::now();
-                        state.prepared = true;
-                        state.sample_deadline = Some(returned + direct::SAMPLE_LIMIT);
-                        state.service_at = Some(returned);
-                    } else if state.region.is_none() {
-                        let sample = direct::call("alpha poll", || presenter.poll_alpha())?;
-                        let returned = Instant::now();
-                        if returned >= deadline {
-                            return Err("Direct startup alpha sample exceeded its deadline".into());
+                if !state.prepared {
+                    let capture = state.initial_capture();
+                    direct::call("setup", || presenter.prepare(*target, capture))?;
+                    state.prepared(capture, Instant::now());
+                } else if state.has_completed_sample() {
+                    let startup = state.startup_sample_deadline.is_some();
+                    let applied = state.apply_sample(Instant::now, |region| {
+                        if !startup {
+                            x11::shape::restore_direct_input_shape(conn, window.window, region)?;
                         }
-                        state.service_at = Some((returned + direct::SAMPLE_POLL).min(deadline));
-                        if let Some(sample) = sample {
-                            let region = direct::alpha_region(state.extent, sample)?;
-                            println!(
-                                "[DIRECT] Static coverage sampled: empty={}, spans={}",
-                                region.spans().is_empty(),
-                                region.spans().len()
-                            );
-                            state.region = Some(region);
-                            state.service_at = Some(returned);
-                        }
-                    } else {
-                        // This is the only application point for the pre-map sample.
-                        // Checked setup created the body fenced, and service resumed
-                        // with host events and deadlines checked after GPU polling.
-                        owner.verify_startup_ownership(conn)?;
-                        if let Some(event) = conn.poll_for_event_with_sequence()? {
-                            buffered_event = Some(event);
-                            continue;
-                        }
-                        let now = Instant::now();
-                        if host_deadline.is_some_and(|deadline| now >= deadline) {
-                            continue;
-                        }
-                        if now >= deadline {
-                            return Err(
-                                "Direct initial map exceeded the startup sampling deadline".into(),
-                            );
-                        }
-                        let sequence = window.map(conn)?;
-                        direct_startup_deadline = Some(Instant::now() + Duration::from_secs(5));
-                        state.sample_deadline = None;
-                        state.service_at = None;
-                        runtime.arm_map_input_sync(sequence);
-                        println!("[DIRECT] Initial MapWindow checked at {now:?}");
-                    }
-                } else {
-                    if !window.verified_visible(
-                        conn,
-                        query_desktop_layout(conn, root, atoms, Some(selected_monitor))?
-                            .current_desktop,
-                        atoms.wm_desktop,
-                    )? {
-                        runtime.native_unavailable(conn, window)?;
-                        continue;
-                    }
-                    let actual = window.query_actual_root_geometry(conn, root)?;
-                    if actual.size() != state.extent.size() {
+                        Ok(())
+                    });
+                    if let Err(error) = applied {
                         runtime.invalidate_frame_and_fence(conn, window);
-                        return Err("Direct presentation body resized".into());
+                        return Err(error);
                     }
-                    if !bounds.contains(actual.origin()) {
-                        runtime.placement(conn, root, window, &bounds)?;
+                } else if state.poll_at(now).is_some_and(|deadline| now >= deadline) {
+                    let sample = direct::call("alpha poll", || presenter.poll_alpha())?;
+                    state.note_poll(sample, Instant::now())?;
+                } else if let Some(deadline) = state.startup_sample_deadline {
+                    owner.verify_startup_ownership(conn)?;
+                    if let Some(event) = conn.poll_for_event_with_sequence()? {
+                        buffered_event = Some(event);
                         continue;
+                    }
+                    let now = Instant::now();
+                    if host_deadline.is_some_and(|deadline| now >= deadline) {
+                        continue;
+                    }
+                    if now >= deadline {
+                        return Err(
+                            "Direct initial map exceeded the startup sampling deadline".into()
+                        );
+                    }
+                    let sequence = window.map(conn)?;
+                    direct_startup_deadline = Some(Instant::now() + Duration::from_secs(5));
+                    state.startup_sample_deadline = None;
+                    runtime.arm_map_input_sync(sequence);
+                    println!("[DIRECT] Initial MapWindow checked at {now:?}");
+                } else {
+                    let redraw = state.redraw_at().is_some_and(|deadline| now >= deadline);
+                    if redraw || state.surface_retry_pending() {
+                        if !window.verified_visible(
+                            conn,
+                            query_desktop_layout(conn, root, atoms, Some(selected_monitor))?
+                                .current_desktop,
+                            atoms.wm_desktop,
+                        )? {
+                            runtime.native_unavailable(conn, window)?;
+                            continue;
+                        }
+                        let actual = window.query_actual_root_geometry(conn, root)?;
+                        if actual.size() != state.extent.size() {
+                            runtime.invalidate_frame_and_fence(conn, window);
+                            return Err("Direct presentation body resized".into());
+                        }
+                        if !bounds.contains(actual.origin()) {
+                            runtime.placement(conn, root, window, &bounds)?;
+                            continue;
+                        }
                     }
                     if let Some(event) = conn.poll_for_event_with_sequence()? {
                         buffered_event = Some(event);
                         continue;
                     }
-                    if host_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    let began = Instant::now();
+                    if host_deadline
+                        .into_iter()
+                        .chain(direct_startup_deadline)
+                        .any(|deadline| began >= deadline)
+                    {
                         continue;
                     }
-                    if direct_startup_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                        continue;
+                    let scheduled = if redraw {
+                        None
+                    } else {
+                        let (elapsed, delta, period) = runtime.frame_timing.direct_times(began)?;
+                        let Some(step) = state.step(elapsed, delta, period)? else {
+                            let skipped = runtime
+                                .frame_timing
+                                .finish_direct_opportunity(None, began)?;
+                            state.note_lattice_skips(skipped);
+                            state.note_coverage_hold();
+                            continue;
+                        };
+                        Some((step, elapsed))
+                    };
+                    if scheduled.is_some() {
+                        state.note_scheduled_attempt();
                     }
-                    let outcome = direct::call("present", || presenter.present())?;
-                    state.finish_present(outcome, Instant::now())?;
+                    let outcome = direct::call("present", || {
+                        presenter.present(scheduled.map(|(step, _)| step))
+                    })?;
+                    let returned = Instant::now();
+                    if let Some((step, elapsed)) = scheduled {
+                        let evaluated = !step.delta.is_zero()
+                            && matches!(&outcome, direct::Present::Returned(Some(_)));
+                        let skipped = runtime
+                            .frame_timing
+                            .finish_direct_opportunity(evaluated.then_some(elapsed), returned)?;
+                        state.note_lattice_skips(skipped);
+                    }
+                    state.finish_present(outcome, scheduled, began, returned)?;
                 }
+                // Return through the owner event/deadline path before any
+                // completed alpha is applied or another GPU call is admitted.
                 buffered_event = conn.poll_for_event_with_sequence()?;
                 continue;
             }
@@ -6854,10 +6953,14 @@ fn run_probe(
             }
             continue;
         }
+        let presentation_deadline = if direct.is_some() {
+            direct_deadline
+        } else {
+            runtime.frame_timing.deadline()
+        };
         let timeout = host_deadline
             .into_iter()
-            .chain(runtime.frame_timing.deadline())
-            .chain(direct_deadline)
+            .chain(presentation_deadline)
             .chain(direct_startup_deadline)
             .min();
         wait_x11(conn, timeout)?;
@@ -6867,7 +6970,11 @@ fn run_probe(
         let closing = managed.begin_shutdown(Instant::now());
         outcome = outcome.and_then(|reason| closing.map(|()| reason));
     }
-    runtime.frame_timing.stop();
+    runtime.stop_frame_timing();
+    if let Some(direct) = &runtime.direct {
+        // Stopped timing has already folded its final eligible interval.
+        direct.log_summary(runtime.frame_timing.settled_elapsed());
+    }
     // Settle an internal Recover while its borrowed host still exists. A failed
     // shutdown ownership lookup/publication must enter the same fatal boundary,
     // rather than letting later global cleanup emit a misleading Closing reply.

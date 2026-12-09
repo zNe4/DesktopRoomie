@@ -165,6 +165,56 @@ mod tests {
     };
     use std::time::Duration;
 
+    #[test]
+    fn direct_bands_exactly_cover_canonical_rows_and_respect_request_bounds() {
+        let extent = ClientExtent::new(Size::new(3, 3)).unwrap();
+        for bits in 0..(1 << 9) {
+            let region = HitRegion::new(
+                extent,
+                (0..9).filter_map(|i| {
+                    (bits & (1 << i) != 0).then_some(RowSpan {
+                        y: i / 3,
+                        start_x: i % 3,
+                        end_x: i % 3 + 1,
+                    })
+                }),
+            )
+            .unwrap();
+            let bands = band_rectangles(input_rectangles(&region).unwrap());
+            for y in 0..3 {
+                for x in 0..3 {
+                    let covers = bands
+                        .iter()
+                        .filter(|r| {
+                            let rx = i32::from(r.x);
+                            let ry = i32::from(r.y);
+                            (rx..rx + i32::from(r.width)).contains(&x)
+                                && (ry..ry + i32::from(r.height)).contains(&y)
+                        })
+                        .count();
+                    assert_eq!(covers, usize::from(region.contains(Point::new(x, y))));
+                }
+            }
+            let bytes = 16 + 8 * bands.len();
+            assert!(validate_input_request_size(&bands, bytes).is_ok());
+            assert!(validate_input_request_size(&bands, bytes - 1).is_err());
+        }
+        let extent = ClientExtent::new(Size::new(1024, 1024)).unwrap();
+        let region = HitRegion::new(
+            extent,
+            (0..1024).map(|y| RowSpan {
+                y,
+                start_x: 0,
+                end_x: 1024,
+            }),
+        )
+        .unwrap();
+        let bands = band_rectangles(input_rectangles(&region).unwrap());
+        assert_eq!(bands.len(), 1);
+        let r = bands[0];
+        assert_eq!((r.x, r.y, r.width, r.height), (0, 0, 1024, 1024));
+    }
+
     fn procedural_frame(palette: Palette) -> crate::presentation::PreparedFrame<Vec<u8>> {
         let mut producer = ProceduralProducer::new(palette);
         let request = FrameRequest::new(

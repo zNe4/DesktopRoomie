@@ -987,11 +987,11 @@ fn native_loop_routes_expose_and_buffered_events_before_frame_wait() {
         .split_once("if let Some((target, presenter))")
         .unwrap()
         .1;
-    let direct_present = direct.split_once("presenter.present()").unwrap();
+    let direct_present = direct.split_once("presenter.present(").unwrap();
     assert!(direct_present.0.contains("now >= deadline"));
     assert!(direct_present
         .0
-        .contains("runtime.direct_service_at(window, owner.active().is_some())"));
+        .contains("runtime.direct_service_at(window, owner_busy, now)"));
     assert!(
         direct_present
             .0
@@ -999,15 +999,23 @@ fn native_loop_routes_expose_and_buffered_events_before_frame_wait() {
             .unwrap()
             < direct_present
                 .0
-                .rfind("direct_startup_deadline.is_some_and")
+                .rfind(".chain(direct_startup_deadline)")
                 .unwrap()
     );
     assert!(direct_present
         .1
         .contains("buffered_event = conn.poll_for_event_with_sequence()?;"));
+    assert!(direct.contains("state.note_poll(sample, Instant::now())?"));
+    assert!(
+        direct.find("state.apply_sample(").unwrap()
+            < direct.find("presenter.poll_alpha()").unwrap()
+    );
+    assert!(direct_present.1.contains("continue;"));
     let scheduled = after_present.split_once("FrameKind::Scheduled").unwrap().1;
     assert!(scheduled.contains("conn.poll_for_event_with_sequence()?"));
     assert!(scheduled.contains("buffered_event = Some(event);\n                continue;"));
-    assert!(wait.contains(".chain(runtime.frame_timing.deadline())"));
+    assert!(after_present.contains("let presentation_deadline = if direct.is_some()"));
+    assert!(after_present.contains("direct_deadline\n        } else"));
+    assert!(wait.contains(".chain(presentation_deadline)"));
     assert!(wait.contains("wait_x11(conn, timeout)?"));
 }
