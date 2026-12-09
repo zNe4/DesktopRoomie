@@ -83,6 +83,7 @@ Source inspection: [implemented modules](../experiments/desktop-probe/src/). Hos
 
 | Checkpoint | Evidence and explanation |
 | --- | --- |
+| CP4 direct Vulkan presentation and selective input | [CP4 acceptance record](DesktopRoomie-CP4-ACCEPTANCE.md) |
 | M01 | [ACCEPTANCE](../experiments/desktop-probe/ACCEPTANCE.md); [ENVIRONMENT](../experiments/desktop-probe/ENVIRONMENT.md) |
 | Integrated M02 | [ACCEPTANCE-M02](../experiments/desktop-probe/ACCEPTANCE-M02.md); [M02.5](../experiments/desktop-probe/M02.5-IMPLEMENTATION.md); [M02.6](../experiments/desktop-probe/M02.6-IMPLEMENTATION.md) |
 | M03.1 | [ACCEPTANCE-M03.1](../experiments/desktop-probe/ACCEPTANCE-M03.1.md); [M03.1 implementation](../experiments/desktop-probe/M03.1-IMPLEMENTATION.md) |
