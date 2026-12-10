@@ -2,7 +2,7 @@
 
 Use these entry points to find the implementation and its existing checks. The
 [architecture](ARCHITECTURE.md), [invariants](INVARIANTS.md) and [mission records](INDEX.md)
-define the applicable contracts and evidence boundaries.
+define the applicable contracts and evidence boundaries. The [C2-RF acceptance record](A01-C2-RF-ACCEPTANCE.md) links the reviewed host and renderer identities to the exercised scope.
 
 | Task | Start here | Checks and boundaries |
 | --- | --- | --- |

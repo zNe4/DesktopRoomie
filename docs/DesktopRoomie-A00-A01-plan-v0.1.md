@@ -165,7 +165,7 @@ The sleep pose here is a body action. Needs-driven sleep, reduced senses, fatigu
 | Renderer baseline | [R00-M13 C2-C2](renderer/R00-M13-P2-C2-C2/C2-C2-ACCEPTANCE.md) (accepted) | Synthetic offscreen atlas evidence. [P3](renderer/R00-M13-P3/P3-ACCEPTANCE.md) supplies private static pose evidence. [P4-C1 acceptance](renderer/R00-M13-P4-C1/P4-C1-ACCEPTANCE.md) supplies native playback evidence. A01 presentation and host integration require their own acceptance. |
 | C1 | G1.1–G1.2; G2.1; initial G2.2 | First visible Vanilla slice with controls, size, anchors and valid input coverage |
 | C2 | Accepted physical placement slice of G3.1–G3.2 and G3.4 | Place the body freely in plane mode or let it fall vertically in ground mode. [C2 acceptance](A01-C2-ACCEPTANCE.md) |
-| C2-RF | Approved maintenance direction before C3 | Investigate shared press admission, interruption handling and launch diagnostics under a separate assignment. |
+| C2-RF | Accepted maintenance checkpoint | Shared press admission, explicit interruption handling, launch diagnostics and the canonical renderer arrangement. [C2-RF acceptance](A01-C2-RF-ACCEPTANCE.md) |
 | C3 | G3.3/G3.5; G2.2/G2.3 | Direct movement, sit/rest, pet and poke with Vanilla |
 | C4 | G1.3–G1.5; G3.4 if retained | Layers, workspaces, plane mode and restored preferences |
 | C5 | G2.4; G3.6 | Usable Vanilla baseline and repeatable host/input acceptance subset |

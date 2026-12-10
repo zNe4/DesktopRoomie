@@ -83,6 +83,7 @@ For source and verification entry points, see the [code map](CODEMAP.md). Source
 
 | Checkpoint | Evidence and explanation |
 | --- | --- |
+| A01-C2-RF maintainability and canonical renderer arrangement | [C2-RF acceptance](A01-C2-RF-ACCEPTANCE.md) |
 | A01-C2 physical placement | [C2 acceptance](A01-C2-ACCEPTANCE.md) |
 | CP4 direct Vulkan presentation and selective input | [CP4 acceptance record](DesktopRoomie-CP4-ACCEPTANCE.md) |
 | M01 | [ACCEPTANCE](../experiments/desktop-probe/ACCEPTANCE.md); [ENVIRONMENT](../experiments/desktop-probe/ENVIRONMENT.md) |

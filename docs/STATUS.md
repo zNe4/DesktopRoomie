@@ -2,6 +2,8 @@
 
 ## Accepted foundation and Git identity
 
+**A01-C2-RF — OWNER ACCEPTED, 2026-12-10.** The exact paired maintenance candidates passed independent implementation review, the exercised native regression and canonical installation. Public product `f27f61abebe2a389d406d6cfbbb92d35f07c437c` was published on `a01` with matching CI. The paired private renderer was published to its designated ref. [C2-RF acceptance](A01-C2-RF-ACCEPTANCE.md)
+
 **A01-C2 — OWNER ACCEPTED, 2026-12-10.** Default plane and opt-in vertical gravity passed the exercised native scope. The independently reviewed product is `4160c731b81def363995c6e3fed831565eaa9183` on `a01`, tree `f9ab18ca949254b209a1e146fe2d6a4ca0c6b87e`. The 1024 px exact-fit geometry passed and the owner deferred adjustment of the visible floor gap. Native layout-change and WM-refusal limits remain. [C2 acceptance](A01-C2-ACCEPTANCE.md)
 
 **CP4 — OWNER ACCEPTED, 2026-12-08.** The direct Vulkan host product commit `41bdda30acb703bef0bf86552246a5bd39368e4d` is in the published `a01` ancestry. The published CP4 documentation tip `dd189f9e16b23105bd4e0e909d1f8563efb317b9` passed matching CI. [CP4 acceptance](DesktopRoomie-CP4-ACCEPTANCE.md) · [CP4 publication CI](https://github.com/zNe4/DesktopRoomie/actions/runs/48198289579)
@@ -18,7 +20,7 @@
 
 ## Active work and next gate
 
-C2-RF is the approved roadmap direction before C3. Admission requires a separate assignment. [A01 delivery sequence](DesktopRoomie-A00-A01-plan-v0.1.md#5-suggested-delivery-sequence)
+C2-RF is complete. C3 is the next capability boundary and requires a separate assignment. [A01 delivery sequence](DesktopRoomie-A00-A01-plan-v0.1.md#5-suggested-delivery-sequence)
 
 **DR-W03 — OWNER RATIFIED AND ACTIVE since 2026-11-29 17:20:26 UTC.**
 Installation commit `6339bd489997a981d3bccbdade5c844383f3d38b` on `a01`
