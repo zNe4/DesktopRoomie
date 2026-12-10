@@ -260,17 +260,22 @@ fn test_expired_deadline_with_more_than_64_buffered_unrelated_events() {
     };
     window.in_flight_moves.push_back(Point::new(150, 150));
 
-    let mut awaiting_final_confirmation = Some(Point::new(150, 150));
-    let mut confirmation_deadline = Some(Instant::now() - Duration::from_millis(10));
-    let mut pending_move = None;
-    let mut interaction = InteractionManager::new();
+    let mut runtime = ProbeRuntime::new();
+    runtime.final_target = Some(Point::new(150, 150));
+    runtime.confirmation_deadline = Some(Instant::now() - Duration::from_millis(10));
     // Simulate dragging state
     let bounds = crate::geometry::ValidOriginBounds::new(0, 1000, 0, 1000);
-    let _ =
-        interaction.handle_left_press(Point::new(100, 100), (20, 20), 1000, Point::new(100, 100));
-    interaction.on_grab_acquired();
-    let _ = interaction.handle_motion(Point::new(150, 150), 1010, &bounds);
-    assert!(interaction.is_dragging());
+    let _ = runtime.interaction.handle_left_press(
+        Point::new(100, 100),
+        (20, 20),
+        1000,
+        Point::new(100, 100),
+    );
+    runtime.interaction.on_grab_acquired();
+    let _ = runtime
+        .interaction
+        .handle_motion(Point::new(150, 150), 1010, &bounds);
+    assert!(runtime.interaction.is_dragging());
 
     let mut grab_released = false;
     let mut buffered_event = None;
@@ -282,12 +287,9 @@ fn test_expired_deadline_with_more_than_64_buffered_unrelated_events() {
 
         // Check confirmation deadline at top of loop alongside duration deadline,
         // BEFORE draining/processing another batch
-        let _ = check_confirmation_timeout_with(
-            &mut confirmation_deadline,
+        let _ = runtime.check_confirmation_timeout_with(
             &mut window,
-            &mut awaiting_final_confirmation,
-            &mut interaction,
-            &mut pending_move,
+            Instant::now,
             || Ok((Point::new(100, 100), Size::new(160, 160))), // Live query observes window remained at 100,100 (refusal)
             |_time| {
                 grab_released = true;
@@ -312,13 +314,13 @@ fn test_expired_deadline_with_more_than_64_buffered_unrelated_events() {
 
     // Crucial assertions:
     // 1. Confirmation deadline was processed on loop 1 BEFORE batch 2 drained, not bypassed by continue
-    assert_eq!(confirmation_deadline, None);
+    assert_eq!(runtime.confirmation_deadline, None);
     assert!(grab_released);
     assert!(
-        !interaction.is_dragging(),
+        !runtime.interaction.is_dragging(),
         "Interaction must be cancelled on timeout discrepancy"
     );
-    assert!(awaiting_final_confirmation.is_none());
+    assert!(runtime.final_target.is_none());
     assert!(window.in_flight_moves.is_empty());
     assert_eq!(loops, 2, "Drained 70 events in exactly 2 batches");
 }
@@ -487,17 +489,21 @@ fn test_expired_deadline_query_buffers_release_processes_before_socket_wait() {
     };
     window.in_flight_moves.push_back(Point::new(150, 150));
 
-    let mut interaction = InteractionManager::new();
+    let mut runtime = ProbeRuntime::new();
     let bounds = crate::geometry::ValidOriginBounds::new(0, 1000, 0, 1000);
-    let _ =
-        interaction.handle_left_press(Point::new(100, 100), (20, 20), 1000, Point::new(100, 100));
-    interaction.on_grab_acquired();
-    let _ = interaction.handle_motion(Point::new(150, 150), 1010, &bounds);
-    assert!(interaction.is_dragging());
+    let _ = runtime.interaction.handle_left_press(
+        Point::new(100, 100),
+        (20, 20),
+        1000,
+        Point::new(100, 100),
+    );
+    runtime.interaction.on_grab_acquired();
+    let _ = runtime
+        .interaction
+        .handle_motion(Point::new(150, 150), 1010, &bounds);
+    assert!(runtime.interaction.is_dragging());
 
-    let mut awaiting_final_confirmation = None;
-    let mut confirmation_deadline = Some(Instant::now() - Duration::from_millis(10));
-    let mut pending_move = None;
+    runtime.confirmation_deadline = Some(Instant::now() - Duration::from_millis(10));
     let mut buffered_event: Option<Event> = None;
 
     // Simulated x11rb internal event queue
@@ -536,16 +542,14 @@ fn test_expired_deadline_query_buffers_release_processes_before_socket_wait() {
         Ok((Point::new(100, 100), Size::new(160, 160))) // Live query observes discrepancy
     };
 
-    check_confirmation_timeout_with(
-        &mut confirmation_deadline,
-        &mut window,
-        &mut awaiting_final_confirmation,
-        &mut interaction,
-        &mut pending_move,
-        query_buffers_release,
-        |_time| Ok(()),
-    )
-    .unwrap();
+    runtime
+        .check_confirmation_timeout_with(
+            &mut window,
+            Instant::now,
+            query_buffers_release,
+            |_time| Ok(()),
+        )
+        .unwrap();
 
     // 2. Final empty-event check BEFORE waiting on socket:
     let should_continue = if buffered_event.is_some() {
@@ -583,7 +587,7 @@ fn test_expired_deadline_query_buffers_release_processes_before_socket_wait() {
     for ev in batch2 {
         if let Event::ButtonRelease(rel) = ev {
             assert_eq!(rel.detail, 1);
-            let _ = interaction.handle_left_release(
+            let _ = runtime.interaction.handle_left_release(
                 Point::new(rel.root_x as i32, rel.root_y as i32),
                 (rel.event_x, rel.event_y),
                 rel.time,
@@ -597,7 +601,7 @@ fn test_expired_deadline_query_buffers_release_processes_before_socket_wait() {
         release_processed,
         "Buffered release must be processed before any socket wait"
     );
-    assert!(interaction.is_idle());
+    assert!(runtime.interaction.is_idle());
 }
 pub(super) fn test_window() -> ManagedProbeWindow {
     ManagedProbeWindow {

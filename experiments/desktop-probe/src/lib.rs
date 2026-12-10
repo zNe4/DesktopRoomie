@@ -15,6 +15,8 @@ pub mod managed_supervisor;
 pub mod managed_vulkan;
 #[cfg(feature = "managed-supervisor-fixture")]
 mod managed_vulkan_evidence;
+mod movement;
+mod runtime_movement;
 #[cfg(feature = "managed-supervisor-fixture")]
 use managed_vulkan_evidence::{Capture, Kind};
 pub mod presentation;
@@ -721,6 +723,7 @@ fn start_body(
         let period = state.configure_rate(refresh)?;
         runtime.frame_timing.rearm_direct(now, period)?;
         runtime.direct = Some(state);
+        runtime.ground = launch.movement.ground();
     } else {
         let renderer = renderer_resource.insert(Renderer::new(conn, probe_window.window, extent)?);
         runtime.present_frame(
@@ -777,7 +780,7 @@ fn start_body(
         }),
         owner,
         valid_bounds,
-        layout.usable_area,
+        layout,
         #[cfg(feature = "managed-supervisor-fixture")]
         alpha_vis,
     )
@@ -985,6 +988,8 @@ struct InputPlacement {
 struct ProbeRuntime {
     frames: FrameGeometry,
     direct: Option<direct::DirectBody>,
+    ground: Option<movement::GroundMovement>,
+    autonomous_step: bool,
     frame_timing: FrameTiming,
     animated_shape_limit: Option<usize>,
     interaction: InteractionManager,
@@ -1135,6 +1140,8 @@ impl ProbeRuntime {
         Self {
             frames: FrameGeometry::new(extent),
             direct: None,
+            ground: None,
+            autonomous_step: false,
             frame_timing,
             animated_shape_limit: None,
             interaction: InteractionManager::new(),
@@ -1240,6 +1247,7 @@ impl ProbeRuntime {
         release: impl FnOnce(&Self, &ManagedProbeWindow) -> Result<(), HostError>,
         destroy: impl FnOnce(&MenuPopup) -> Result<(), HostError>,
     ) -> Result<(), HostError> {
+        self.ground_evaluation_needed();
         self.input_fence.blocked = true;
         self.input_fence.empty_confirmed = false;
         self.pending_map_input = None; // stale startup MapNotify cannot enable a remap
@@ -1371,14 +1379,12 @@ impl ProbeRuntime {
         release: impl FnOnce(&mut PointerCaptureTracker) -> Result<(), HostError>,
     ) -> Result<(), HostError> {
         self.safety.clear();
-        cancel_movement_with(
-            &mut self.interaction,
-            &mut self.pending_move,
-            &mut self.final_target,
-            &mut self.confirmation_deadline,
-            window,
-            |_| release(&mut self.pointer),
-        )
+        self.interaction.cancel(x11rb::CURRENT_TIME);
+        self.retire_ordinary_movement(window);
+        if let Some(ground) = &mut self.ground {
+            ground.retire_fall();
+        }
+        release(&mut self.pointer)
     }
 
     fn cancel(
@@ -1690,6 +1696,9 @@ impl ProbeRuntime {
         window: &mut ManagedProbeWindow,
     ) -> Result<(), HostError> {
         let timing = self.interrupt_frame_eligibility(Instant::now());
+        if self.body != BodyAvailability::Unavailable {
+            self.ground_evaluation_needed();
+        }
         self.body = BodyAvailability::Unavailable;
         self.correction = None;
         let safety = if self.input_fence.blocked {
@@ -1758,6 +1767,15 @@ impl ProbeRuntime {
             return Ok(());
         }
         let actual = window.query_actual_root_geometry(conn, root)?;
+        self.placement_snapshot(conn, window, actual, bounds)
+    }
+    fn placement_snapshot(
+        &mut self,
+        conn: &impl Connection,
+        window: &mut ManagedProbeWindow,
+        actual: crate::geometry::Rect,
+        bounds: &crate::geometry::ValidOriginBounds,
+    ) -> Result<(), HostError> {
         if actual.size() != self.committed_size()? {
             self.invalidate_frame_and_fence(conn, window);
             return Err(format!(
@@ -5418,6 +5436,9 @@ fn route_owner_request<C: Connection>(
                 // Admission and terminal completion can both happen in this
                 // call, so the next event boundary alone cannot see the pause.
                 host.runtime.interrupt_frame_eligibility(Instant::now())?;
+                // Keep native tracking for the control's existing placement
+                // admission and fence, but retire the trajectory's clock.
+                host.runtime.ground_evaluation_needed();
             }
             service_owner_operation(owner, host)
         },
@@ -5793,13 +5814,14 @@ fn run_probe(
     mut direct: Option<(direct::NativeTarget<'_>, &mut dyn direct::Presenter)>,
     owner: &mut ControlWindow,
     initial_bounds: crate::geometry::ValidOriginBounds,
-    initial_area: crate::geometry::Rect,
+    initial_layout: x11::monitors::DesktopLayout,
     #[cfg(feature = "managed-supervisor-fixture")] alpha_visual: x11::visual::AlphaVisualInfo,
 ) -> Result<(), HostError> {
     let root = screen.root;
     let layer_atoms = LayerAtoms::intern(conn)?;
     let visibility_atoms = x11::visibility::VisibilityAtoms::intern(conn)?;
-    let mut usable_area = initial_area;
+    let mut usable_area = initial_layout.usable_area;
+    let mut current_desktop = initial_layout.current_desktop;
     let mut bounds = initial_bounds;
     let mut buffered_event = None;
     let duration_deadline = probe_duration_deadline(Instant::now(), duration_secs)?;
@@ -5888,12 +5910,9 @@ fn run_probe(
             } else {
                 let window_id = window.window;
                 let expected = runtime.committed_size();
-                let confirmation = check_confirmation_timeout_with(
-                    &mut runtime.confirmation_deadline,
+                let confirmation = runtime.check_confirmation_timeout_with(
                     window,
-                    &mut runtime.final_target,
-                    &mut runtime.interaction,
-                    &mut runtime.pending_move,
+                    Instant::now,
                     || {
                         let actual = ManagedProbeWindow::query_window_actual_root_geometry(
                             conn, window_id, root,
@@ -5903,7 +5922,11 @@ fn run_probe(
                         }
                         Ok((actual.origin(), actual.size()))
                     },
-                    |time| runtime.pointer.release_if_held(conn, time).map(|_| ()),
+                    |pointer| {
+                        pointer
+                            .release_if_held(conn, x11rb::CURRENT_TIME)
+                            .map(|_| ())
+                    },
                 );
                 if let Err(error) = confirmation {
                     runtime.invalidate_frame_and_fence(conn, window);
@@ -6196,27 +6219,52 @@ fn run_probe(
                 continue;
             }
             let body_right = matches!(&event, Event::ButtonPress(ev) if ev.event == window.window && ev.detail == 3);
+            let layout_event = relevant_layout_event(&event, root, window.window, atoms);
+            // A redundant layout report must not retire autonomous tracking.
+            // For a fall, classify the refreshed layout before cancelling it.
+            let ground_motion = runtime.ground_owns_motion();
+            let classify_ground_layout = ground_motion && layout_event;
+            let unrelated_to_ground =
+                ground_motion && matches!(&event, Event::ClientMessage(_) | Event::UnmapNotify(_));
             if interrupts_pending_movement(&event, root, window.window, atoms)
                 && (!body_right || right_cancelled)
+                && !classify_ground_layout
+                && !unrelated_to_ground
             {
                 runtime.cancel(conn, window, "host or right-button interruption")?;
             } else if !matches!(event, Event::MotionNotify(_)) {
                 runtime.flush_move(conn, window)?;
             }
-            if relevant_layout_event(&event, root, window.window, atoms) {
+            if layout_event {
                 let layout = query_desktop_layout(conn, root, atoms, Some(selected_monitor))?;
                 usable_area = layout.usable_area;
-                bounds = checked_probe_bounds(usable_area, runtime.committed_size()?)?;
+                let next_bounds = checked_probe_bounds(usable_area, runtime.committed_size()?)?;
+                let placement_changed =
+                    next_bounds != bounds || current_desktop != layout.current_desktop;
+                bounds = next_bounds;
+                current_desktop = layout.current_desktop;
+                if placement_changed {
+                    runtime.interrupt_ground(window);
+                }
                 if !matches!(
                     runtime.body,
                     BodyAvailability::AwaitingMap | BodyAvailability::Unavailable
                 ) {
                     runtime.interrupt_frame_eligibility(Instant::now())?;
-                    if window.verified_visible(conn, layout.current_desktop, atoms.wm_desktop)? {
+                    if !window.verified_visible(conn, current_desktop, atoms.wm_desktop)? {
+                        runtime.native_unavailable(conn, window)?;
+                    } else if classify_ground_layout && !placement_changed {
+                        // Preserve the fall through redundant reports, while
+                        // retaining the host's live extent and bounds checks.
+                        let actual = window.query_actual_root_geometry(conn, root)?;
+                        if actual.size() != runtime.committed_size()?
+                            || !bounds.contains(actual.origin())
+                        {
+                            runtime.placement_snapshot(conn, window, actual, &bounds)?;
+                        }
+                    } else {
                         runtime.body = BodyAvailability::Validating;
                         runtime.placement(conn, root, window, &bounds)?;
-                    } else {
-                        runtime.native_unavailable(conn, window)?;
                     }
                 }
                 continue;
@@ -6228,6 +6276,7 @@ fn run_probe(
                         BodyAvailability::Ready | BodyAvailability::Validating
                     )
                 {
+                    let previous_layer = runtime.layers.observed;
                     service_layer(
                         conn,
                         &layer_atoms,
@@ -6236,6 +6285,11 @@ fn run_probe(
                         &mut runtime.layers,
                         None,
                     )?;
+                    if runtime.layers.observed.is_some()
+                        && runtime.layers.observed != previous_layer
+                    {
+                        runtime.interrupt_ground(window);
+                    }
                 }
                 continue;
             }
@@ -6335,9 +6389,11 @@ fn run_probe(
                     if runtime.managed.is_some() {
                         runtime.interrupt_frame_eligibility(Instant::now())?;
                     }
+                    runtime.ground_evaluation_needed();
                     runtime.cancel(conn, window, "map verification")?;
                     let layout = query_desktop_layout(conn, root, atoms, Some(selected_monitor))?;
                     usable_area = layout.usable_area;
+                    current_desktop = layout.current_desktop;
                     bounds = checked_probe_bounds(usable_area, runtime.committed_size()?)?;
                     if window.verified_visible(conn, layout.current_desktop, atoms.wm_desktop)? {
                         // The initial checked blit can precede the WM's actual map.
@@ -6384,6 +6440,7 @@ fn run_probe(
                     ) {
                         continue;
                     }
+                    let target_was_pending = runtime.ordinary_target_pending(window);
                     match window.handle_configure_notify(
                         conn,
                         root,
@@ -6397,29 +6454,16 @@ fn run_probe(
                             )
                             .into());
                         }
-                        _ if runtime.correction.is_some() => {} // fixed deadline verifies the live position
-                        ConfigureReconciliation::Confirmed { origin, .. } => {
-                            if window.in_flight_moves.is_empty() {
-                                if runtime.final_target.is_some_and(|target| target != origin) {
-                                    runtime.cancel(conn, window, "final-position mismatch")?;
-                                } else {
-                                    runtime.final_target = None;
-                                    runtime.confirmation_deadline = None;
-                                }
+                        reconciliation => {
+                            if let Some(reason) = runtime.settle_ordinary_notification(
+                                window,
+                                reconciliation,
+                                target_was_pending,
+                                Instant::now(),
+                            ) {
+                                runtime.cancel(conn, window, reason)?;
                             }
                         }
-                        ConfigureReconciliation::GenuineMismatch {
-                            requested,
-                            confirmed,
-                        } => {
-                            eprintln!("[WARN] WM adjusted movement: requested {requested}, confirmed {confirmed}");
-                            runtime.cancel(conn, window, "WM movement mismatch")?;
-                        }
-                        ConfigureReconciliation::InFlightCatchUp { .. } => {
-                            runtime.confirmation_deadline =
-                                Some(Instant::now() + CONFIRMATION_TIMEOUT);
-                        }
-                        ConfigureReconciliation::StaleHistorical { .. } => {}
                     }
                 }
                 Event::MotionNotify(ev) if ev.event == window.window && runtime.accepts_input() => {
@@ -6449,6 +6493,7 @@ fn run_probe(
                         continue;
                     }
                     let on_body = runtime.initial_body_hit(&ev, root);
+                    runtime.retire_ground_before_press(window, &ev, on_body, right_cancelled);
                     match ev.detail {
                         1 if on_body
                             && held_buttons(ev.state) == 0
@@ -6561,16 +6606,7 @@ fn run_probe(
                             }
                             runtime.pointer.release_if_held(conn, time)?;
                             runtime.safety.clear();
-                            if window.in_flight_moves.is_empty()
-                                && window.confirmed_origin() == target
-                            {
-                                runtime.final_target = None;
-                                runtime.confirmation_deadline = None;
-                            } else {
-                                runtime.final_target = Some(target);
-                                runtime.confirmation_deadline =
-                                    Some(Instant::now() + CONFIRMATION_TIMEOUT);
-                            }
+                            runtime.finish_drag_placement(window, target, Instant::now());
                             println!("[INPUT] Drag released at requested origin {target}");
                         }
                         HostAction::ReleaseGrabAndToggleColor { time } => {
@@ -6767,6 +6803,7 @@ fn run_probe(
             .chain(remote_deadline(owner))
             .min();
         let mut direct_deadline = None;
+        let mut movement_deadline = None;
         if let Some((target, presenter)) = direct.as_mut() {
             let now = Instant::now();
             if host_deadline.is_some_and(|deadline| now >= deadline) {
@@ -6793,12 +6830,54 @@ fn run_probe(
                     && direct_startup_deadline.is_none_or(|deadline| now < deadline)
                 {
                     owner.publish_ready(conn)?;
+                    runtime.ground_evaluation_needed();
                     direct_startup_deadline = None;
                     println!("[DIRECT] Startup Ready published at {now:?}");
                 }
                 continue;
             }
 
+            if runtime.ground_eligible(window, !owner.is_starting(), owner_busy) {
+                let body = window.window;
+                if runtime.evaluate_ground_with(
+                    window,
+                    &bounds,
+                    || {
+                        let actual = ManagedProbeWindow::query_window_actual_root_geometry(
+                            conn, body, root,
+                        )?;
+                        buffered_event = conn.poll_for_event_with_sequence()?;
+                        if buffered_event.is_some()
+                            || host_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                        {
+                            return Ok(None);
+                        }
+                        Ok(Some(actual))
+                    },
+                    |runtime, window, actual| {
+                        runtime.placement_snapshot(conn, window, actual, &bounds)
+                    },
+                    Instant::now,
+                )? {
+                    continue;
+                }
+                if runtime.service_ground_step_with(window, Instant::now, |window, target| {
+                    window.configure_position(conn, target)
+                })? {
+                    // Return to events, confirmation and host deadlines
+                    // before reconsidering presentation.
+                    conn.flush()?;
+                    buffered_event = conn.poll_for_event_with_sequence()?;
+                    continue;
+                }
+                movement_deadline = runtime
+                    .ground
+                    .as_ref()
+                    .and_then(movement::GroundMovement::deadline);
+            }
+            if movement_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                continue;
+            }
             runtime.refresh_frame_eligibility(now, window, owner_busy)?;
             direct_deadline = runtime.direct_service_at(window, owner_busy, now);
             if direct_deadline.is_some_and(|deadline| now >= deadline) {
@@ -6871,6 +6950,7 @@ fn run_probe(
                     let began = Instant::now();
                     if host_deadline
                         .into_iter()
+                        .chain(movement_deadline)
                         .chain(direct_startup_deadline)
                         .any(|deadline| began >= deadline)
                     {
@@ -6961,6 +7041,7 @@ fn run_probe(
         let timeout = host_deadline
             .into_iter()
             .chain(presentation_deadline)
+            .chain(movement_deadline)
             .chain(direct_startup_deadline)
             .min();
         wait_x11(conn, timeout)?;
@@ -6969,6 +7050,9 @@ fn run_probe(
     if let Some(managed) = &mut runtime.managed {
         let closing = managed.begin_shutdown(Instant::now());
         outcome = outcome.and_then(|reason| closing.map(|()| reason));
+    }
+    if let Some(ground) = &mut runtime.ground {
+        ground.request_stop();
     }
     runtime.stop_frame_timing();
     if let Some(direct) = &runtime.direct {
@@ -7123,64 +7207,6 @@ fn publish_ready_if(
         publish()?;
     }
     Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn cancel_movement_with(
-    interaction: &mut InteractionManager,
-    pending_move: &mut Option<Point>,
-    final_target: &mut Option<Point>,
-    deadline: &mut Option<Instant>,
-    window: &mut ManagedProbeWindow,
-    release: impl FnOnce(u32) -> Result<(), HostError>,
-) -> Result<(), HostError> {
-    interaction.cancel(x11rb::CURRENT_TIME);
-    *pending_move = None;
-    *final_target = None;
-    *deadline = None;
-    window.cancel_in_flight_moves();
-    release(x11rb::CURRENT_TIME)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn check_confirmation_timeout_with<F, R>(
-    confirmation_deadline: &mut Option<Instant>,
-    window: &mut ManagedProbeWindow,
-    final_target: &mut Option<Point>,
-    interaction: &mut InteractionManager,
-    pending_move: &mut Option<Point>,
-    mut query: F,
-    release: R,
-) -> Result<bool, HostError>
-where
-    F: FnMut() -> Result<(Point, Size), HostError>,
-    R: FnOnce(u32) -> Result<(), HostError>,
-{
-    if !confirmation_deadline.is_some_and(|dl| Instant::now() >= dl) {
-        return Ok(false);
-    }
-    let (live, size) = query()?;
-    let rec = window.reconcile_live_snapshot(live, size);
-    if matches!(rec, ConfigureReconciliation::Confirmed { .. })
-        && final_target.is_none_or(|target| target == live)
-    {
-        *final_target = None;
-        *confirmation_deadline = None;
-    } else {
-        eprintln!(
-            "[WARN] Movement confirmation mismatch: requested {}, confirmed {live}; cancelling",
-            window.requested_origin()
-        );
-        cancel_movement_with(
-            interaction,
-            pending_move,
-            final_target,
-            confirmation_deadline,
-            window,
-            release,
-        )?;
-    }
-    Ok(true)
 }
 
 fn run_diagnostics(

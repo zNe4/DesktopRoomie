@@ -57,6 +57,8 @@ pub trait Presenter {
     fn shutdown(&mut self) -> Result<(), HostError>;
 }
 
+pub use crate::movement::{MovementMode, MovementSettings};
+
 /// Run the existing desktop owner with a direct presenter and one
 /// explicit display selection for the host and presenter. For the initial
 /// X11 envelope, both clients use a local display number and optional screen.
@@ -64,6 +66,24 @@ pub fn run(
     display: &str,
     extent: ClientExtent,
     settings: Settings,
+    presenter: &mut dyn Presenter,
+) -> Result<(), HostError> {
+    run_with_movement(
+        display,
+        extent,
+        settings,
+        MovementSettings::default(),
+        presenter,
+    )
+}
+
+/// Run the direct host with validated physical movement settings and independent
+/// presentation pacing. The same host owns input, placement and confirmation.
+pub fn run_with_movement(
+    display: &str,
+    extent: ClientExtent,
+    settings: Settings,
+    movement: MovementSettings,
     presenter: &mut dyn Presenter,
 ) -> Result<(), HostError> {
     settings.periods(60.0)?;
@@ -95,6 +115,7 @@ pub fn run(
             display,
             extent,
             settings,
+            movement,
             presenter,
         }),
         #[cfg(feature = "managed-supervisor-fixture")]
@@ -111,6 +132,7 @@ pub(crate) struct Launch<'a> {
     pub display: &'a str,
     pub extent: ClientExtent,
     pub settings: Settings,
+    pub movement: MovementSettings,
     pub presenter: &'a mut dyn Presenter,
 }
 
