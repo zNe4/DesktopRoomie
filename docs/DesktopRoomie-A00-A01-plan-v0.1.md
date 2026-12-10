@@ -153,7 +153,7 @@ The existing private Vanilla Spine export (.skel, .atlas, .png) is the initial a
 
 **Order:** G3.1 → G3.2 → G3.3 → G3.4/G3.5 → G3.6 on Vanilla; then G2.5–G2.7; then G3.7 on both. G3 requires G1 controls/bounds and the corresponding G2 assets. Early interactions can use provisional poses. The same G3 code owns gestures, moving/gravity, floor and idle scheduling for both renderers; capability-aware mappings may differ, but behavior must not branch on character names or model formats.
 
-Plane mode is a proposed small extension because the client asked for it and it reuses movement capabilities. If it proves larger than that, it becomes a named follow-up minigoal rather than delaying the core interaction loop indefinitely.
+C2 delivers the placement portion of plane mode as the direct-host default and adds optional vertical gravity. Directed movement and user-facing live mode selection remain future work. [C2 acceptance](A01-C2-ACCEPTANCE.md)
 
 The sleep pose here is a body action. Needs-driven sleep, reduced senses, fatigue, hunger, preferences, and meaningful reasons to approach/retreat remain in later adventures. A01's scheduler is intentionally replaceable by those systems.
 
@@ -164,7 +164,8 @@ The sleep pose here is a body action. Needs-driven sleep, reduced senses, fatigu
 | C0 | A00 (accepted) | A technical body demonstrating verified platform capabilities |
 | Renderer baseline | [R00-M13 C2-C2](renderer/R00-M13-P2-C2-C2/C2-C2-ACCEPTANCE.md) (accepted) | Synthetic offscreen atlas evidence. [P3](renderer/R00-M13-P3/P3-ACCEPTANCE.md) supplies private static pose evidence. [P4-C1 acceptance](renderer/R00-M13-P4-C1/P4-C1-ACCEPTANCE.md) supplies native playback evidence. A01 presentation and host integration require their own acceptance. |
 | C1 | G1.1–G1.2; G2.1; initial G2.2 | First visible Vanilla slice with controls, size, anchors and valid input coverage |
-| C2 | G3.1–G3.2; G2.2/G2.3 | Pick up, hold, fall and land with Vanilla |
+| C2 | Accepted physical placement slice of G3.1–G3.2 and G3.4 | Place the body freely in plane mode or let it fall vertically in ground mode. [C2 acceptance](A01-C2-ACCEPTANCE.md) |
+| C2-RF | Approved maintenance direction before C3 | Investigate shared press admission, interruption handling and launch diagnostics under a separate assignment. |
 | C3 | G3.3/G3.5; G2.2/G2.3 | Direct movement, sit/rest, pet and poke with Vanilla |
 | C4 | G1.3–G1.5; G3.4 if retained | Layers, workspaces, plane mode and restored preferences |
 | C5 | G2.4; G3.6 | Usable Vanilla baseline and repeatable host/input acceptance subset |
@@ -172,7 +173,9 @@ The sleep pose here is a body action. Needs-driven sleep, reduced senses, fatigu
 | C7 | Remaining G2.6; G2.7 | Hina on the same host; safely switch between Vanilla and Hina |
 | C8 | G3.7 | A01 companion release: both packs pass the shared acceptance gates |
 
-These C labels are local to the A01 delivery sequence, not R00-M13 renderer checkpoints. C0 is historical; C1–C8 are future proposed checkpoints. Work through one checkpoint at a time. Within a checkpoint, interleave only the connected host/body/interaction slices necessary for the runnable result. C5 is now the Vanilla baseline, not A01 completion; C6–C8 are sequential additions. Each checkpoint receives a bounded approved mission or sequence of missions. Exact files, libraries, commands and acceptance thresholds are selected from evidence when that checkpoint starts.
+These C labels are local to the A01 delivery sequence, not R00-M13 renderer checkpoints. C0 and the bounded C2 placement slice are accepted. The remaining checkpoints and deferred C1 sizing and geometry work require separate assignments. Work through one checkpoint at a time. Within a checkpoint, interleave only the connected host/body/interaction slices necessary for the runnable result. C5 is now the Vanilla baseline, not A01 completion; C6–C8 are sequential additions. Each checkpoint receives a bounded approved mission or sequence of missions. Exact files, libraries, commands and acceptance thresholds are selected from evidence when that checkpoint starts.
+
+Future facing selection must support per-pack horizontal inversion. Future animation configuration must support action-to-clip mappings and configurable clip ranges. C1 sizing and geometry, including anchors and raised floors, remain deferred. The tested artwork’s 1024 px floor alignment can be revisited when a concrete product need arises.
 
 ## 6. A01 acceptance session
 

@@ -2,7 +2,9 @@
 
 ## Accepted foundation and Git identity
 
-**CP4 — OWNER ACCEPTED, 2026-12-08.** The direct Vulkan host is committed locally on `a01` at `41bdda30acb703bef0bf86552246a5bd39368e4d`, tree `8a56343fc9a7a9971c4102e71d17c7e859a6527d`. The separately maintained presenter qualified against private product tree `46b78b2aa92d5e994827774949ceb48b4388401b`. The [CP4 acceptance record](DesktopRoomie-CP4-ACCEPTANCE.md) binds the executable, cumulative evidence and qualifications. Publication and matching CI for this local product commit are pending.
+**A01-C2 — OWNER ACCEPTED, 2026-12-10.** Default plane and opt-in vertical gravity passed the exercised native scope. The independently reviewed product is `4160c731b81def363995c6e3fed831565eaa9183` on `a01`, tree `f9ab18ca949254b209a1e146fe2d6a4ca0c6b87e`. The 1024 px exact-fit geometry passed and the owner deferred adjustment of the visible floor gap. Native layout-change and WM-refusal limits remain. [C2 acceptance](A01-C2-ACCEPTANCE.md)
+
+**CP4 — OWNER ACCEPTED, 2026-12-08.** The direct Vulkan host product commit `41bdda30acb703bef0bf86552246a5bd39368e4d` is in the published `a01` ancestry. The published CP4 documentation tip `dd189f9e16b23105bd4e0e909d1f8563efb317b9` passed matching CI. [CP4 acceptance](DesktopRoomie-CP4-ACCEPTANCE.md) · [CP4 publication CI](https://github.com/zNe4/DesktopRoomie/actions/runs/48198289579)
 
 **D3-E-B — TECHNICALLY ACCEPTED — OWNER APPROVED, 2026-12-06.** The published product candidate is `499658d982cad2c1798e7917f3526ab109f44178` on `a01`, tree `1f9a3022abd653b98df25502c29f3a66753e435a`. Matching CI 47578960734, independent implementation review and qualified independent native review passed. Integrity reconciliation satisfied the owner’s acceptance condition. The [D3-E-B acceptance record](A01-C1-C-B2-D3-E-B-ACCEPTANCE.md) gives the qualified scope and [cadence-only supersession](A01-C1-C-B2-D3-E-B-ACCEPTANCE.md#cadence-only-supersession). The documentation successor awaits review and publication authorization.
 
@@ -15,6 +17,8 @@
 **Publication reconciliation, 2026-11-26:** read-only `git ls-remote origin` for `main`, `a01`, `dr-w01` and `checkpoint/d3c-i2` returned `a01` at `4dc65ca8a80d1b0bd29a88b29cb3724b78eaeeaa`, `main` at `4fe0ba519607626324be64210cae446b0dee9b92`, and the checkpoint at `197126db36190cfe72f46febfed7ae31c947b8a7`; no `dr-w01` remote ref was returned. Thus D3-B is published on `a01`; historical “publication pending” labels in its acceptance record and older documents describe their original checkpoint. This observation supplies no new CI, independent documentation-review or merge result. No Git mutation was performed.
 
 ## Active work and next gate
+
+C2-RF is the approved roadmap direction before C3. Admission requires a separate assignment. [A01 delivery sequence](DesktopRoomie-A00-A01-plan-v0.1.md#5-suggested-delivery-sequence)
 
 **DR-W03 — OWNER RATIFIED AND ACTIVE since 2026-11-29 17:20:26 UTC.**
 Installation commit `6339bd489997a981d3bccbdade5c844383f3d38b` on `a01`
