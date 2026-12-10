@@ -4,7 +4,95 @@ use super::*;
 use crate::geometry::{Rect, ValidOriginBounds};
 use crate::movement::GroundMovement;
 
+pub(super) enum MovementInterruption {
+    CancelGesture,
+    Flush,
+    KeepCoalescing,
+}
+
+/// The existing loop-local placement facts borrowed for one layout report.
+pub(super) struct LayoutPlacement<'a> {
+    pub area: &'a mut Rect,
+    pub bounds: &'a mut ValidOriginBounds,
+    pub current_desktop: &'a mut u32,
+    pub ground_motion: bool,
+}
+
+/// Classify the ordinary dispatch path after lifecycle and stale-right
+/// routing. The owner keeps a separate conservative lookahead policy.
+pub(super) fn movement_interruption(
+    event: &Event,
+    body: u32,
+    right_cancelled: bool,
+    layout: bool,
+    ground_motion: bool,
+    interrupts: bool,
+) -> MovementInterruption {
+    let body_right = matches!(event, Event::ButtonPress(ev) if ev.event == body && ev.detail == 3);
+    let retain_ground = ground_motion
+        && (layout || matches!(event, Event::ClientMessage(_) | Event::UnmapNotify(_)));
+    if interrupts && (!body_right || right_cancelled) && !retain_ground {
+        MovementInterruption::CancelGesture
+    } else if matches!(event, Event::MotionNotify(_)) {
+        MovementInterruption::KeepCoalescing
+    } else {
+        MovementInterruption::Flush
+    }
+}
+
 impl ProbeRuntime {
+    /// Refresh the selected output and apply one ordinary layout report. A
+    /// redundant report preserves an autonomous request while the live extent
+    /// and origin remain safe. Native placement owns correction and fencing.
+    pub(super) fn refresh_ordinary_layout(
+        &mut self,
+        conn: &impl Connection,
+        window: &mut ManagedProbeWindow,
+        root: u32,
+        atoms: &x11::monitors::LayoutAtoms,
+        selected_monitor: u32,
+        mut placement: LayoutPlacement<'_>,
+    ) -> Result<(), HostError> {
+        let layout = query_desktop_layout(conn, root, atoms, Some(selected_monitor))?;
+        *placement.area = layout.usable_area;
+        let next_bounds = checked_probe_bounds(*placement.area, self.committed_size()?)?;
+        let placement_changed =
+            self.apply_layout_bounds(window, &mut placement, next_bounds, layout.current_desktop);
+        if matches!(
+            self.body,
+            BodyAvailability::AwaitingMap | BodyAvailability::Unavailable
+        ) {
+            return Ok(());
+        }
+        self.interrupt_frame_eligibility(Instant::now())?;
+        if !window.verified_visible(conn, *placement.current_desktop, atoms.wm_desktop)? {
+            self.native_unavailable(conn, window)?;
+        } else if placement.ground_motion && !placement_changed {
+            let actual = window.query_actual_root_geometry(conn, root)?;
+            if !layout_geometry_safe(actual, self.committed_size()?, placement.bounds) {
+                self.placement_snapshot(conn, window, actual, placement.bounds)?;
+            }
+        } else {
+            self.body = BodyAvailability::Validating;
+            self.placement(conn, root, window, placement.bounds)?;
+        }
+        Ok(())
+    }
+
+    fn apply_layout_bounds(
+        &mut self,
+        window: &mut ManagedProbeWindow,
+        placement: &mut LayoutPlacement<'_>,
+        next_bounds: ValidOriginBounds,
+        current_desktop: u32,
+    ) -> bool {
+        let changed = placement.update(next_bounds, current_desktop);
+        if changed {
+            self.interrupt_ground(window);
+        }
+        changed
+    }
+
     /// Shared native retirement. Queued notifications may still arrive and are
     /// reconciled by the ordinary window tracker.
     pub(super) fn retire_ordinary_movement(&mut self, window: &mut ManagedProbeWindow) {
@@ -31,27 +119,6 @@ impl ProbeRuntime {
         self.ground_evaluation_needed();
         if self.autonomous_step {
             self.retire_ordinary_movement(window);
-        }
-    }
-
-    pub(super) fn retire_ground_before_press(
-        &mut self,
-        window: &mut ManagedProbeWindow,
-        event: &x11rb::protocol::xproto::ButtonPressEvent,
-        on_body: bool,
-        right_cancelled: bool,
-    ) {
-        if on_body
-            && matches!(event.detail, 1 | 3)
-            && !right_cancelled
-            && held_buttons(event.state) == 0
-            && !self.pointer.is_grabbed()
-            && matches!(
-                self.interaction.state(),
-                InteractionState::Idle | InteractionState::SuppressedUntilRelease { .. }
-            )
-        {
-            self.interrupt_ground(window);
         }
     }
 
@@ -245,6 +312,19 @@ impl ProbeRuntime {
         self.confirmation_deadline = Some(now() + CONFIRMATION_TIMEOUT);
         Ok(true)
     }
+}
+
+impl LayoutPlacement<'_> {
+    fn update(&mut self, bounds: ValidOriginBounds, current_desktop: u32) -> bool {
+        let changed = bounds != *self.bounds || current_desktop != *self.current_desktop;
+        *self.bounds = bounds;
+        *self.current_desktop = current_desktop;
+        changed
+    }
+}
+
+fn layout_geometry_safe(actual: Rect, expected: Size, bounds: &ValidOriginBounds) -> bool {
+    actual.size() == expected && bounds.contains(actual.origin())
 }
 
 #[cfg(test)]

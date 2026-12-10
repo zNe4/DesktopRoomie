@@ -183,6 +183,14 @@ impl InteractionManager {
         self.state
     }
 
+    /// Pure eligibility shared by the host press decision and both handlers.
+    pub(crate) fn admits_new_body_press(&self) -> bool {
+        matches!(
+            self.state,
+            InteractionState::Idle | InteractionState::SuppressedUntilRelease { .. }
+        )
+    }
+
     pub fn is_dragging(&self) -> bool {
         matches!(self.state, InteractionState::Dragging { .. })
     }
@@ -214,26 +222,22 @@ impl InteractionManager {
         time: u32,
         body_origin: Point,
     ) -> HostAction {
-        match self.state {
-            InteractionState::Idle | InteractionState::SuppressedUntilRelease { .. } => {
-                if !on_body {
-                    self.state = InteractionState::Idle;
-                    return HostAction::None;
-                }
-
-                let offset = match calculate_grab_offset(pointer_root, body_origin) {
-                    Ok(off) => off,
-                    Err(_) => {
-                        self.state = InteractionState::Idle;
-                        return HostAction::None;
-                    }
-                };
-
-                self.pending_press = Some((pointer_root, body_origin, time, offset));
-                HostAction::AcquireGrab { time }
-            }
-            _ => HostAction::None,
+        if !self.admits_new_body_press() {
+            return HostAction::None;
         }
+        if !on_body {
+            self.state = InteractionState::Idle;
+            return HostAction::None;
+        }
+        let offset = match calculate_grab_offset(pointer_root, body_origin) {
+            Ok(off) => off,
+            Err(_) => {
+                self.state = InteractionState::Idle;
+                return HostAction::None;
+            }
+        };
+        self.pending_press = Some((pointer_root, body_origin, time, offset));
+        HostAction::AcquireGrab { time }
     }
 
     /// Called when the host successfully acquires pointer capture.
@@ -426,7 +430,7 @@ impl InteractionManager {
             InteractionState::LeftPressed { .. } | InteractionState::Dragging { .. } => {
                 self.cancel(time)
             }
-            InteractionState::Idle | InteractionState::SuppressedUntilRelease { .. } if on_body => {
+            _ if on_body && self.admits_new_body_press() => {
                 self.freshness_pending = true;
                 self.state = InteractionState::RightPressed {
                     press_time: time,

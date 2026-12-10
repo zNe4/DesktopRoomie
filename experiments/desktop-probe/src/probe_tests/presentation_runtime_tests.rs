@@ -987,30 +987,37 @@ fn native_loop_routes_expose_and_buffered_events_before_frame_wait() {
         .split_once("if let Some((target, presenter))")
         .unwrap()
         .1;
-    let direct_present = direct.split_once("presenter.present(").unwrap();
-    assert!(direct_present.0.contains("now >= deadline"));
-    assert!(direct_present
-        .0
-        .contains("runtime.direct_service_at(window, owner_busy, now)"));
+    let (before_dispatch, after_dispatch) = direct
+        .split_once("runtime.service_admitted_direct_turn(")
+        .unwrap();
+    assert!(before_dispatch.contains("now >= deadline"));
+    assert!(before_dispatch.contains("runtime.direct_service_at(window, owner_busy, now)"));
+    assert!(after_dispatch.contains("&mut direct_startup_deadline,"));
+    assert!(after_dispatch.contains("&mut buffered_event,"));
+    let continuation = after_dispatch.find("continue;").unwrap();
+    assert!(after_dispatch[..continuation].trim_end().ends_with(")?;"));
+
+    let presentation = include_str!("../runtime_presentation.rs");
+    let service = presentation
+        .split_once("fn service_admitted_direct_turn(")
+        .unwrap()
+        .1;
+    let service = service.split_once("fn frame_eligible(").unwrap().0;
+    let (before_present, after_present_call) = service.split_once("presenter.present(").unwrap();
     assert!(
-        direct_present
-            .0
+        before_present
             .rfind("conn.poll_for_event_with_sequence()?")
             .unwrap()
-            < direct_present
-                .0
-                .rfind(".chain(direct_startup_deadline)")
-                .unwrap()
+            < before_present.rfind("direct_recheck_due(").unwrap()
     );
-    assert!(direct_present
-        .1
-        .contains("buffered_event = conn.poll_for_event_with_sequence()?;"));
-    assert!(direct.contains("state.note_poll(sample, Instant::now())?"));
+    let recheck = presentation.split_once("fn direct_recheck_due(").unwrap().1;
+    assert!(recheck.contains(".chain(startup)"));
+    assert!(after_present_call.contains("*buffered_event = conn.poll_for_event_with_sequence()?;"));
+    assert!(service.contains("state.note_poll(sample, Instant::now())?"));
     assert!(
-        direct.find("state.apply_sample(").unwrap()
-            < direct.find("presenter.poll_alpha()").unwrap()
+        service.find("state.apply_sample(").unwrap()
+            < service.find("presenter.poll_alpha()").unwrap()
     );
-    assert!(direct_present.1.contains("continue;"));
     let scheduled = after_present.split_once("FrameKind::Scheduled").unwrap().1;
     assert!(scheduled.contains("conn.poll_for_event_with_sequence()?"));
     assert!(scheduled.contains("buffered_event = Some(event);\n                continue;"));

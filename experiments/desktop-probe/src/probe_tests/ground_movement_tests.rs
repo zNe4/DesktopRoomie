@@ -339,26 +339,45 @@ fn admitted_left_press_retires_movement_before_live_grab_and_preserves_stationar
 
     let mut event = press(window.window, 1);
     event.state = KeyButMask::BUTTON3;
-    runtime.retire_ground_before_press(&mut window, &event, true, false);
-    assert_eq!(runtime.final_target, Some(old_target)); // chord cannot retire gravity
-    event.state = KeyButMask::default();
-    runtime.retire_ground_before_press(&mut window, &event, true, false);
-    assert!(!runtime.ordinary_target_pending(&window));
-    assert_eq!(state(&runtime).deadline(), None);
-
-    let root = Point::new(115, 117);
-    assert_eq!(
-        runtime
-            .interaction
-            .handle_left_press_on_body(root, true, event.time, old_target),
-        HostAction::AcquireGrab { time: event.time }
-    );
     runtime
-        .pointer
-        .acquire_with(CaptureOwner::BodyLeft, || Ok((GrabStatus::SUCCESS, 1)))
+        .body_press_with(
+            &mut window,
+            &event,
+            1,
+            false,
+            || now + PERIOD,
+            |_, _| panic!("chord must not query origin"),
+            |_, _| panic!("chord must not acquire"),
+        )
         .unwrap();
-    runtime.interaction.on_grab_acquired();
-    runtime.safety.acquired(now);
+    assert_eq!(runtime.final_target, Some(old_target));
+    event.state = KeyButMask::default();
+    let root = Point::new(115, 117);
+    runtime
+        .body_press_with(
+            &mut window,
+            &event,
+            1,
+            false,
+            || now + PERIOD,
+            |runtime, window| {
+                assert!(runtime.pending_move.is_none());
+                assert!(runtime.final_target.is_none());
+                assert!(runtime.confirmation_deadline.is_none());
+                assert!(!runtime.autonomous_step);
+                assert!(!runtime.ordinary_target_pending(window));
+                assert!(window.in_flight_moves.is_empty());
+                assert!(state(runtime).deadline().is_none());
+                assert!(state(runtime).needs_evaluation());
+                Ok(old_target)
+            },
+            |window, time| {
+                assert!(window.in_flight_moves.is_empty());
+                assert_eq!(time, event.time);
+                Ok((GrabStatus::SUCCESS, 1))
+            },
+        )
+        .unwrap();
     assert!(matches!(
         runtime.interaction.state(),
         InteractionState::LeftPressed { press_origin, grab_offset, .. }
@@ -405,15 +424,24 @@ fn admitted_right_press_survives_retired_deadline_through_popup_and_full_cancel(
     let old_target = begin_step(&mut runtime, &mut window, now);
     let old_deadline = runtime.confirmation_deadline.unwrap();
     let event = press(window.window, 3);
-    runtime.retire_ground_before_press(&mut window, &event, true, false);
-    assert_eq!(
-        runtime
-            .interaction
-            .handle_right_press_on_body(event.time, true),
-        HostAction::TrackOpening
-    );
-    runtime.pointer.track_automatic_right().unwrap();
-    runtime.safety.acquired(now);
+    runtime
+        .body_press_with(
+            &mut window,
+            &event,
+            1,
+            false,
+            || now + PERIOD,
+            |_, _| panic!("right press must not query origin"),
+            |_, _| panic!("right press tracks an automatic capture"),
+        )
+        .unwrap();
+    assert!(!runtime.ground_owns_motion());
+    assert!(!runtime.ordinary_target_pending(&window));
+    assert!(state(&runtime).needs_evaluation());
+    assert!(matches!(
+        runtime.interaction.state(),
+        InteractionState::RightPressed { .. }
+    ));
     assert_eq!(
         notify(&mut runtime, &mut window, old_target, old_deadline),
         None
@@ -486,12 +514,17 @@ fn plane_with_or_without_overrides_has_no_autonomous_placement_interest() {
         assert!(runtime.frame_eligible(&window, false));
         let origin = window.confirmed_origin();
         let event = press(window.window, 1);
-        runtime.retire_ground_before_press(&mut window, &event, true, false);
-        let pointer = Point::new(115, 117);
         runtime
-            .interaction
-            .handle_left_press_on_body(pointer, true, 100, origin);
-        runtime.interaction.on_grab_acquired();
+            .body_press_with(
+                &mut window,
+                &event,
+                1,
+                false,
+                || now + PERIOD,
+                |_, _| Ok(origin),
+                |_, _| Ok((GrabStatus::SUCCESS, 1)),
+            )
+            .unwrap();
         let motion = Point::new(145, 150);
         let expected = Point::new(130, 133);
         assert_eq!(
@@ -507,6 +540,8 @@ fn plane_with_or_without_overrides_has_no_autonomous_placement_interest() {
                 target: expected
             },
         );
+        runtime.pointer.release_with(|| Ok(())).unwrap();
+        runtime.safety.clear();
         record_request(&mut window, expected).unwrap();
         runtime.finish_drag_placement(&window, expected, now);
         assert_eq!(notify(&mut runtime, &mut window, expected, now), None);
@@ -538,16 +573,37 @@ fn late_historical_notification_and_unconfirmed_clicks_do_not_rearm_inhibited_gr
     for (time, disposition) in [(100, "denied"), (200, "click"), (300, "cancelled")] {
         let mut event = press(window.window, 1);
         event.time = time;
-        runtime.retire_ground_before_press(&mut window, &event, true, false);
         runtime
-            .interaction
-            .handle_left_press_on_body(pointer, true, time, floor);
-        if disposition == "denied" {
-            runtime.interaction.on_grab_denied();
-        } else {
-            runtime.interaction.on_grab_acquired();
+            .body_press_with(
+                &mut window,
+                &event,
+                1,
+                false,
+                || now + PERIOD,
+                |_, _| Ok(floor),
+                |_, _| {
+                    Ok((
+                        if disposition == "denied" {
+                            GrabStatus::ALREADY_GRABBED
+                        } else {
+                            GrabStatus::SUCCESS
+                        },
+                        1,
+                    ))
+                },
+            )
+            .unwrap();
+        if disposition != "denied" {
+            // The existing release assertion checks pure completion. Settle
+            // the native test tracker before admitting the next fixture press.
             if disposition == "cancelled" {
-                runtime.cancel_with(&mut window, |_| Ok(())).unwrap();
+                runtime
+                    .cancel_with(&mut window, |pointer| {
+                        pointer.release_with(|| Ok(())).map(|_| ())
+                    })
+                    .unwrap();
+            } else {
+                runtime.pointer.release_with(|| Ok(())).unwrap();
             }
         }
         assert!(!matches!(
@@ -588,4 +644,233 @@ fn live_confirmed_autonomous_timeout_continues_and_visibility_fence_retires_the_
     assert!(!runtime.ground_eligible(&window, true, false));
     assert_eq!(state(&runtime).deadline(), None);
     assert!(state(&runtime).needs_evaluation());
+}
+
+#[test]
+fn denied_and_nonadmitted_presses_have_distinct_ground_effects() {
+    let now = Instant::now();
+    let (mut runtime, mut window) = setup(now);
+    let target = begin_step(&mut runtime, &mut window, now);
+    let original = press(window.window, 1);
+    for (event, right_cancelled) in [
+        (
+            ButtonPressEvent {
+                response_type: 0x84,
+                ..original
+            },
+            false,
+        ),
+        (
+            ButtonPressEvent {
+                same_screen: false,
+                ..original
+            },
+            false,
+        ),
+        (
+            ButtonPressEvent {
+                root: 2,
+                ..original
+            },
+            false,
+        ),
+        (
+            ButtonPressEvent {
+                event_x: -1,
+                ..original
+            },
+            false,
+        ),
+        (
+            ButtonPressEvent {
+                detail: 2,
+                ..original
+            },
+            false,
+        ),
+        (
+            ButtonPressEvent {
+                detail: 3,
+                ..original
+            },
+            true,
+        ),
+    ] {
+        runtime
+            .body_press_with(
+                &mut window,
+                &event,
+                1,
+                right_cancelled,
+                || now + PERIOD,
+                |_, _| panic!("nonadmitted press must not query origin"),
+                |_, _| panic!("nonadmitted press must not acquire"),
+            )
+            .unwrap();
+        assert!(runtime.ground_owns_motion());
+        assert_eq!(runtime.final_target, Some(target));
+        assert!(!state(&runtime).needs_evaluation());
+    }
+    runtime
+        .body_press_with(
+            &mut window,
+            &original,
+            1,
+            false,
+            || now + PERIOD,
+            |runtime, window| {
+                assert!(!runtime.ground_owns_motion());
+                assert!(!runtime.ordinary_target_pending(window));
+                Ok(target)
+            },
+            |window, _| {
+                assert!(window.in_flight_moves.is_empty());
+                Ok((GrabStatus::ALREADY_GRABBED, 1))
+            },
+        )
+        .unwrap();
+    assert!(runtime.interaction.is_idle());
+    assert!(!runtime.pointer.is_grabbed());
+    assert!(runtime.safety.deadline.is_none());
+    assert!(state(&runtime).needs_evaluation());
+    assert!(snapshot(
+        &mut runtime,
+        &mut window,
+        BOUNDS,
+        Some(target),
+        now
+    ));
+    check_no_evaluation(&mut runtime, &mut window);
+}
+
+#[test]
+fn ordinary_layout_keeps_safe_pending_ground_motion_or_retires_it_on_change() {
+    let now = Instant::now();
+    let (mut runtime, mut window) = setup(now);
+    let target = begin_step(&mut runtime, &mut window, now);
+    let mut area = Rect::new(0, 0, 360, 360);
+    let mut bounds = BOUNDS;
+    let mut current_desktop = 0;
+    let mut placement = LayoutPlacement {
+        area: &mut area,
+        bounds: &mut bounds,
+        current_desktop: &mut current_desktop,
+        ground_motion: true,
+    };
+    let size = runtime.committed_size().unwrap();
+    runtime.apply_layout_bounds(&mut window, &mut placement, BOUNDS, 0);
+    assert_eq!(runtime.final_target, Some(target));
+    assert!(layout_geometry_safe(
+        Rect::new(target.x, target.y, size.width, size.height),
+        size,
+        placement.bounds
+    ));
+    assert!(!layout_geometry_safe(
+        Rect::new(target.x, target.y, size.width + 1, size.height),
+        size,
+        placement.bounds
+    ));
+    assert!(!layout_geometry_safe(
+        Rect::new(-1, target.y, size.width, size.height),
+        size,
+        placement.bounds
+    ));
+
+    runtime.apply_layout_bounds(
+        &mut window,
+        &mut placement,
+        ValidOriginBounds::new(0, 190, 0, 190),
+        0,
+    );
+    assert!(!runtime.ordinary_target_pending(&window));
+    assert!(!runtime.ground_owns_motion());
+    assert!(state(&runtime).needs_evaluation());
+    assert_eq!(*placement.bounds, ValidOriginBounds::new(0, 190, 0, 190));
+}
+
+#[test]
+fn dispatch_distinguishes_layout_unmap_and_unrelated_messages_from_manual_interruption() {
+    use x11rb::protocol::xproto::{
+        ClientMessageData, ClientMessageEvent, ConfigureNotifyEvent, UnmapNotifyEvent,
+        CLIENT_MESSAGE_EVENT, CONFIGURE_NOTIFY_EVENT,
+    };
+    let window = crate::tests::test_window().window;
+    let unmap = Event::UnmapNotify(UnmapNotifyEvent {
+        response_type: 0x80,
+        sequence: 0,
+        event: window,
+        window,
+        from_configure: false,
+    });
+    let unrelated = Event::ClientMessage(ClientMessageEvent {
+        response_type: CLIENT_MESSAGE_EVENT,
+        format: 32,
+        sequence: 0,
+        window,
+        type_: 99,
+        data: ClientMessageData::from([0_u32; 5]),
+    });
+    let layout = Event::ConfigureNotify(ConfigureNotifyEvent {
+        response_type: CONFIGURE_NOTIFY_EVENT,
+        ..Default::default()
+    });
+    for (event, layout) in [(unmap, false), (unrelated, false), (layout, true)] {
+        assert!(matches!(
+            movement_interruption(&event, window, false, layout, false, true),
+            MovementInterruption::CancelGesture
+        ));
+        assert!(matches!(
+            movement_interruption(&event, window, false, layout, true, true),
+            MovementInterruption::Flush
+        ));
+    }
+    let right = Event::ButtonPress(press(window, 3));
+    assert!(matches!(
+        movement_interruption(&right, window, false, false, false, true),
+        MovementInterruption::Flush
+    ));
+    assert!(matches!(
+        movement_interruption(&right, window, true, false, false, true),
+        MovementInterruption::CancelGesture
+    ));
+}
+
+#[test]
+fn owner_dispatch_keeps_press_retirement_and_layout_order() {
+    let source = include_str!("../lib.rs")
+        .split("fn run_probe(")
+        .nth(1)
+        .unwrap();
+    let admit = source.find("runtime.body_press_with(").unwrap();
+    let stale = source
+        .find("!runtime.interaction.accepts_gesture_time(ev.time)")
+        .unwrap();
+    let layout = source.find("runtime.refresh_ordinary_layout(").unwrap();
+    let interruption = source
+        .find("runtime_movement::movement_interruption(")
+        .unwrap();
+    assert!(stale < interruption && interruption < layout && layout < admit);
+    let selection = &source[admit..];
+    let origin = selection
+        .find("window.query_actual_root_origin(conn, root)")
+        .unwrap();
+    let capture = selection
+        .find("grab_pointer(conn, window.window, time)")
+        .unwrap();
+    let release = selection.find("Event::ButtonRelease").unwrap();
+    assert!(origin < capture && capture < release);
+    let body = include_str!("../runtime_input.rs");
+    let retire = body.find("self.interrupt_ground(window)").unwrap();
+    let left_read = body.find("query_origin(self, window)?").unwrap();
+    let right_acquire = body.find("self.pointer.track_automatic_right()?").unwrap();
+    assert!(retire < left_read && retire < right_acquire);
+    let unavailable = source
+        .find(
+            "runtime.native_unavailable(conn, window)?;
+                continue;
+            }
+            let right_cancelled",
+        )
+        .unwrap();
+    assert!(unavailable < stale);
 }

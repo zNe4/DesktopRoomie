@@ -14,7 +14,7 @@ All roles bootstrap: AGENTS → STATUS → explicit assignment and approved spec
 | Independent reviewer | Exact contract and candidate, prior review anchor and open findings, focused delta, affected owners and obligations, and evidence needed for the review. Use locally accessible cumulative reconstruction as needed under [incremental review](WORKFLOW.md#identifiable-candidates-and-incremental-review). |
 | Owner / evidence-acceptance | Exact review/evidence records, required native or cold-start gates, environment and revision boundaries, WORKFLOW publication/acceptance authority. |
 
-Source inspection: [implemented modules](../experiments/desktop-probe/src/). Host qualification: [A00 supported envelope](DesktopRoomie-A00-M03.4-integrated-acceptance.md#7-supported-host-envelope-and-qualifications). Build/run entry point: [README](../README.md).
+For source and verification entry points, see the [code map](CODEMAP.md). Source inspection: [implemented modules](../experiments/desktop-probe/src/). Host qualification: [A00 supported envelope](DesktopRoomie-A00-M03.4-integrated-acceptance.md#7-supported-host-envelope-and-qualifications). Build/run entry point: [README](../README.md).
 
 ## Workflow contracts
 

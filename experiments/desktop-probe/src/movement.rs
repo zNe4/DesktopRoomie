@@ -24,6 +24,26 @@ pub struct MovementSettings {
     period: Duration,
 }
 
+/// The rejected numeric movement setting. Gravity is validated before rate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MovementSettingsError {
+    /// Gravity must be positive in root pixels per second squared.
+    InvalidGravity,
+    /// Movement opportunities per second must be in 1–60.
+    InvalidRate,
+}
+
+impl std::fmt::Display for MovementSettingsError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::InvalidGravity => "Gravity must be a positive u32 in root px/s²",
+            Self::InvalidRate => "Movement rate must be an integer in 1–60 Hz",
+        })
+    }
+}
+
+impl std::error::Error for MovementSettingsError {}
+
 impl Default for MovementSettings {
     fn default() -> Self {
         Self::new(MovementMode::Plane, None, None).expect("valid movement defaults")
@@ -42,14 +62,14 @@ impl MovementSettings {
         mode: MovementMode,
         gravity: Option<u32>,
         rate_hz: Option<u32>,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, MovementSettingsError> {
         let gravity = gravity.unwrap_or(Self::DEFAULT_GRAVITY);
         let rate_hz = rate_hz.unwrap_or(Self::MAX_HZ);
         if gravity == 0 {
-            return Err("Gravity must be a positive u32 in root px/s²");
+            return Err(MovementSettingsError::InvalidGravity);
         }
         if !(1..=Self::MAX_HZ).contains(&rate_hz) {
-            return Err("Movement rate must be an integer in 1–60 Hz");
+            return Err(MovementSettingsError::InvalidRate);
         }
         Ok(Self {
             mode,

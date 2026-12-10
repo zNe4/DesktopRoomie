@@ -1128,6 +1128,7 @@ macro_rules! frame_host_state {
     };
 }
 
+mod runtime_input;
 mod runtime_presentation;
 
 impl ProbeRuntime {
@@ -1352,27 +1353,6 @@ impl ProbeRuntime {
         Ok(())
     }
 
-    fn apply_safety(&mut self, now: Instant, next_sequence: Option<u64>) -> bool {
-        match self.safety.apply(
-            self.interaction.active_button().is_some(),
-            now,
-            next_sequence,
-        ) {
-            SafetyDecision::NoChange => false,
-            SafetyDecision::HoldConfirmed => {
-                self.interaction.confirm_button_held();
-                false
-            }
-            SafetyDecision::Cancel => true,
-            SafetyDecision::Chord => {
-                self.interaction.suppress_observed_chord();
-                self.safety.acquired(now);
-                self.interaction.confirm_button_held();
-                false
-            }
-        }
-    }
-
     fn cancel_with(
         &mut self,
         window: &mut ManagedProbeWindow,
@@ -1450,16 +1430,6 @@ impl ProbeRuntime {
             }
         }
         Ok(false)
-    }
-    fn sync_safety(&mut self, previous: Option<u8>) {
-        let active = self.interaction.active_button();
-        if active != previous {
-            if active.is_some() {
-                self.safety.acquired(Instant::now());
-            } else {
-                self.safety.clear();
-            }
-        }
     }
     fn open_menu(
         &mut self,
@@ -1606,20 +1576,6 @@ impl ProbeRuntime {
             .chain(direct.redraw_at())
             .chain(direct.recurring_at(self.frame_timing.deadline()))
             .min()
-    }
-
-    fn initial_body_hit(
-        &self,
-        event: &x11rb::protocol::xproto::ButtonPressEvent,
-        root: u32,
-    ) -> bool {
-        let point = Point::new(event.event_x.into(), event.event_y.into());
-        event.response_type & 0x80 == 0
-            && event.same_screen
-            && match &self.direct {
-                Some(direct) => event.root == root && direct.extent.contains(point),
-                None => self.body_hit(point),
-            }
     }
 
     fn body_input_ready(&self) -> bool {
@@ -6218,55 +6174,38 @@ fn run_probe(
             {
                 continue;
             }
-            let body_right = matches!(&event, Event::ButtonPress(ev) if ev.event == window.window && ev.detail == 3);
             let layout_event = relevant_layout_event(&event, root, window.window, atoms);
-            // A redundant layout report must not retire autonomous tracking.
-            // For a fall, classify the refreshed layout before cancelling it.
             let ground_motion = runtime.ground_owns_motion();
-            let classify_ground_layout = ground_motion && layout_event;
-            let unrelated_to_ground =
-                ground_motion && matches!(&event, Event::ClientMessage(_) | Event::UnmapNotify(_));
-            if interrupts_pending_movement(&event, root, window.window, atoms)
-                && (!body_right || right_cancelled)
-                && !classify_ground_layout
-                && !unrelated_to_ground
-            {
-                runtime.cancel(conn, window, "host or right-button interruption")?;
-            } else if !matches!(event, Event::MotionNotify(_)) {
-                runtime.flush_move(conn, window)?;
+            match runtime_movement::movement_interruption(
+                &event,
+                window.window,
+                right_cancelled,
+                layout_event,
+                ground_motion,
+                interrupts_pending_movement(&event, root, window.window, atoms),
+            ) {
+                runtime_movement::MovementInterruption::CancelGesture => {
+                    runtime.cancel(conn, window, "host or right-button interruption")?;
+                }
+                runtime_movement::MovementInterruption::Flush => {
+                    runtime.flush_move(conn, window)?
+                }
+                runtime_movement::MovementInterruption::KeepCoalescing => {}
             }
             if layout_event {
-                let layout = query_desktop_layout(conn, root, atoms, Some(selected_monitor))?;
-                usable_area = layout.usable_area;
-                let next_bounds = checked_probe_bounds(usable_area, runtime.committed_size()?)?;
-                let placement_changed =
-                    next_bounds != bounds || current_desktop != layout.current_desktop;
-                bounds = next_bounds;
-                current_desktop = layout.current_desktop;
-                if placement_changed {
-                    runtime.interrupt_ground(window);
-                }
-                if !matches!(
-                    runtime.body,
-                    BodyAvailability::AwaitingMap | BodyAvailability::Unavailable
-                ) {
-                    runtime.interrupt_frame_eligibility(Instant::now())?;
-                    if !window.verified_visible(conn, current_desktop, atoms.wm_desktop)? {
-                        runtime.native_unavailable(conn, window)?;
-                    } else if classify_ground_layout && !placement_changed {
-                        // Preserve the fall through redundant reports, while
-                        // retaining the host's live extent and bounds checks.
-                        let actual = window.query_actual_root_geometry(conn, root)?;
-                        if actual.size() != runtime.committed_size()?
-                            || !bounds.contains(actual.origin())
-                        {
-                            runtime.placement_snapshot(conn, window, actual, &bounds)?;
-                        }
-                    } else {
-                        runtime.body = BodyAvailability::Validating;
-                        runtime.placement(conn, root, window, &bounds)?;
-                    }
-                }
+                runtime.refresh_ordinary_layout(
+                    conn,
+                    window,
+                    root,
+                    atoms,
+                    selected_monitor,
+                    runtime_movement::LayoutPlacement {
+                        area: &mut usable_area,
+                        bounds: &mut bounds,
+                        current_desktop: &mut current_desktop,
+                        ground_motion,
+                    },
+                )?;
                 continue;
             }
             if layer_property_event(&event, window.window, &layer_atoms) {
@@ -6480,70 +6419,15 @@ fn run_probe(
                     }
                 }
                 Event::ButtonPress(ev) if ev.event == window.window && runtime.accepts_input() => {
-                    if ev.response_type & 0x80 != 0 {
-                        continue;
-                    }
-                    if matches!(
-                        runtime.interaction.state(),
-                        InteractionState::RightPressed { .. }
-                    ) {
-                        let previous = runtime.interaction.active_button();
-                        runtime.interaction.opening_chord(ev.time);
-                        runtime.sync_safety(previous);
-                        continue;
-                    }
-                    let on_body = runtime.initial_body_hit(&ev, root);
-                    runtime.retire_ground_before_press(window, &ev, on_body, right_cancelled);
-                    match ev.detail {
-                        1 if on_body
-                            && held_buttons(ev.state) == 0
-                            && !runtime.pointer.is_grabbed() =>
-                        {
-                            let origin = window.query_actual_root_origin(conn, root)?;
-                            if let HostAction::AcquireGrab { time } =
-                                runtime.interaction.handle_left_press_on_body(
-                                    Point::new(ev.root_x.into(), ev.root_y.into()),
-                                    on_body,
-                                    ev.time,
-                                    origin,
-                                )
-                            {
-                                runtime.interrupt_frame_eligibility(Instant::now())?;
-                                match runtime
-                                    .pointer
-                                    .acquire_with(CaptureOwner::BodyLeft, || {
-                                        grab_pointer(conn, window.window, time)
-                                    })?
-                                    .0
-                                {
-                                    GrabStatus::SUCCESS => {
-                                        runtime.interaction.on_grab_acquired();
-                                        runtime.safety.acquired(Instant::now());
-                                        runtime.final_target = None;
-                                        println!("[INPUT] Left gesture captured");
-                                    }
-                                    status => {
-                                        runtime.interaction.on_grab_denied();
-                                        eprintln!("[WARN] Pointer capture denied: {status:?}");
-                                    }
-                                }
-                            }
-                        }
-                        3 if !right_cancelled
-                            && held_buttons(ev.state) == 0
-                            && !runtime.pointer.is_grabbed()
-                            && runtime
-                                .interaction
-                                .handle_right_press_on_body(ev.time, on_body)
-                                == HostAction::TrackOpening =>
-                        {
-                            runtime.interrupt_frame_eligibility(Instant::now())?;
-                            runtime.pointer.track_automatic_right()?;
-                            runtime.safety.acquired(Instant::now());
-                            println!("[INPUT] Right opening gesture pending");
-                        }
-                        _ => {}
-                    }
+                    runtime.body_press_with(
+                        window,
+                        &ev,
+                        root,
+                        right_cancelled,
+                        Instant::now,
+                        |_, window| window.query_actual_root_origin(conn, root),
+                        |window, time| grab_pointer(conn, window.window, time),
+                    )?;
                 }
                 Event::ButtonRelease(ev) if ev.event == window.window => {
                     if ev.response_type & 0x80 != 0 {
@@ -6881,115 +6765,24 @@ fn run_probe(
             runtime.refresh_frame_eligibility(now, window, owner_busy)?;
             direct_deadline = runtime.direct_service_at(window, owner_busy, now);
             if direct_deadline.is_some_and(|deadline| now >= deadline) {
-                let state = runtime.direct.as_mut().expect("direct state");
-                if !state.prepared {
-                    let capture = state.initial_capture();
-                    direct::call("setup", || presenter.prepare(*target, capture))?;
-                    state.prepared(capture, Instant::now());
-                } else if state.has_completed_sample() {
-                    let startup = state.startup_sample_deadline.is_some();
-                    let applied = state.apply_sample(Instant::now, |region| {
-                        if !startup {
-                            x11::shape::restore_direct_input_shape(conn, window.window, region)?;
-                        }
-                        Ok(())
-                    });
-                    if let Err(error) = applied {
-                        runtime.invalidate_frame_and_fence(conn, window);
-                        return Err(error);
-                    }
-                } else if state.poll_at(now).is_some_and(|deadline| now >= deadline) {
-                    let sample = direct::call("alpha poll", || presenter.poll_alpha())?;
-                    state.note_poll(sample, Instant::now())?;
-                } else if let Some(deadline) = state.startup_sample_deadline {
-                    owner.verify_startup_ownership(conn)?;
-                    if let Some(event) = conn.poll_for_event_with_sequence()? {
-                        buffered_event = Some(event);
-                        continue;
-                    }
-                    let now = Instant::now();
-                    if host_deadline.is_some_and(|deadline| now >= deadline) {
-                        continue;
-                    }
-                    if now >= deadline {
-                        return Err(
-                            "Direct initial map exceeded the startup sampling deadline".into()
-                        );
-                    }
-                    let sequence = window.map(conn)?;
-                    direct_startup_deadline = Some(Instant::now() + Duration::from_secs(5));
-                    state.startup_sample_deadline = None;
-                    runtime.arm_map_input_sync(sequence);
-                    println!("[DIRECT] Initial MapWindow checked at {now:?}");
-                } else {
-                    let redraw = state.redraw_at().is_some_and(|deadline| now >= deadline);
-                    if redraw || state.surface_retry_pending() {
-                        if !window.verified_visible(
-                            conn,
-                            query_desktop_layout(conn, root, atoms, Some(selected_monitor))?
-                                .current_desktop,
-                            atoms.wm_desktop,
-                        )? {
-                            runtime.native_unavailable(conn, window)?;
-                            continue;
-                        }
-                        let actual = window.query_actual_root_geometry(conn, root)?;
-                        if actual.size() != state.extent.size() {
-                            runtime.invalidate_frame_and_fence(conn, window);
-                            return Err("Direct presentation body resized".into());
-                        }
-                        if !bounds.contains(actual.origin()) {
-                            runtime.placement(conn, root, window, &bounds)?;
-                            continue;
-                        }
-                    }
-                    if let Some(event) = conn.poll_for_event_with_sequence()? {
-                        buffered_event = Some(event);
-                        continue;
-                    }
-                    let began = Instant::now();
-                    if host_deadline
-                        .into_iter()
-                        .chain(movement_deadline)
-                        .chain(direct_startup_deadline)
-                        .any(|deadline| began >= deadline)
-                    {
-                        continue;
-                    }
-                    let scheduled = if redraw {
-                        None
-                    } else {
-                        let (elapsed, delta, period) = runtime.frame_timing.direct_times(began)?;
-                        let Some(step) = state.step(elapsed, delta, period)? else {
-                            let skipped = runtime
-                                .frame_timing
-                                .finish_direct_opportunity(None, began)?;
-                            state.note_lattice_skips(skipped);
-                            state.note_coverage_hold();
-                            continue;
-                        };
-                        Some((step, elapsed))
-                    };
-                    if scheduled.is_some() {
-                        state.note_scheduled_attempt();
-                    }
-                    let outcome = direct::call("present", || {
-                        presenter.present(scheduled.map(|(step, _)| step))
-                    })?;
-                    let returned = Instant::now();
-                    if let Some((step, elapsed)) = scheduled {
-                        let evaluated = !step.delta.is_zero()
-                            && matches!(&outcome, direct::Present::Returned(Some(_)));
-                        let skipped = runtime
-                            .frame_timing
-                            .finish_direct_opportunity(evaluated.then_some(elapsed), returned)?;
-                        state.note_lattice_skips(skipped);
-                    }
-                    state.finish_present(outcome, scheduled, began, returned)?;
-                }
-                // Return through the owner event/deadline path before any
-                // completed alpha is applied or another GPU call is admitted.
-                buffered_event = conn.poll_for_event_with_sequence()?;
+                runtime.service_admitted_direct_turn(
+                    runtime_presentation::DirectTurn {
+                        conn,
+                        root,
+                        atoms,
+                        selected_monitor,
+                        window,
+                        owner,
+                        bounds: &bounds,
+                        target: *target,
+                        presenter: &mut **presenter,
+                    },
+                    now,
+                    host_deadline,
+                    movement_deadline,
+                    &mut direct_startup_deadline,
+                    &mut buffered_event,
+                )?;
                 continue;
             }
         }

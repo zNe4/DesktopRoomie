@@ -57,7 +57,7 @@ pub trait Presenter {
     fn shutdown(&mut self) -> Result<(), HostError>;
 }
 
-pub use crate::movement::{MovementMode, MovementSettings};
+pub use crate::movement::{MovementMode, MovementSettings, MovementSettingsError};
 
 /// Run the existing desktop owner with a direct presenter and one
 /// explicit display selection for the host and presenter. For the initial

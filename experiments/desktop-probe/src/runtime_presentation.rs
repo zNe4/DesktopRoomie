@@ -1,23 +1,171 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use x11rb::connection::Connection;
+use x11rb::protocol::Event;
 
 #[cfg(feature = "managed-supervisor-fixture")]
 use roomie_worker_supervisor::machine::Failure;
 
 #[cfg(feature = "managed-supervisor-fixture")]
 use super::{look_ahead, CpuFallback, FinalFrameAdmission, Kind};
-use super::{AnimatedCoverage, FrameHostState, HostError, InputFence, ProbeRuntime};
+use super::{AnimatedCoverage, ControlWindow, FrameHostState, HostError, InputFence, ProbeRuntime};
 use crate::body_presentation::{BodyPresentation, BodyProducer, FrameKind};
+use crate::direct;
+use crate::geometry::ValidOriginBounds;
 use crate::presentation::{FrameProducer, FrameRequest, PreparedFrame};
 use crate::x11;
 #[cfg(feature = "managed-supervisor-fixture")]
 use crate::x11::events::drain_events_bounded;
+use crate::x11::monitors::query_desktop_layout;
 use crate::x11::pointer::PointerCaptureTracker;
 use crate::x11::render::{CoverageCutover, FrameGeometry, Renderer};
 use crate::x11::window::ManagedProbeWindow;
 
+/// Native inputs borrowed only for the owner's single due direct turn.
+pub(super) struct DirectTurn<'a, 'display> {
+    pub conn: &'a x11rb::rust_connection::RustConnection,
+    pub root: u32,
+    pub atoms: &'a x11::monitors::LayoutAtoms,
+    pub selected_monitor: u32,
+    pub window: &'a mut ManagedProbeWindow,
+    pub owner: &'a mut ControlWindow,
+    pub bounds: &'a ValidOriginBounds,
+    pub target: direct::NativeTarget<'display>,
+    pub presenter: &'a mut dyn direct::Presenter,
+}
+
 impl ProbeRuntime {
+    /// Run one already-admitted direct branch. Checked native reads can buffer
+    /// events or cross a deadline. Preserve their re-admission points and return
+    /// through the caller's owner turn on success, yield or error.
+    pub(super) fn service_admitted_direct_turn(
+        &mut self,
+        turn: DirectTurn<'_, '_>,
+        now: Instant,
+        host_deadline: Option<Instant>,
+        movement_deadline: Option<Instant>,
+        direct_startup_deadline: &mut Option<Instant>,
+        buffered_event: &mut Option<(Event, u64)>,
+    ) -> Result<(), HostError> {
+        let DirectTurn {
+            conn,
+            root,
+            atoms,
+            selected_monitor,
+            window,
+            owner,
+            bounds,
+            target,
+            presenter,
+        } = turn;
+        let state = self.direct.as_mut().expect("direct state");
+        if !state.prepared {
+            let capture = state.initial_capture();
+            direct::call("setup", || presenter.prepare(target, capture))?;
+            state.prepared(capture, Instant::now());
+        } else if state.has_completed_sample() {
+            let startup = state.startup_sample_deadline.is_some();
+            let applied = state.apply_sample(Instant::now, |region| {
+                if !startup {
+                    x11::shape::restore_direct_input_shape(conn, window.window, region)?;
+                }
+                Ok(())
+            });
+            if let Err(error) = applied {
+                self.invalidate_frame_and_fence(conn, window);
+                return Err(error);
+            }
+        } else if state.poll_at(now).is_some_and(|deadline| now >= deadline) {
+            let sample = direct::call("alpha poll", || presenter.poll_alpha())?;
+            state.note_poll(sample, Instant::now())?;
+        } else if let Some(deadline) = state.startup_sample_deadline {
+            owner.verify_startup_ownership(conn)?;
+            if let Some(event) = conn.poll_for_event_with_sequence()? {
+                *buffered_event = Some(event);
+                return Ok(());
+            }
+            let now = Instant::now();
+            if host_deadline.is_some_and(|deadline| now >= deadline) {
+                return Ok(());
+            }
+            if now >= deadline {
+                return Err("Direct initial map exceeded the startup sampling deadline".into());
+            }
+            let sequence = window.map(conn)?;
+            *direct_startup_deadline = Some(Instant::now() + Duration::from_secs(5));
+            state.startup_sample_deadline = None;
+            self.arm_map_input_sync(sequence);
+            println!("[DIRECT] Initial MapWindow checked at {now:?}");
+        } else {
+            let redraw = state.redraw_at().is_some_and(|deadline| now >= deadline);
+            if redraw || state.surface_retry_pending() {
+                if !window.verified_visible(
+                    conn,
+                    query_desktop_layout(conn, root, atoms, Some(selected_monitor))?
+                        .current_desktop,
+                    atoms.wm_desktop,
+                )? {
+                    self.native_unavailable(conn, window)?;
+                    return Ok(());
+                }
+                let actual = window.query_actual_root_geometry(conn, root)?;
+                if actual.size() != state.extent.size() {
+                    self.invalidate_frame_and_fence(conn, window);
+                    return Err("Direct presentation body resized".into());
+                }
+                if !bounds.contains(actual.origin()) {
+                    self.placement(conn, root, window, bounds)?;
+                    return Ok(());
+                }
+            }
+            if let Some(event) = conn.poll_for_event_with_sequence()? {
+                *buffered_event = Some(event);
+                return Ok(());
+            }
+            let began = Instant::now();
+            if direct_recheck_due(
+                began,
+                host_deadline,
+                movement_deadline,
+                *direct_startup_deadline,
+            ) {
+                return Ok(());
+            }
+            let scheduled = if redraw {
+                None
+            } else {
+                let (elapsed, delta, period) = self.frame_timing.direct_times(began)?;
+                let Some(step) = state.step(elapsed, delta, period)? else {
+                    let skipped = self.frame_timing.finish_direct_opportunity(None, began)?;
+                    state.note_lattice_skips(skipped);
+                    state.note_coverage_hold();
+                    return Ok(());
+                };
+                Some((step, elapsed))
+            };
+            if scheduled.is_some() {
+                state.note_scheduled_attempt();
+            }
+            let outcome = direct::call("present", || {
+                presenter.present(scheduled.map(|(step, _)| step))
+            })?;
+            let returned = Instant::now();
+            if let Some((step, elapsed)) = scheduled {
+                let evaluated =
+                    !step.delta.is_zero() && matches!(&outcome, direct::Present::Returned(Some(_)));
+                let skipped = self
+                    .frame_timing
+                    .finish_direct_opportunity(evaluated.then_some(elapsed), returned)?;
+                state.note_lattice_skips(skipped);
+            }
+            state.finish_present(outcome, scheduled, began, returned)?;
+        }
+        // Return through the owner event/deadline path before any
+        // completed alpha is applied or another GPU call is admitted.
+        *buffered_event = conn.poll_for_event_with_sequence()?;
+        Ok(())
+    }
+
     pub(super) fn frame_eligible(&self, window: &ManagedProbeWindow, owner_busy: bool) -> bool {
         frame_host_state!(self).permits_frame(owner_busy, window.in_flight_moves.is_empty())
             && self.body_input_ready()
@@ -486,5 +634,96 @@ impl ProbeRuntime {
             self.invalidate_frame_and_fence_with(fence);
         }
         result
+    }
+}
+
+/// Only used after the native reads and event poll of a recurring direct turn.
+fn direct_recheck_due(
+    began: Instant,
+    host: Option<Instant>,
+    movement: Option<Instant>,
+    startup: Option<Instant>,
+) -> bool {
+    host.into_iter()
+        .chain(movement)
+        .chain(startup)
+        .any(|deadline| began >= deadline)
+}
+
+#[cfg(test)]
+mod direct_turn_tests {
+    use super::*;
+
+    #[test]
+    fn a_fresh_direct_readmission_rejects_each_due_deadline() {
+        let began = Instant::now();
+        let future = Some(began + Duration::from_millis(1));
+        assert!(!direct_recheck_due(began, None, future, future));
+        assert!(direct_recheck_due(began, Some(began), future, future));
+        assert!(direct_recheck_due(began, future, Some(began), future));
+        assert!(direct_recheck_due(began, future, future, Some(began)));
+    }
+
+    #[test]
+    fn admitted_direct_turn_preserves_startup_fencing_yield_and_owner_return() {
+        let src = include_str!("runtime_presentation.rs");
+        let helper = src
+            .split("fn service_admitted_direct_turn(")
+            .nth(1)
+            .unwrap()
+            .split("fn frame_eligible(")
+            .next()
+            .unwrap();
+        let initial_map = helper
+            .split("else if let Some(deadline) = state.startup_sample_deadline")
+            .nth(1)
+            .unwrap();
+        let map = initial_map.find("window.map(conn)?").unwrap();
+        let ownership = initial_map
+            .find("owner.verify_startup_ownership(conn)?")
+            .unwrap();
+        let poll = initial_map
+            .find("conn.poll_for_event_with_sequence()?")
+            .unwrap();
+        let sampling = initial_map
+            .find("Direct initial map exceeded the startup sampling deadline")
+            .unwrap();
+        let new_deadline = initial_map
+            .find("Some(Instant::now() + Duration::from_secs(5))")
+            .unwrap();
+        let sync = initial_map
+            .find("self.arm_map_input_sync(sequence)")
+            .unwrap();
+        assert!(
+            ownership < poll
+                && poll < sampling
+                && sampling < map
+                && map < new_deadline
+                && new_deadline < sync
+        );
+        assert!(!initial_map[..map].contains("invalidate_frame_and_fence"));
+
+        let redraw = &initial_map[sync..];
+        let fence = redraw
+            .find("self.invalidate_frame_and_fence(conn, window)")
+            .unwrap();
+        let resize = redraw.find("Direct presentation body resized").unwrap();
+        let poll = redraw.find("conn.poll_for_event_with_sequence()?").unwrap();
+        let fresh = redraw.find("let began = Instant::now()").unwrap();
+        let recheck = redraw.find("direct_recheck_due(").unwrap();
+        assert!(fence < resize && resize < poll && poll < fresh && fresh < recheck);
+        let hold = &redraw[redraw.find("state.note_coverage_hold()").unwrap()..];
+        assert!(
+            hold.find("return Ok(());").unwrap()
+                < hold.find("conn.poll_for_event_with_sequence()?").unwrap()
+        );
+        assert!(
+            hold.find("state.finish_present(").unwrap()
+                < hold.find("conn.poll_for_event_with_sequence()?").unwrap()
+        );
+        let root = include_str!("lib.rs");
+        let dispatch = &root[root.find("runtime.service_admitted_direct_turn(").unwrap()..];
+        let continuation = dispatch.find("continue;").unwrap();
+        assert!(dispatch[..continuation].trim_end().ends_with(")?;"));
     }
 }
