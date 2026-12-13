@@ -158,6 +158,9 @@ impl Fake {
     }
 }
 impl VisibilityHost for Fake {
+    fn restoration_allowed(&mut self) -> Result<bool, HostError> {
+        Ok(!self.runtime.display.blocked())
+    }
     fn layer_atoms(&self) -> LayerAtoms {
         fake_layer_atoms()
     }
@@ -440,6 +443,23 @@ fn minimized() -> Fake {
 }
 fn visible() -> Reading {
     reading(Visibility::NotMinimizedHere, L::Normal, 2, 2)
+}
+
+#[test]
+fn hidden_blank_clear_then_show_enables_once_without_wake_work() {
+    let mut h = Fake::new(visible());
+    h.fence().unwrap();
+    h.runtime.display.visibility(true);
+    h.runtime.display.simulate_absence(true);
+    assert!(h.runtime.display.busy(Command::Show));
+    assert!(!h.runtime.display.busy(Command::Hide));
+    assert_eq!(h.count("enable"), 0);
+    h.runtime.display.simulate_absence(false);
+    assert!(!h.runtime.display.reconciling());
+    let mut op = h.operation();
+    assert_success(h.run(&mut op).unwrap(), true, false);
+    assert_eq!(h.count("enable"), 1);
+    assert!(h.runtime.accepts_input());
 }
 
 #[test]
@@ -5077,6 +5097,29 @@ mod hide_tests {
             assert!(h.runtime.accepts_input());
             assert_eq!(h.count("iconify"), 1);
             assert_eq!(result.status(), Status::Failed);
+        }
+    }
+    #[test]
+    fn failed_hide_defers_during_absence_and_wake_even_if_monitor_is_missing() {
+        for absent in [true, false] {
+            for missing in [true, false] {
+                let mut h = Fake::new(visible());
+                let mut op = h.command_operation(Command::Hide);
+                h.runtime.display.simulate_absence(absent);
+                h.runtime.display.wake = true;
+                assert!(run(&mut h, &mut op).is_none());
+                if missing {
+                    h.fail = Some("geometry")
+                }
+                h.now = op.deadline;
+                let result = run(&mut h, &mut op).unwrap();
+                assert_eq!(result.status(), Status::Failed);
+                assert_eq!(h.count("iconify"), 1);
+                assert_eq!(h.count("geometry"), 0);
+                assert_eq!(h.count("enable"), 0);
+                assert!(h.runtime.visibility_dispatch_eligible());
+                assert!(!result.detail().progress.input_ready);
+            }
         }
     }
     #[test]

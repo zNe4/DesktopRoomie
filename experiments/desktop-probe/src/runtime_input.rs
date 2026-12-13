@@ -62,6 +62,13 @@ impl ProbeRuntime {
         let Some(press) = self.new_body_press(event, root, right_cancelled) else {
             return Ok(());
         };
+        if self
+            .intent
+            .as_ref()
+            .is_some_and(intentional::Intentional::walking)
+        {
+            self.interrupt_intent("body press")?;
+        }
         self.interrupt_ground(window);
         match press {
             NewBodyPress::Left => {

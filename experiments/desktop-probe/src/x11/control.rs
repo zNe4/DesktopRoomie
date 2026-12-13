@@ -37,7 +37,7 @@ const ACQUISITION_BUDGET: Duration = Duration::from_secs(2);
 /// A successful native lookup proved owner loss. Query errors remain their
 /// original HostError; the owner finalizer must not classify this as X11Failure.
 #[derive(Debug)]
-pub(crate) struct OwnershipLost(&'static str);
+pub(crate) struct OwnershipLost(pub(crate) &'static str);
 
 impl std::fmt::Display for OwnershipLost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -508,6 +508,12 @@ impl ControlWindow {
     }
 
     /// Control messages are consumed before body/popup routing and movement flushing.
+    pub(crate) fn is_request(&self, message: &ClientMessageEvent) -> bool {
+        message.window == self.descriptor.control_xid
+            && message.type_ == self.transport.request
+            && message.format == 32
+    }
+
     pub fn route_request(
         &mut self,
         conn: &impl Connection,

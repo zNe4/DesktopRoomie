@@ -51,12 +51,16 @@ pub struct Submission {
 /// Invoked only by the owner. A presenter keeps its own X11 connection and
 /// cannot read desktop events or issue host mutations through this interface.
 pub trait Presenter {
+    fn capabilities(&self) -> Option<Capabilities> {
+        None
+    }
     fn prepare(&mut self, target: NativeTarget<'_>, capture: Capture) -> Result<(), HostError>;
     fn poll_alpha(&mut self) -> Result<Option<AlphaSample>, HostError>;
     fn present(&mut self, step: Option<RenderStep>) -> Result<Present, HostError>;
     fn shutdown(&mut self) -> Result<(), HostError>;
 }
 
+pub use crate::intentional::{Capabilities, Facing, Pose, PostureDurations, Selection, View};
 pub use crate::movement::{MovementMode, MovementSettings, MovementSettingsError};
 
 /// Run the existing desktop owner with a direct presenter and one
@@ -86,7 +90,50 @@ pub fn run_with_movement(
     movement: MovementSettings,
     presenter: &mut dyn Presenter,
 ) -> Result<(), HostError> {
+    run_with_options(
+        display,
+        extent,
+        settings,
+        movement,
+        IntentOptions::default(),
+        presenter,
+    )
+}
+
+/// Opt in to semantic direct presentation and optional developer stdin input.
+#[derive(Clone, Copy, Debug)]
+pub struct IntentOptions {
+    pub semantics: bool,
+    pub stdin: bool,
+    pub speed_multiplier: f64,
+}
+
+impl Default for IntentOptions {
+    fn default() -> Self {
+        Self {
+            semantics: false,
+            stdin: false,
+            speed_multiplier: 1.0,
+        }
+    }
+}
+
+pub fn run_with_options(
+    display: &str,
+    extent: ClientExtent,
+    settings: Settings,
+    movement: MovementSettings,
+    intent: IntentOptions,
+    presenter: &mut dyn Presenter,
+) -> Result<(), HostError> {
     settings.periods(60.0)?;
+    if intent.stdin && !intent.semantics {
+        return Err("Developer stdin requires semantic direct presentation".into());
+    }
+    let controller = intent
+        .stdin
+        .then(crate::developer_input::Controller::open)
+        .transpose()?;
     let Some(selection) = display.strip_prefix(':') else {
         return Err("Direct presentation requires a local DISPLAY such as :0.0".into());
     };
@@ -116,6 +163,8 @@ pub fn run_with_movement(
             extent,
             settings,
             movement,
+            intent,
+            controller,
             presenter,
         }),
         #[cfg(feature = "managed-supervisor-fixture")]
@@ -133,6 +182,8 @@ pub(crate) struct Launch<'a> {
     pub extent: ClientExtent,
     pub settings: Settings,
     pub movement: MovementSettings,
+    pub intent: IntentOptions,
+    pub controller: Option<crate::developer_input::Controller>,
     pub presenter: &'a mut dyn Presenter,
 }
 
@@ -231,6 +282,7 @@ pub struct Capture {
     extent: ClientExtent,
     transform: ClientTransform,
     generation: u64,
+    selection: Option<Selection>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -239,6 +291,15 @@ enum ClientTransform {
 }
 
 impl Capture {
+    pub fn selection(self) -> Option<Selection> {
+        self.selection
+    }
+
+    pub(crate) fn with_selection(mut self, selection: Selection) -> Self {
+        self.selection = Some(selection);
+        self
+    }
+
     pub fn ordinal(self) -> u64 {
         self.ordinal
     }
@@ -275,7 +336,17 @@ struct Coverage {
     region: HitRegion,
 }
 
+#[derive(Debug)]
+pub(crate) struct RecoveryExpired;
+impl std::fmt::Display for RecoveryExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Direct coverage recovery expired without usable replacement")
+    }
+}
+impl std::error::Error for RecoveryExpired {}
+
 struct Outstanding {
+    retirement: Option<crate::availability::Budget>,
     capture: Capture,
     allowance: Duration,
     expires: Instant,
@@ -303,6 +374,7 @@ pub(crate) struct DirectBody {
     pub presented: bool,
     redraw: Option<Instant>,
     retry_at: Option<Instant>,
+    charged: bool,
     mask_period: Duration,
     next_mask: Duration,
     lag_limit: Duration,
@@ -318,6 +390,8 @@ pub(crate) struct DirectBody {
     applied: u64,
     shape_sets: u64,
     discarded: u64,
+    latest_selection_id: u64,
+    pending_cut: Option<(Capture, Instant)>,
 }
 
 impl DirectBody {
@@ -337,6 +411,7 @@ impl DirectBody {
             presented: false,
             redraw: None,
             retry_at: None,
+            charged: false,
             mask_period: Duration::from_secs_f64(1.0 / 60.0),
             next_mask: Duration::ZERO,
             lag_limit: MIN_COVERAGE_LAG,
@@ -352,6 +427,8 @@ impl DirectBody {
             applied: 0,
             shape_sets: 0,
             discarded: 0,
+            latest_selection_id: 0,
+            pending_cut: None,
         }
     }
 
@@ -378,7 +455,8 @@ impl DirectBody {
 
     fn coverage_remaining(&self, coverage: &Coverage) -> Option<Duration> {
         let pose = coverage.provenance;
-        if pose.lineage != self.lineage
+        if pose.ordinal > self.ordinal
+            || pose.lineage != self.lineage
             || pose.extent != self.extent
             || pose.transform != ClientTransform::Identity
         {
@@ -390,6 +468,7 @@ impl DirectBody {
     }
 
     pub fn revoke_application(&mut self) -> Result<(), HostError> {
+        self.retire_cut("lifecycle revoked");
         self.generation = self
             .generation
             .checked_add(1)
@@ -405,6 +484,7 @@ impl DirectBody {
             extent: self.extent,
             transform: ClientTransform::Identity,
             generation: self.generation,
+            selection: None,
         }
     }
 
@@ -422,6 +502,7 @@ impl DirectBody {
     fn await_sample(&mut self, capture: Capture, now: Instant, expires: Instant) {
         debug_assert!(self.outstanding.is_none());
         self.outstanding = Some(Outstanding {
+            retirement: None,
             capture,
             allowance: self.lag_limit,
             expires,
@@ -449,12 +530,14 @@ impl DirectBody {
             .outstanding
             .as_mut()
             .ok_or("No direct alpha capture is outstanding")?;
-        if result.is_none() && now >= slot.expires {
+        // The return receipt fixes spacing even if an interruption later
+        // diverts this pending result to discard-only retirement.
+        slot.poll_at = now + SAMPLE_POLL;
+        if result.is_none() && slot.retirement.is_none() && now >= slot.expires {
             return Err("Direct alpha operation expired before completion".into());
         }
         self.completed += u64::from(result.is_some());
         slot.completed = result;
-        slot.poll_at = now + SAMPLE_POLL;
         Ok(())
     }
 
@@ -493,6 +576,9 @@ impl DirectBody {
         // Shape conversion itself can consume the rest of the original budget.
         let Some(region) = region.filter(|_| now() < slot.expires) else {
             self.discarded += 1;
+            if self.matches_pending_cut(capture) {
+                self.log_cut(format_args!("sample discarded ordinal={}", capture.ordinal));
+            }
             if self.startup_sample_deadline.is_some() {
                 return Err("Direct startup alpha completion lost application authority".into());
             }
@@ -505,6 +591,18 @@ impl DirectBody {
         {
             install(&region)?;
             self.shape_sets += u64::from(self.startup_sample_deadline.is_none());
+        }
+        if self.matches_pending_cut(capture) {
+            let (cut, returned) = self.pending_cut.take().expect("matching cut");
+            if let Some(old) = &self.coverage {
+                let (interception, pass_through) = coverage_difference(&old.region, &region);
+                self.log_cut(format_args!(
+                    "fresh selection={} cut_ordinal={} sample_ordinal={} wall={:?} cut_pose={:?} old_pose={:?} sample_pose={:?} interception_px={interception} pass_through_px={pass_through}",
+                    self.latest_selection_id, cut.ordinal, capture.ordinal,
+                    now().saturating_duration_since(returned), cut.pose_time, old.provenance.pose_time,
+                    capture.pose_time,
+                ));
+            }
         }
         self.coverage = Some(Coverage {
             provenance: capture,
@@ -573,9 +671,7 @@ impl DirectBody {
                     .checked_sub(recovery.entered_at)
                     .ok_or("Direct coverage recovery clock moved backwards")?;
                 if age >= COVERAGE_RECOVERY_LIMIT {
-                    return Err(
-                        "Direct coverage recovery expired without usable replacement".into(),
-                    );
+                    return Err(RecoveryExpired.into());
                 }
                 if !sample {
                     return Ok(None);
@@ -643,6 +739,7 @@ impl DirectBody {
                 self.presents += 1;
                 self.presented = true;
                 self.retry_at = None;
+                self.charged = false;
                 if let Some((step, elapsed)) = scheduled {
                     self.ordinal = step.pose.ordinal;
                     self.pose_time = step.pose.pose_time;
@@ -663,6 +760,17 @@ impl DirectBody {
                         self.sample_only_returns += 1;
                     } else {
                         self.positive_evaluations += 1;
+                        if let Some(selection) = step.pose.selection {
+                            if selection.id != self.latest_selection_id {
+                                self.retire_cut("superseded");
+                                self.latest_selection_id = selection.id;
+                                self.pending_cut = Some((step.pose, returned));
+                                self.log_cut(format_args!(
+                                    "returned={returned:?} selection={selection:?} ordinal={} eligible_elapsed={elapsed:?} presents={} evaluations={} alpha_accepted={} checked_sets={}",
+                                    step.pose.ordinal, self.presents, self.positive_evaluations, self.applied, self.shape_sets,
+                                ));
+                            }
+                        }
                         // Only a positive step admitted by step() on useful
                         // replacement can succeed during recovery.
                         self.recovery = None;
@@ -672,22 +780,120 @@ impl DirectBody {
                 }
                 Ok(())
             }
-            Present::Retry => {
-                if scheduled.is_some() {
-                    self.scheduled_refusals += 1;
-                } else {
-                    self.redraw_refusals += 1;
-                }
-                if self.retry_at.is_some() {
-                    return Err("Direct surface retry exhausted".into());
-                }
-                self.retry_at = Some(returned + SURFACE_RETRY);
-                Ok(())
-            }
+            Present::Retry => self.refusal(scheduled.is_some(), returned, false),
+        }
+    }
+    pub fn refusal(
+        &mut self,
+        scheduled: bool,
+        returned: Instant,
+        crossed: bool,
+    ) -> Result<(), HostError> {
+        if scheduled {
+            self.scheduled_refusals += 1
+        } else {
+            self.redraw_refusals += 1
+        }
+        eprintln!(
+            "[DIRECT] Refusal at {returned:?} crossed={crossed} prior={}",
+            self.charged
+        );
+        if !crossed && self.charged {
+            return Err("Direct surface retry exhausted".into());
+        }
+        self.charged |= !crossed;
+        self.retry_at = Some(returned + SURFACE_RETRY);
+        Ok(())
+    }
+    pub fn retry(&self) -> Option<Instant> {
+        self.retry_at
+    }
+    pub fn expired(&self, now: Instant) -> bool {
+        self.outstanding
+            .as_ref()
+            .is_some_and(|s| s.retirement.is_none() && now >= s.expires)
+    }
+    pub fn recovery_due(&self, elapsed: Duration) -> bool {
+        self.recovery
+            .as_ref()
+            .is_some_and(|r| elapsed.saturating_sub(r.entered_at) >= COVERAGE_RECOVERY_LIMIT)
+    }
+    pub fn retire_on_wake(&mut self) {
+        eprintln!(
+            "[DIRECT] Suspended generation={} ordinal={} pose={:?} recovery_entry={:?} slot={:?}",
+            self.generation,
+            self.ordinal,
+            self.pose_time,
+            self.recovery.as_ref().map(|r| r.entered_at),
+            self.outstanding.as_ref().map(|s| s.expires)
+        );
+        if let Some(s) = &mut self.outstanding {
+            s.retirement.get_or_insert_with(Default::default);
+        }
+    }
+    pub fn retiring(&self) -> bool {
+        self.outstanding
+            .as_ref()
+            .is_some_and(|s| s.retirement.is_some())
+    }
+    pub fn retirement_service(&mut self, now: Instant, run: bool) -> Option<Instant> {
+        let s = self.outstanding.as_mut()?;
+        let budget = s.retirement.as_mut()?;
+        budget.run(now, run);
+        budget
+            .deadline(SAMPLE_LIMIT)
+            .map(|limit| s.poll_at.min(limit))
+    }
+    pub fn admit_retirement(&self, now: Instant) -> Result<(), HostError> {
+        let s = self.outstanding.as_ref().ok_or("Missing revoked slot")?;
+        if s.retirement
+            .as_ref()
+            .ok_or("Unrevoked slot")?
+            .exhausted(now, SAMPLE_LIMIT)
+        {
+            return Err("Direct stale alpha retirement expired".into());
+        }
+        Ok(())
+    }
+    pub fn discard_retired(&mut self) -> Result<(), HostError> {
+        if !self.retiring() || !self.has_completed_sample() {
+            return Err("Missing retired alpha".into());
+        }
+        let slot = self.outstanding.as_ref().unwrap();
+        if slot.capture.generation == self.generation {
+            return Err("Retirement without application revocation".into());
+        }
+        let sample = slot.completed.as_ref().unwrap();
+        validate_sample(self.extent, sample)?;
+        self.apply_sample(Instant::now, |_| {
+            Err("Revoked alpha attempted installation".into())
+        })
+    }
+
+    fn matches_pending_cut(&self, capture: Capture) -> bool {
+        self.pending_cut.is_some_and(|(cut, _)| {
+            capture.selection.map(|selection| selection.id)
+                == cut.selection.map(|selection| selection.id)
+                && capture.ordinal >= cut.ordinal
+                && capture.generation == cut.generation
+        })
+    }
+
+    fn log_cut(&self, message: std::fmt::Arguments<'_>) {
+        crate::developer_input::diagnostic(format_args!("coverage {message}"));
+    }
+
+    fn retire_cut(&mut self, reason: &str) {
+        if let Some((capture, _)) = self.pending_cut.take() {
+            self.log_cut(format_args!(
+                "selection={} ordinal={} {reason}",
+                self.latest_selection_id, capture.ordinal
+            ));
         }
     }
 
     pub fn invalidate(&mut self) {
+        self.retire_cut("invalidated");
         self.coverage = None;
         self.recovery = None;
         self.redraw = None;
@@ -695,7 +901,8 @@ impl DirectBody {
         self.presented = false;
     }
 
-    pub fn log_summary(&self, active_elapsed: Duration) {
+    pub fn log_summary(&mut self, active_elapsed: Duration) {
+        self.retire_cut("owner closing");
         println!(
             "[DIRECT] active_elapsed={active_elapsed:?} evaluated_pose={:?} scheduled_attempts={} coverage_holds={} sample_only_returns={} positive_evaluations={} lattice_skips={} scheduled_refusals={} redraw_refusals={} present_returns={} alpha_completed={} alpha_accepted={} alpha_checked_sets={} alpha_discarded={}",
             self.pose_time, self.scheduled_attempts, self.coverage_holds, self.sample_only_returns,
@@ -706,10 +913,29 @@ impl DirectBody {
     }
 }
 
-pub(crate) fn alpha_region(
-    extent: ClientExtent,
-    sample: AlphaSample,
-) -> Result<HitRegion, HostError> {
+/// Pixel areas of old-only and new-only coverage on the existing client lattice.
+fn coverage_difference(old: &HitRegion, new: &HitRegion) -> (u64, u64) {
+    let width = |span: &RowSpan| (span.end_x - span.start_x) as u64;
+    let mut old_spans = old.spans().iter().peekable();
+    let mut new_spans = new.spans().iter().peekable();
+    let mut intersection = 0;
+    while let (Some(a), Some(b)) = (old_spans.peek(), new_spans.peek()) {
+        if a.y == b.y {
+            intersection += (a.end_x.min(b.end_x) - a.start_x.max(b.start_x)).max(0) as u64;
+        }
+        if (a.y, a.end_x) <= (b.y, b.end_x) {
+            old_spans.next();
+        } else {
+            new_spans.next();
+        }
+    }
+    (
+        old.spans().iter().map(width).sum::<u64>() - intersection,
+        new.spans().iter().map(width).sum::<u64>() - intersection,
+    )
+}
+
+fn validate_sample(extent: ClientExtent, sample: &AlphaSample) -> Result<usize, HostError> {
     let size = extent.size();
     let [width, height] = sample.extent.map(|edge| edge as usize);
     if width == 0
@@ -721,6 +947,13 @@ pub(crate) fn alpha_region(
     {
         return Err("Direct alpha sample has incompatible extent or stride".into());
     }
+    Ok(width)
+}
+pub(crate) fn alpha_region(
+    extent: ClientExtent,
+    sample: AlphaSample,
+) -> Result<HitRegion, HostError> {
+    let width = validate_sample(extent, &sample)?;
     // Keep the prototype's threshold, expanding both axes conservatively.
     let mut spans = Vec::new();
     for (y, row) in sample.bytes.chunks_exact(sample.stride).enumerate() {
@@ -851,6 +1084,47 @@ mod tests {
         body.finish_present(Present::Returned(None), None, now, now)
             .unwrap();
         body
+    }
+
+    #[test]
+    fn cut_provenance_changes_only_on_return_and_matching_alpha_can_be_equal() {
+        let now = Instant::now();
+        let positive = Duration::from_millis(16);
+        let mut body = running_body(1, [255, 0, 0, 0], now);
+        let mut step = body.step(positive, positive, positive).unwrap().unwrap();
+        let selection = Selection {
+            id: 1,
+            pose: Pose::Walk,
+            ..Selection::default()
+        };
+        let unstamped = step.pose;
+        step.pose = step.pose.with_selection(selection);
+        body.finish_present(Present::Retry, Some((step, positive)), now, now)
+            .unwrap();
+        assert!(body.pending_cut.is_none());
+        assert_eq!(body.next_mask, Duration::ZERO);
+        let mismatched = Present::Returned(Some(Submission {
+            pose: unstamped,
+            alpha_submitted_at: Some(now),
+        }));
+        assert!(body
+            .finish_present(mismatched, Some((step, positive)), now, now)
+            .is_err());
+        assert_eq!(body.ordinal, 0);
+        finish_step(&mut body, now, positive, step);
+        assert_eq!(body.latest_selection_id, 1);
+        assert!(body.pending_cut.is_some());
+        assert!(!body.matches_pending_cut(unstamped));
+        body.note_poll(Some(sample_for(step.pose, [255, 0, 0, 0])), now)
+            .unwrap();
+        body.apply_sample(|| now, |_| panic!("equal region does not SET shape"))
+            .unwrap();
+        assert!(body.pending_cut.is_none());
+        assert_eq!(body.shape_sets, 0);
+        let a = alpha_region(extent(), sample([255, 0, 255, 0])).unwrap();
+        let b = alpha_region(extent(), sample([255, 255, 0, 0])).unwrap();
+        assert_eq!(coverage_difference(&a, &b), (4, 4));
+        assert_eq!(coverage_difference(&a, &a), (0, 0));
     }
 
     #[test]
@@ -1542,6 +1816,232 @@ mod tests {
         body.finish_present(Present::Returned(None), None, now, now)
             .unwrap();
         (body, period)
+    }
+
+    #[test]
+    fn timely_poll_pending_across_expiry_has_one_ordered_disposition() {
+        use crate::availability::{Decision, Return};
+        for crossed in [false, true] {
+            let t = Instant::now();
+            let mut body = running_body(7, [255; 4], t);
+            let capture = body.capture(1, body.pose_time);
+            body.ordinal = 1;
+            body.await_sample(capture, t, t + SAMPLE_LIMIT);
+            let began = t + SAMPLE_LIMIT - Duration::from_nanos(1);
+            let returned = t + SAMPLE_LIMIT;
+            assert!(!body.expired(began) && body.expired(returned));
+            let err = body.note_poll(None, returned).unwrap_err();
+            let mut r = ProbeRuntime::with_presentation(extent(), crate::FrameTiming::new(None));
+            r.direct = Some(body);
+            r.display.pending = Some(Return {
+                began,
+                returned,
+                decision: Decision::Expired(err),
+                opportunity: None,
+                stop: None,
+            });
+            assert_eq!(r.settle_return(crossed).is_ok(), crossed);
+            assert!(r.display.pending.is_none());
+            if crossed {
+                let body = r.direct.as_mut().unwrap();
+                body.revoke_application().unwrap();
+                body.retire_on_wake();
+                assert_eq!(
+                    body.retirement_service(returned, true),
+                    Some(returned + SAMPLE_POLL)
+                );
+                assert!(body.admit_retirement(returned + SAMPLE_LIMIT).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn persistence_refusal_debt_and_spacing_have_distinct_authority() {
+        for prior in [false, true] {
+            let now = Instant::now();
+            let mut body = running_body(7, [255; 4], now);
+            if prior {
+                body.refusal(true, now, false).unwrap()
+            }
+            let crossed = now + Duration::from_secs(3);
+            body.refusal(false, crossed, true).unwrap();
+            assert_eq!(body.retry_at, Some(crossed + SURFACE_RETRY));
+            assert_eq!(body.charged, prior);
+            let wake = crossed + SURFACE_RETRY;
+            assert_eq!(body.refusal(false, wake, false).is_err(), prior);
+            if !prior {
+                assert!(body.refusal(true, wake + SURFACE_RETRY, false).is_err());
+            }
+        }
+        let t = Instant::now();
+        let mut body = running_body(1, [0; 4], t);
+        body.refusal(true, t, false).unwrap();
+        body.finish_present(Present::Returned(None), None, t, t + SURFACE_RETRY)
+            .unwrap();
+        assert!(!body.charged && body.retry_at.is_none());
+    }
+
+    #[test]
+    fn persistence_stale_slot_retains_expiry_identity_and_spent_budget() {
+        let t = Instant::now();
+        for fault in 0..4 {
+            let mut body = running_body(7, [255; 4], t);
+            let step = body
+                .step(SAMPLE_POLL, SAMPLE_POLL, SAMPLE_POLL)
+                .unwrap()
+                .unwrap();
+            finish_step(&mut body, t, SAMPLE_POLL, step);
+            body.revoke_application().unwrap();
+            body.retire_on_wake();
+            let start = t + Duration::from_secs(30);
+            body.retirement_service(start, true);
+            body.note_poll(None, start).unwrap();
+            assert_eq!(
+                body.retirement_service(start, true),
+                Some(start + SAMPLE_POLL)
+            );
+            body.retirement_service(start + Duration::from_millis(300), false);
+            body.revoke_application().unwrap();
+            body.retire_on_wake();
+            let resume = start + Duration::from_secs(20);
+            body.retirement_service(resume, true);
+            let limit = resume + Duration::from_millis(200);
+            assert!(body
+                .admit_retirement(limit - Duration::from_nanos(1))
+                .is_ok());
+            assert!(body.admit_retirement(limit).is_err());
+            assert!(body
+                .admit_retirement(limit + Duration::from_nanos(1))
+                .is_err());
+            assert_eq!(body.outstanding.as_ref().unwrap().expires, t + SAMPLE_LIMIT);
+            let mut sample = sample_for(step.pose, [0; 4]);
+            match fault {
+                1 => sample.capture.ordinal += 1,
+                2 => sample.capture.generation += 1,
+                3 => sample.stride = 0,
+                _ => {}
+            }
+            // The last admitted poll can return a completion after the limit.
+            body.note_poll(Some(sample), limit + SAMPLE_POLL).unwrap();
+            assert_eq!(body.discard_retired().is_err(), fault != 0);
+            if fault == 0 {
+                assert!(body.outstanding.is_none());
+                assert_eq!(body.discarded, 1);
+                assert_eq!(body.coverage.as_ref().unwrap().provenance.ordinal, 0);
+                assert!(body.discard_retired().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn persistence_replay_both_native_traces_at_the_exact_recovery_boundary() {
+        use crate::availability::{Decision, Return};
+        let ns = Duration::from_nanos;
+        for (starts, delays) in [
+            (
+                [8547089, 2806517445, 3805491744],
+                [2794482177, 996177637, 997642899],
+            ),
+            (
+                [7345061, 3069945784, 4069376208],
+                [3059120266, 996486064, 997484728],
+            ),
+        ] {
+            for crossing in [None, Some(0), Some(2)] {
+                for jitter in [16767, 16768] {
+                    let start = Instant::now();
+                    let (mut body, period) = body_at_rate(
+                        start,
+                        Settings {
+                            pace: Pace::HighRefresh,
+                            ..Default::default()
+                        },
+                        144.002415,
+                    );
+                    assert_eq!(period, ns(6944328));
+                    body.next_mask = body.mask_period;
+                    let mut r = ProbeRuntime::with_presentation(
+                        extent(),
+                        crate::FrameTiming::new(Some(period)),
+                    );
+                    r.frame_timing.update_eligibility(start, true).unwrap();
+                    r.direct = Some(body);
+                    for i in 0..3 {
+                        let began = start + ns(starts[i]);
+                        let submitted = began + ns(100000);
+                        let returned = submitted + ns(delays[i]);
+                        let (elapsed, delta, p) = r.frame_timing.direct_times(began).unwrap();
+                        let body = r.direct.as_mut().unwrap();
+                        let step = body.step(elapsed, delta, p).unwrap().unwrap();
+                        let sub = Submission {
+                            pose: step.pose,
+                            alpha_submitted_at: step.sample.then_some(submitted),
+                        };
+                        body.finish_present(
+                            Present::Returned(Some(sub)),
+                            Some((step, elapsed)),
+                            began,
+                            returned,
+                        )
+                        .unwrap();
+                        let phase = body.next_mask;
+                        r.display.pending = Some(Return {
+                            began,
+                            returned,
+                            opportunity: Some((!step.delta.is_zero()).then_some(elapsed)),
+                            stop: None,
+                            decision: Decision::Complete,
+                        });
+                        r.settle_return(crossing == Some(i)).unwrap();
+                        if crossing == Some(i) {
+                            assert_eq!(r.frame_timing.settled_elapsed(), elapsed);
+                            assert!(r.frame_timing.deadline().is_none());
+                            let body = r.direct.as_mut().unwrap();
+                            body.revoke_application().unwrap();
+                            body.retire_on_wake();
+                            if step.sample {
+                                body.note_poll(Some(sample_for(step.pose, [255; 4])), returned)
+                                    .unwrap();
+                                body.discard_retired().unwrap();
+                            }
+                            let wake = returned + Duration::from_secs(20);
+                            body.finish_present(Present::Returned(None), None, wake, wake)
+                                .unwrap();
+                            assert_eq!(body.next_mask, phase);
+                            assert_eq!(body.pose_time, step.pose.pose_time());
+                            assert_eq!(body.recovery.is_some(), i == 2);
+                            r.frame_timing.update_eligibility(wake, true).unwrap();
+                            assert!(r.frame_timing.deadline().unwrap() > wake);
+                            break;
+                        }
+                        if step.sample {
+                            let body = r.direct.as_mut().unwrap();
+                            body.note_poll(
+                                Some(sample_for(step.pose, [255; 4])),
+                                returned + ns(50000),
+                            )
+                            .unwrap();
+                            body.apply_sample(
+                                || returned + ns(100000),
+                                |_| panic!("expired installation"),
+                            )
+                            .unwrap();
+                        }
+                    }
+                    if crossing.is_none() {
+                        let due = r.frame_timing.deadline().unwrap() + ns(jitter);
+                        let (elapsed, delta, p) = r.frame_timing.direct_times(due).unwrap();
+                        let result = r.direct.as_mut().unwrap().step(elapsed, delta, p);
+                        if jitter == 16768 {
+                            assert!(result.err().unwrap().is::<RecoveryExpired>());
+                        } else {
+                            let step = result.unwrap().unwrap();
+                            assert!(step.delta.is_zero() && step.sample);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

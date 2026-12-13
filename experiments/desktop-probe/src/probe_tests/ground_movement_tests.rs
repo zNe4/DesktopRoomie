@@ -71,7 +71,9 @@ fn notify(
 ) -> Option<&'static str> {
     let pending = runtime.ordinary_target_pending(window);
     let outcome = window.reconcile_origin(origin, runtime.committed_size().unwrap());
-    runtime.settle_ordinary_notification(window, outcome, pending, now)
+    runtime
+        .settle_ordinary_notification(window, outcome, pending, now)
+        .unwrap()
 }
 
 fn check_no_evaluation(runtime: &mut ProbeRuntime, window: &mut ManagedProbeWindow) {
@@ -120,15 +122,17 @@ fn ready_control_input_and_confirmation_gate_the_ground_and_frame_turns() {
         .service_ground_step_with(&mut window, || deadline, |_, _| panic!("second request"))
         .unwrap());
     assert_eq!(window.in_flight_moves.len(), 1);
-    runtime.settle_ordinary_notification(
-        &window,
-        ConfigureReconciliation::InFlightCatchUp {
-            confirmed: window.confirmed_origin(),
-            remaining_in_flight: 1,
-        },
-        true,
-        now + PERIOD * 2,
-    );
+    runtime
+        .settle_ordinary_notification(
+            &window,
+            ConfigureReconciliation::InFlightCatchUp {
+                confirmed: window.confirmed_origin(),
+                remaining_in_flight: 1,
+            },
+            true,
+            now + PERIOD * 2,
+        )
+        .unwrap();
     assert_eq!(runtime.confirmation_deadline, Some(deadline));
     let settled = now + PERIOD * 2;
     assert_eq!(notify(&mut runtime, &mut window, target, settled), None);
@@ -364,7 +368,7 @@ fn admitted_left_press_retires_movement_before_live_grab_and_preserves_stationar
                 assert!(runtime.pending_move.is_none());
                 assert!(runtime.final_target.is_none());
                 assert!(runtime.confirmation_deadline.is_none());
-                assert!(!runtime.autonomous_step);
+                assert!(!runtime.movement_owner.periodic());
                 assert!(!runtime.ordinary_target_pending(window));
                 assert!(window.in_flight_moves.is_empty());
                 assert!(state(runtime).deadline().is_none());
@@ -873,4 +877,377 @@ fn owner_dispatch_keeps_press_retirement_and_layout_order() {
         )
         .unwrap();
     assert!(unavailable < stale);
+}
+
+fn enable_intent(runtime: &mut ProbeRuntime) {
+    runtime.intent = Some(intentional::Intentional::new(
+        100.0,
+        PERIOD,
+        direct::Capabilities {
+            walk_edges_per_second: 0.5,
+            posture: None,
+            pet: None,
+        },
+    ));
+}
+
+fn return_selection(runtime: &mut ProbeRuntime, pose_time: Duration, now: Instant) -> direct::Pose {
+    let state = runtime.intent.as_mut().unwrap();
+    let sample = state.sample(pose_time, PERIOD).unwrap();
+    state.returned(sample, pose_time, now).unwrap();
+    sample.pose
+}
+
+#[test]
+fn plane_directed_step_defers_stop_through_successful_live_confirmation() {
+    use std::io::Write;
+    let now = Instant::now();
+    let (mut runtime, mut window) = setup(now);
+    runtime.ground = None;
+    enable_intent(&mut runtime);
+    let (input, mut writer) = developer_input::tests::pipe_controller();
+    runtime.developer_input = Some(input);
+    let origin = window.confirmed_origin();
+    let target = Point::new(origin.x + 10, origin.y);
+    writeln!(writer, "walk {} {}\nstop\nturn left", target.x, target.y).unwrap();
+    assert!(runtime
+        .service_developer_input(&window, BOUNDS, false)
+        .unwrap());
+    assert!(runtime.settled_movement_ready(&window, true, false));
+    assert!(!runtime.ground_eligible(&window, true, false));
+    assert!(!runtime
+        .service_directed_step_with(&mut window, || now + PERIOD, record_request)
+        .unwrap());
+    assert_eq!(
+        return_selection(&mut runtime, PERIOD, now),
+        direct::Pose::Walk
+    );
+    assert_eq!(
+        runtime.intent.as_mut().unwrap().deadline(),
+        Some(now + PERIOD)
+    );
+    assert!(runtime
+        .service_directed_step_with(&mut window, || now + PERIOD, record_request)
+        .unwrap());
+    assert_eq!(runtime.final_target, Some(target));
+    assert!(!runtime.frame_eligible(&window, false));
+    let deadline = runtime.confirmation_deadline.unwrap();
+    assert!(runtime
+        .service_developer_input(&window, BOUNDS, false)
+        .unwrap());
+    assert_eq!(runtime.developer_interest(true), (None, false));
+    assert!(!runtime
+        .service_developer_input(&window, BOUNDS, false)
+        .unwrap());
+    let size = runtime.committed_size().unwrap();
+    runtime
+        .settle_ordinary_notification(
+            &window,
+            ConfigureReconciliation::InFlightCatchUp {
+                confirmed: origin,
+                remaining_in_flight: 1,
+            },
+            true,
+            now + PERIOD * 2,
+        )
+        .unwrap();
+    assert_eq!(runtime.confirmation_deadline, Some(deadline));
+    runtime
+        .check_confirmation_timeout_with(
+            &mut window,
+            || deadline,
+            || Ok((target, size)),
+            |_| panic!("matching live geometry preserves input obligations"),
+        )
+        .unwrap();
+    assert!(runtime
+        .service_developer_input(&window, BOUNDS, false)
+        .unwrap());
+    assert!(!runtime.intent.as_ref().unwrap().walking());
+    assert!(runtime.developer_interest(true).1);
+    assert!(!runtime
+        .service_directed_step_with(&mut window, || deadline + PERIOD, record_request)
+        .unwrap());
+    assert_eq!(
+        return_selection(&mut runtime, PERIOD * 2, deadline),
+        direct::Pose::Idle
+    );
+    assert!(runtime
+        .service_developer_input(&window, BOUNDS, false)
+        .unwrap());
+}
+
+#[test]
+fn failed_directed_step_rejects_deferred_line_and_requires_matching_idle_restore() {
+    use std::io::Write;
+    for live_expiry in [false, true] {
+        let now = Instant::now();
+        let (mut runtime, mut window) = setup(now);
+        runtime.ground = None;
+        enable_intent(&mut runtime);
+        let (input, mut writer) = developer_input::tests::pipe_controller();
+        runtime.developer_input = Some(input);
+        let origin = window.confirmed_origin();
+        let target = Point::new(origin.x + 40, origin.y);
+        writeln!(writer, "walk {} {}\nstop", target.x, target.y).unwrap();
+        runtime
+            .service_developer_input(&window, BOUNDS, false)
+            .unwrap();
+        return_selection(&mut runtime, PERIOD, now);
+        assert!(runtime
+            .service_directed_step_with(&mut window, || now + PERIOD, record_request)
+            .unwrap());
+        let requested = window.requested_origin();
+        runtime
+            .service_developer_input(&window, BOUNDS, false)
+            .unwrap();
+        assert!(runtime.intent.as_ref().unwrap().has_deferred());
+        let size = runtime.committed_size().unwrap();
+        let deadline = runtime.confirmation_deadline.unwrap();
+        let foreign = Point::new(origin.x + 1, origin.y + 1);
+        if live_expiry {
+            runtime
+                .check_confirmation_timeout_with(
+                    &mut window,
+                    || deadline,
+                    || Ok((foreign, size)),
+                    |_| Ok(()),
+                )
+                .unwrap();
+        } else {
+            assert_eq!(
+                notify(&mut runtime, &mut window, foreign, deadline),
+                Some("WM movement mismatch")
+            );
+            runtime.cancel_with(&mut window, |_| Ok(())).unwrap();
+        }
+        assert!(!runtime.intent.as_ref().unwrap().has_deferred());
+        assert!(!runtime.intent.as_ref().unwrap().walking());
+        let host = runtime.semantic_admission(&window, BOUNDS, false);
+        let intent = runtime.intent.as_ref().unwrap();
+        assert_eq!(
+            intent.validate(intentional::Command::Stop, host),
+            Err(intentional::Rejection::Busy)
+        );
+        assert_eq!(
+            intent.sample(PERIOD, Duration::ZERO).unwrap().pose,
+            direct::Pose::Walk
+        );
+        let _ = notify(&mut runtime, &mut window, requested, deadline);
+        assert!(!runtime
+            .service_directed_step_with(&mut window, || deadline + PERIOD, record_request)
+            .unwrap());
+        assert_eq!(
+            return_selection(&mut runtime, PERIOD * 2, deadline),
+            direct::Pose::Idle
+        );
+        let host = runtime.semantic_admission(&window, BOUNDS, false);
+        assert!(runtime
+            .intent
+            .as_ref()
+            .unwrap()
+            .validate(intentional::Command::Stop, host)
+            .is_ok());
+    }
+}
+
+#[test]
+fn only_deliberate_drag_can_rearm_refused_ground_after_directed_confirmation() {
+    let now = Instant::now();
+    let (mut runtime, mut window) = setup(now);
+    enable_intent(&mut runtime);
+    let floor = Point::new(40, BOUNDS.max_y);
+    window.confirmed_origin = floor;
+    window.requested_origin = floor;
+    runtime.ground.as_mut().unwrap().refuse();
+    let target = Point::new(50, floor.y);
+    let host = runtime.semantic_admission(&window, BOUNDS, false);
+    runtime
+        .intent
+        .as_mut()
+        .unwrap()
+        .admit(intentional::Command::Walk(target), "test", host)
+        .unwrap();
+    return_selection(&mut runtime, PERIOD, now);
+    runtime
+        .service_directed_step_with(&mut window, || now + PERIOD, record_request)
+        .unwrap();
+    let deadline = runtime.confirmation_deadline.unwrap();
+    let size = runtime.committed_size().unwrap();
+    runtime
+        .check_confirmation_timeout_with(
+            &mut window,
+            || deadline,
+            || Ok((target, size)),
+            |_| panic!("confirmed without cleanup"),
+        )
+        .unwrap();
+    runtime.ground_evaluation_needed();
+    assert!(!state(&runtime).needs_evaluation());
+    runtime.intent.as_mut().unwrap().settle_arrival().unwrap();
+    return_selection(&mut runtime, PERIOD * 2, deadline);
+    runtime.finish_drag_placement(&window, target, deadline);
+    assert!(state(&runtime).needs_evaluation());
+}
+
+#[test]
+fn physical_retirement_rejects_deferred_line_and_late_notification_cannot_revive_walk() {
+    use std::io::Write;
+    let now = Instant::now();
+    let (mut runtime, mut window) = setup(now);
+    runtime.ground = None;
+    enable_intent(&mut runtime);
+    let (input, mut writer) = developer_input::tests::pipe_controller();
+    runtime.developer_input = Some(input);
+    let origin = window.confirmed_origin();
+    let target = Point::new(origin.x + 40, origin.y);
+    writeln!(writer, "walk {} {}\nstop", target.x, target.y).unwrap();
+    runtime
+        .service_developer_input(&window, BOUNDS, false)
+        .unwrap();
+    return_selection(&mut runtime, PERIOD, now);
+    runtime
+        .service_directed_step_with(&mut window, || now + PERIOD, record_request)
+        .unwrap();
+    let requested = window.requested_origin();
+    runtime
+        .service_developer_input(&window, BOUNDS, false)
+        .unwrap();
+    assert!(runtime.intent.as_ref().unwrap().has_deferred());
+    runtime.cancel_with(&mut window, |_| Ok(())).unwrap();
+    assert!(!runtime.intent.as_ref().unwrap().has_deferred());
+    assert!(!runtime.intent.as_ref().unwrap().walking());
+    let _ = notify(&mut runtime, &mut window, requested, now + PERIOD * 2);
+    assert!(!runtime
+        .service_directed_step_with(&mut window, || now + PERIOD * 3, record_request)
+        .unwrap());
+    assert_eq!(
+        return_selection(&mut runtime, PERIOD * 2, now + PERIOD * 3),
+        direct::Pose::Idle
+    );
+}
+
+#[test]
+fn unexpected_live_origin_between_directed_requests_retires_the_old_path() {
+    let now = Instant::now();
+    let (mut runtime, mut window) = setup(now);
+    runtime.ground = None;
+    enable_intent(&mut runtime);
+    let origin = window.confirmed_origin();
+    let target = Point::new(origin.x + 40, origin.y);
+    let host = runtime.semantic_admission(&window, BOUNDS, false);
+    runtime
+        .intent
+        .as_mut()
+        .unwrap()
+        .admit(intentional::Command::Walk(target), "test", host)
+        .unwrap();
+    return_selection(&mut runtime, PERIOD, now);
+    assert!(runtime
+        .service_directed_step_with(&mut window, || now + PERIOD, record_request)
+        .unwrap());
+    let requested = window.requested_origin();
+    assert_eq!(
+        notify(&mut runtime, &mut window, requested, now + PERIOD),
+        None
+    );
+    assert!(!runtime.ordinary_target_pending(&window));
+    let foreign = Point::new(requested.x, requested.y + 1);
+    let size = runtime.committed_size().unwrap();
+    let reconciliation = window.reconcile_live_observation(foreign, size);
+    assert_eq!(
+        runtime
+            .settle_ordinary_notification(&window, reconciliation, false, now + PERIOD)
+            .unwrap(),
+        Some("WM movement mismatch")
+    );
+    runtime.cancel_with(&mut window, |_| Ok(())).unwrap();
+    assert!(!runtime.intent.as_ref().unwrap().walking());
+    assert_eq!(window.confirmed_origin(), foreign);
+    assert!(!runtime
+        .service_directed_step_with(&mut window, || now + PERIOD * 2, record_request)
+        .unwrap());
+    assert_eq!(
+        return_selection(&mut runtime, PERIOD * 2, now + PERIOD * 2),
+        direct::Pose::Idle
+    );
+}
+
+#[test]
+fn semantic_redundant_layout_retention_requires_a_walk_and_settled_obligations() {
+    use x11rb::protocol::xproto::ConfigureNotifyEvent;
+
+    let now = Instant::now();
+    let (mut runtime, window) = setup(now);
+    runtime.ground = None;
+    let event = Event::ConfigureNotify(ConfigureNotifyEvent {
+        window: window.window,
+        ..Default::default()
+    });
+    let classify = |runtime: &ProbeRuntime| {
+        movement_interruption(
+            &event,
+            window.window,
+            false,
+            true,
+            runtime.ground_owns_motion(),
+            true,
+        )
+    };
+    let ordinary = |runtime: &ProbeRuntime| {
+        assert!(!runtime.ground_owns_motion());
+        assert!(matches!(
+            classify(runtime),
+            MovementInterruption::CancelGesture
+        ));
+    };
+    ordinary(&runtime);
+
+    let enable = |runtime: &mut ProbeRuntime| {
+        runtime.intent = Some(intentional::Intentional::new(
+            100.0,
+            PERIOD,
+            direct::Capabilities {
+                walk_edges_per_second: 0.5,
+                posture: None,
+                pet: Some(PERIOD),
+            },
+        ));
+    };
+    enable(&mut runtime);
+    ordinary(&runtime);
+    let host = runtime.semantic_admission(&window, BOUNDS, false);
+    runtime
+        .intent
+        .as_mut()
+        .unwrap()
+        .admit(intentional::Command::Pet, "test", host)
+        .unwrap();
+    assert_eq!(
+        return_selection(&mut runtime, PERIOD, now),
+        direct::Pose::Pet
+    );
+    ordinary(&runtime);
+
+    enable(&mut runtime);
+    let host = runtime.semantic_admission(&window, BOUNDS, false);
+    let origin = window.confirmed_origin();
+    let walk = intentional::Command::Walk(Point::new(origin.x + 10, origin.y));
+    runtime
+        .intent
+        .as_mut()
+        .unwrap()
+        .admit(walk, "test", host)
+        .unwrap();
+    assert_eq!(
+        return_selection(&mut runtime, PERIOD, now),
+        direct::Pose::Walk
+    );
+    assert!(runtime.input_obligations_settled());
+    assert!(runtime.ground_owns_motion());
+    assert!(matches!(classify(&runtime), MovementInterruption::Flush));
+
+    runtime.pending_move = Some(origin);
+    assert!(!runtime.input_obligations_settled());
+    ordinary(&runtime);
 }

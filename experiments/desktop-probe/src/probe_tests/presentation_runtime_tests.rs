@@ -962,7 +962,7 @@ fn native_loop_routes_expose_and_buffered_events_before_frame_wait() {
         .unwrap();
     assert!(edge.contains("interrupts_pending_movement(&event, root, window.window, atoms)"));
     assert!(edge.contains("buffered_event = Some((event, sequence));"));
-    assert!(edge.contains("if !interrupted {\n                runtime.flush_move(conn, window)?;"));
+    assert!(edge.contains("if !interrupted && runtime.display.pending.is_none() && !runtime.display.blocked() {\n                runtime.flush_move(conn, window)?;"));
     assert!(edge.trim_end().ends_with("continue;\n        }"));
     let (after_move, rest) = rest
         .split_once("#[cfg(feature = \"managed-supervisor-fixture\")]\n        let gpu_turn")
@@ -1012,8 +1012,36 @@ fn native_loop_routes_expose_and_buffered_events_before_frame_wait() {
     );
     let recheck = presentation.split_once("fn direct_recheck_due(").unwrap().1;
     assert!(recheck.contains(".chain(startup)"));
-    assert!(after_present_call.contains("*buffered_event = conn.poll_for_event_with_sequence()?;"));
-    assert!(service.contains("state.note_poll(sample, Instant::now())?"));
+    let availability = include_str!("../availability.rs");
+    let lookahead = availability
+        .split_once("fn return_lookahead(")
+        .unwrap()
+        .1
+        .split_once("fn defer_layout_loss(")
+        .unwrap()
+        .0;
+    assert!(
+        lookahead
+            .find("*buffered_event = conn.poll_for_event_with_sequence()?;")
+            .unwrap()
+            < lookahead.find("if buffered_event.is_none()").unwrap()
+    );
+    assert!(
+        lookahead.find("if buffered_event.is_none()").unwrap()
+            < lookahead.find("self.settle_return(false)?;").unwrap()
+    );
+    let poll = service.split_once("presenter.poll_alpha()").unwrap().1;
+    assert!(
+        poll.find("let returned = Instant::now();").unwrap()
+            < poll.find("state.note_poll(sample, returned)").unwrap()
+    );
+    assert!(poll.contains("Decision::Expired(e)"));
+    assert!(
+        after_present_call.find("self.display_check(").unwrap()
+            < after_present_call
+                .find("self.return_lookahead(conn, buffered_event)")
+                .unwrap()
+    );
     assert!(
         service.find("state.apply_sample(").unwrap()
             < service.find("presenter.poll_alpha()").unwrap()

@@ -4,6 +4,21 @@ use super::*;
 use crate::geometry::{Rect, ValidOriginBounds};
 use crate::movement::GroundMovement;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum MovementOwner {
+    #[default]
+    None,
+    Drag,
+    Gravity,
+    Directed,
+}
+
+impl MovementOwner {
+    fn periodic(self) -> bool {
+        matches!(self, Self::Gravity | Self::Directed)
+    }
+}
+
 pub(super) enum MovementInterruption {
     CancelGesture,
     Flush,
@@ -56,8 +71,14 @@ impl ProbeRuntime {
         let layout = query_desktop_layout(conn, root, atoms, Some(selected_monitor))?;
         *placement.area = layout.usable_area;
         let next_bounds = checked_probe_bounds(*placement.area, self.committed_size()?)?;
+        if self.direct.is_some() {
+            self.display.observe_workarea(&layout);
+        }
         let placement_changed =
             self.apply_layout_bounds(window, &mut placement, next_bounds, layout.current_desktop);
+        if placement_changed {
+            self.interrupt_intent("layout changed")?;
+        }
         if matches!(
             self.body,
             BodyAvailability::AwaitingMap | BodyAvailability::Unavailable
@@ -99,7 +120,7 @@ impl ProbeRuntime {
         self.pending_move = None;
         self.final_target = None;
         self.confirmation_deadline = None;
-        self.autonomous_step = false;
+        self.movement_owner = MovementOwner::None;
         window.cancel_in_flight_moves();
     }
 
@@ -110,14 +131,20 @@ impl ProbeRuntime {
     }
 
     pub(super) fn ground_owns_motion(&self) -> bool {
-        self.autonomous_step || self.ground.as_ref().is_some_and(GroundMovement::falling)
+        self.movement_owner.periodic()
+            || self.ground.as_ref().is_some_and(GroundMovement::falling)
+            || (self
+                .intent
+                .as_ref()
+                .is_some_and(intentional::Intentional::walking)
+                && self.input_obligations_settled())
     }
 
     /// Retire gravity before an admitted press or external placement
     /// interruption without cancelling any gesture, capture or safety state.
     pub(super) fn interrupt_ground(&mut self, window: &mut ManagedProbeWindow) {
         self.ground_evaluation_needed();
-        if self.autonomous_step {
+        if self.movement_owner.periodic() {
             self.retire_ordinary_movement(window);
         }
     }
@@ -133,13 +160,25 @@ impl ProbeRuntime {
     pub(super) fn confirm_ordinary_movement(&mut self, origin: Point, now: Instant) {
         let target = self.final_target.take();
         self.confirmation_deadline = None;
-        let autonomous = std::mem::take(&mut self.autonomous_step);
-        if let Some(ground) = &mut self.ground {
-            if autonomous {
-                ground.step_confirmed(origin, now);
-            } else if target.is_some() {
-                ground.drag_completed();
+        match std::mem::take(&mut self.movement_owner) {
+            MovementOwner::Drag if target.is_some() => {
+                if let Some(ground) = &mut self.ground {
+                    ground.drag_completed();
+                }
             }
+            MovementOwner::Gravity => {
+                self.ground
+                    .as_mut()
+                    .expect("gravity owner")
+                    .step_confirmed(origin, now);
+            }
+            MovementOwner::Directed => {
+                self.intent
+                    .as_mut()
+                    .expect("directed owner")
+                    .confirmed(origin, now);
+            }
+            _ => {}
         }
     }
 
@@ -149,6 +188,7 @@ impl ProbeRuntime {
         target: Point,
         now: Instant,
     ) {
+        self.movement_owner = MovementOwner::Drag;
         self.final_target = Some(target);
         if window.in_flight_moves.is_empty() && window.confirmed_origin() == target {
             self.confirm_ordinary_movement(target, now);
@@ -159,7 +199,11 @@ impl ProbeRuntime {
 
     /// A reconciliation mismatch is refusal only with a previously outstanding
     /// ordinary target. Native bookkeeping may already have drained the queue.
-    pub(super) fn ordinary_movement_mismatch(&mut self, target_was_pending: bool) {
+    fn ordinary_movement_mismatch(
+        &mut self,
+        target_was_pending: bool,
+        reason: &'static str,
+    ) -> Result<(), HostError> {
         if target_was_pending {
             if let Some(ground) = &mut self.ground {
                 ground.refuse();
@@ -167,6 +211,9 @@ impl ProbeRuntime {
         } else {
             self.ground_evaluation_needed();
         }
+        self.intent
+            .as_mut()
+            .map_or(Ok(()), |intent| intent.fail_walk(reason))
     }
 
     pub(super) fn settle_ordinary_notification(
@@ -175,17 +222,18 @@ impl ProbeRuntime {
         reconciliation: ConfigureReconciliation,
         target_was_pending: bool,
         now: Instant,
-    ) -> Option<&'static str> {
+    ) -> Result<Option<&'static str>, HostError> {
         if self.correction.is_some() {
-            return None; // fixed deadline verifies the live position
+            return Ok(None); // fixed deadline verifies the live position
         }
         match reconciliation {
             ConfigureReconciliation::Confirmed { origin, .. }
                 if window.in_flight_moves.is_empty() =>
             {
                 if self.final_target.is_some_and(|target| target != origin) {
-                    self.ordinary_movement_mismatch(target_was_pending);
-                    return Some("final-position mismatch");
+                    let reason = "final-position mismatch";
+                    self.ordinary_movement_mismatch(target_was_pending, reason)?;
+                    return Ok(Some(reason));
                 }
                 self.confirm_ordinary_movement(origin, now);
             }
@@ -196,17 +244,18 @@ impl ProbeRuntime {
                 eprintln!(
                     "[WARN] WM adjusted movement: requested {requested}, confirmed {confirmed}"
                 );
-                self.ordinary_movement_mismatch(target_was_pending);
-                return Some("WM movement mismatch");
+                let reason = "WM movement mismatch";
+                self.ordinary_movement_mismatch(target_was_pending, reason)?;
+                return Ok(Some(reason));
             }
             // Keep manual coalescing. A gravity step has a fixed ordinary
             // confirmation deadline and no further in-flight requests.
-            ConfigureReconciliation::InFlightCatchUp { .. } if !self.autonomous_step => {
+            ConfigureReconciliation::InFlightCatchUp { .. } if !self.movement_owner.periodic() => {
                 self.confirmation_deadline = Some(now + CONFIRMATION_TIMEOUT);
             }
             _ => {}
         }
-        None
+        Ok(None)
     }
 
     pub(super) fn check_confirmation_timeout_with(
@@ -233,7 +282,7 @@ impl ProbeRuntime {
                 "[WARN] Movement confirmation mismatch: requested {}, confirmed {live}; cancelling",
                 window.requested_origin()
             );
-            self.ordinary_movement_mismatch(true);
+            self.ordinary_movement_mismatch(true, "live confirmation mismatch")?;
             self.cancel_with(window, release)?;
         }
         Ok(())
@@ -245,8 +294,16 @@ impl ProbeRuntime {
         owner_ready: bool,
         owner_busy: bool,
     ) -> bool {
-        self.ground.is_some()
-            && owner_ready
+        self.ground.is_some() && self.settled_movement_ready(window, owner_ready, owner_busy)
+    }
+
+    pub(super) fn settled_movement_ready(
+        &self,
+        window: &ManagedProbeWindow,
+        owner_ready: bool,
+        owner_busy: bool,
+    ) -> bool {
+        owner_ready
             && !owner_busy
             && self.layers.pending().is_none()
             && self.accepts_input()
@@ -276,11 +333,11 @@ impl ProbeRuntime {
             // synchronization and any necessary bounds correction.
             synchronize(self, window, actual)?;
             if self.body_input_ready() {
-                self.ground.as_mut().expect("ground mode").evaluate(
-                    actual.origin(),
-                    *bounds,
-                    now(),
-                );
+                let ground = self.ground.as_mut().expect("ground mode");
+                ground.evaluate(actual.origin(), *bounds, now());
+                if ground.falling() {
+                    self.reset_intent_standing("ground fall")?;
+                }
             }
         }
         Ok(true)
@@ -307,9 +364,143 @@ impl ProbeRuntime {
         };
         self.interrupt_frame_eligibility(now())?;
         request(window, target)?;
-        self.autonomous_step = true;
+        self.movement_owner = MovementOwner::Gravity;
         self.final_target = Some(target);
         self.confirmation_deadline = Some(now() + CONFIRMATION_TIMEOUT);
+        Ok(true)
+    }
+
+    pub(super) fn interrupt_intent(&mut self, reason: &'static str) -> Result<(), HostError> {
+        self.intent
+            .as_mut()
+            .map_or(Ok(()), |intent| intent.interrupt(reason))
+    }
+
+    pub(super) fn reset_intent_standing(&mut self, reason: &'static str) -> Result<(), HostError> {
+        self.intent
+            .as_mut()
+            .map_or(Ok(()), |intent| intent.reset_standing(reason))
+    }
+
+    pub(super) fn service_directed_step_with(
+        &mut self,
+        window: &mut ManagedProbeWindow,
+        now: impl Fn() -> Instant,
+        request: impl FnOnce(&mut ManagedProbeWindow, Point) -> Result<(), HostError>,
+    ) -> Result<bool, HostError> {
+        if self.ordinary_target_pending(window)
+            || self
+                .intent
+                .as_ref()
+                .is_some_and(intentional::Intentional::has_deferred)
+        {
+            return Ok(false);
+        }
+        let Some(target) = self
+            .intent
+            .as_mut()
+            .and_then(|intent| intent.step(window.confirmed_origin(), now()))
+        else {
+            return Ok(false);
+        };
+        self.interrupt_frame_eligibility(now())?;
+        request(window, target)?;
+        self.movement_owner = MovementOwner::Directed;
+        self.final_target = Some(target);
+        self.confirmation_deadline = Some(now() + CONFIRMATION_TIMEOUT);
+        Ok(true)
+    }
+
+    pub(super) fn developer_interest(&self, ready: bool) -> (Option<std::os::fd::RawFd>, bool) {
+        if !ready
+            || self
+                .intent
+                .as_ref()
+                .is_some_and(intentional::Intentional::has_deferred)
+        {
+            return (None, false);
+        }
+        self.developer_input
+            .as_ref()
+            .map_or((None, false), |input| (input.fd(), input.buffered()))
+    }
+
+    pub(super) fn semantic_admission(
+        &self,
+        window: &ManagedProbeWindow,
+        bounds: ValidOriginBounds,
+        owner_busy: bool,
+    ) -> intentional::Admission {
+        let directed_pending = self.movement_owner == MovementOwner::Directed;
+        let origin = if directed_pending {
+            window.requested_origin()
+        } else {
+            window.confirmed_origin()
+        };
+        intentional::Admission {
+            origin,
+            bounds,
+            ground: self.ground.is_some(),
+            ready: !owner_busy
+                && self.layers.pending().is_none()
+                && self.accepts_input()
+                && !self.pointer.is_grabbed()
+                && self.menu.is_none()
+                && self.correction.is_none()
+                && self.safety.deadline.is_none()
+                && self.safety.observation.is_none()
+                && self.pending_move.is_none()
+                && (directed_pending
+                    || self.input_obligations_settled() && !self.ordinary_target_pending(window))
+                && self.ground.as_ref().is_none_or(|ground| {
+                    !ground.falling() && (!ground.needs_evaluation() || origin.y == bounds.max_y)
+                })
+                && bounds.contains(origin),
+        }
+    }
+
+    pub(super) fn service_developer_input(
+        &mut self,
+        window: &ManagedProbeWindow,
+        bounds: ValidOriginBounds,
+        owner_busy: bool,
+    ) -> Result<bool, HostError> {
+        let host = self.semantic_admission(window, bounds, owner_busy);
+        let directed_pending = self.movement_owner == MovementOwner::Directed;
+        let (Some(intent), Some(input)) = (&mut self.intent, &mut self.developer_input) else {
+            return Ok(false);
+        };
+        if !input.valid() {
+            intent.reject_deferred("controller invalidated");
+            return Ok(false);
+        }
+        if intent.has_deferred() {
+            if !directed_pending {
+                if let Some(command) = intent.take_deferred() {
+                    intent.admit(command, "stdin", host)?;
+                }
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        let Some(line) = input.next_line() else {
+            return Ok(false);
+        };
+        match line {
+            developer_input::Line::Complete(line) => match intentional::Command::parse(&line) {
+                Some(command) if directed_pending => match intent.validate(command, host) {
+                    Ok(()) => intent.defer(command),
+                    Err(reason) => intentional::reject("stdin", reason),
+                },
+                Some(command) => intent.admit(command, "stdin", host)?,
+                None => intentional::reject("stdin", "invalid command"),
+            },
+            developer_input::Line::Unavailable => intentional::reject("stdin", "busy"),
+            developer_input::Line::Incomplete => {
+                intentional::reject("stdin", "incomplete final line")
+            }
+            developer_input::Line::Overlong => intentional::reject("stdin", "line too long"),
+        }
         Ok(true)
     }
 }

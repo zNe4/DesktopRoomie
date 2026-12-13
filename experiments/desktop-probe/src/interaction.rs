@@ -86,6 +86,9 @@ pub enum MenuItem {
     Below,
     Dismiss,
     Quit,
+    Pet,
+    Sit,
+    Stand,
 }
 impl MenuItem {
     pub const ALL: [Self; 5] = [
@@ -96,6 +99,21 @@ impl MenuItem {
         Self::Quit,
     ];
 
+    const SEMANTIC: [Self; 3] = [Self::Pet, Self::Sit, Self::Stand];
+
+    pub(crate) fn hit(self) -> MenuHit {
+        if let Some(row) = Self::ALL.iter().position(|&item| item == self) {
+            MenuHit::Row(row)
+        } else {
+            MenuHit::SemanticRow(
+                Self::SEMANTIC
+                    .iter()
+                    .position(|&item| item == self)
+                    .expect("semantic menu item"),
+            )
+        }
+    }
+
     pub fn label(self) -> &'static [u8] {
         match self {
             Self::Above => b"Above",
@@ -103,6 +121,9 @@ impl MenuItem {
             Self::Below => b"Below",
             Self::Dismiss => b"Dismiss",
             Self::Quit => b"Quit",
+            Self::Pet => b"Pet",
+            Self::Sit => b"Sit",
+            Self::Stand => b"Stand",
         }
     }
 
@@ -113,12 +134,14 @@ impl MenuItem {
             Self::Below => MenuOutcome::SetLayer(Layer::Below),
             Self::Dismiss => MenuOutcome::Dismiss,
             Self::Quit => MenuOutcome::Quit,
+            Self::Pet | Self::Sit | Self::Stand => MenuOutcome::Semantic(self),
         }
     }
 
     pub fn from_hit(hit: MenuHit) -> Option<Self> {
         match hit {
             MenuHit::Row(row) => Self::ALL.get(row).copied(),
+            MenuHit::SemanticRow(row) => Self::SEMANTIC.get(row).copied(),
             _ => None,
         }
     }
@@ -129,6 +152,7 @@ pub enum MenuOutcome {
     Dismiss,
     Quit,
     SetLayer(Layer),
+    Semantic(MenuItem),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

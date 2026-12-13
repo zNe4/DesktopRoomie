@@ -6,6 +6,7 @@ use x11rb::protocol::Event;
 #[cfg(feature = "managed-supervisor-fixture")]
 use roomie_worker_supervisor::machine::Failure;
 
+use super::availability::{Decision, Return};
 #[cfg(feature = "managed-supervisor-fixture")]
 use super::{look_ahead, CpuFallback, FinalFrameAdmission, Kind};
 use super::{AnimatedCoverage, ControlWindow, FrameHostState, HostError, InputFence, ProbeRuntime};
@@ -58,11 +59,57 @@ impl ProbeRuntime {
             target,
             presenter,
         } = turn;
+        let state = self.direct.as_ref().unwrap();
+        let gate = !state.prepared
+            || (!state.has_completed_sample()
+                && (state.expired(now)
+                    || state.startup_sample_deadline.is_some() && state.poll_at(now).is_none()
+                    || state.surface_retry_pending()));
+        if gate {
+            if self.display_check(conn, window, true, None)? {
+                return Ok(());
+            }
+            if let Some(event) = conn.poll_for_event_with_sequence()? {
+                *buffered_event = Some(event);
+                return Ok(());
+            }
+            if direct_recheck_due(
+                Instant::now(),
+                host_deadline,
+                movement_deadline,
+                *direct_startup_deadline,
+            ) {
+                return Ok(());
+            }
+        }
         let state = self.direct.as_mut().expect("direct state");
+        let mut force = false;
         if !state.prepared {
-            let capture = state.initial_capture();
+            let mut capture = state.initial_capture();
+            if self.intent_options.semantics {
+                capture = capture.with_selection(direct::Selection::default());
+            }
             direct::call("setup", || presenter.prepare(target, capture))?;
+            if self.intent_options.semantics {
+                let capabilities = direct::call("capabilities", || {
+                    presenter
+                        .capabilities()
+                        .ok_or_else(|| "Presenter does not support requested semantics".into())
+                })?;
+                capabilities.validate()?;
+                let speed = capabilities.speed(
+                    target.extent.size().width,
+                    self.intent_options.speed_multiplier,
+                    self.movement_period,
+                )?;
+                self.intent = Some(crate::intentional::Intentional::new(
+                    speed,
+                    self.movement_period,
+                    capabilities,
+                ));
+            }
             state.prepared(capture, Instant::now());
+            force = true;
         } else if state.has_completed_sample() {
             let startup = state.startup_sample_deadline.is_some();
             let applied = state.apply_sample(Instant::now, |region| {
@@ -76,8 +123,26 @@ impl ProbeRuntime {
                 return Err(error);
             }
         } else if state.poll_at(now).is_some_and(|deadline| now >= deadline) {
+            let began = Instant::now();
+            if !gate && state.expired(began) {
+                return Ok(());
+            }
+            let overdue = state.expired(began);
             let sample = direct::call("alpha poll", || presenter.poll_alpha())?;
-            state.note_poll(sample, Instant::now())?;
+            let returned = Instant::now();
+            force = state.expired(returned) || super::availability::exceptional(began, returned);
+            let decision = match state.note_poll(sample, returned) {
+                Ok(()) => Decision::Complete,
+                Err(e) if overdue || state.startup_sample_deadline.is_some() => return Err(e),
+                Err(e) => Decision::Expired(e),
+            };
+            self.display.pending = Some(Return {
+                began,
+                returned,
+                opportunity: None,
+                stop: None,
+                decision,
+            });
         } else if let Some(deadline) = state.startup_sample_deadline {
             owner.verify_startup_ownership(conn)?;
             if let Some(event) = conn.poll_for_event_with_sequence()? {
@@ -99,12 +164,21 @@ impl ProbeRuntime {
         } else {
             let redraw = state.redraw_at().is_some_and(|deadline| now >= deadline);
             if redraw || state.surface_retry_pending() {
-                if !window.verified_visible(
-                    conn,
-                    query_desktop_layout(conn, root, atoms, Some(selected_monitor))?
-                        .current_desktop,
-                    atoms.wm_desktop,
-                )? {
+                let desktop = match query_desktop_layout(conn, root, atoms, Some(selected_monitor))
+                {
+                    Ok(layout) => {
+                        self.display.observe_workarea(&layout);
+                        layout.current_desktop
+                    }
+                    Err(e) => {
+                        return if self.defer_layout_loss(conn, window, &e)? {
+                            Ok(())
+                        } else {
+                            Err(e)
+                        }
+                    }
+                };
+                if !window.verified_visible(conn, desktop, atoms.wm_desktop)? {
                     self.native_unavailable(conn, window)?;
                     return Ok(());
                 }
@@ -122,6 +196,10 @@ impl ProbeRuntime {
                 *buffered_event = Some(event);
                 return Ok(());
             }
+            if self.display_check(conn, window, false, None)? {
+                return Ok(());
+            }
+            let state = self.direct.as_mut().unwrap();
             let began = Instant::now();
             if direct_recheck_due(
                 began,
@@ -135,12 +213,37 @@ impl ProbeRuntime {
                 None
             } else {
                 let (elapsed, delta, period) = self.frame_timing.direct_times(began)?;
-                let Some(step) = state.step(elapsed, delta, period)? else {
+                let delta = if self.display.first_step {
+                    delta.min(period)
+                } else {
+                    delta
+                };
+                let admission = match state.step(elapsed, delta, period) {
+                    Err(e) if e.is::<direct::RecoveryExpired>() => {
+                        self.display.pending = Some(Return {
+                            began,
+                            returned: began,
+                            opportunity: None,
+                            stop: None,
+                            decision: Decision::Expired(e),
+                        });
+                        self.display_check(conn, window, true, None)?;
+                        return self.return_lookahead(conn, buffered_event);
+                    }
+                    result => result?,
+                };
+                let Some(step) = admission else {
                     let skipped = self.frame_timing.finish_direct_opportunity(None, began)?;
                     state.note_lattice_skips(skipped);
                     state.note_coverage_hold();
                     return Ok(());
                 };
+                let mut step = step;
+                if let Some(intent) = &self.intent {
+                    step.pose = step
+                        .pose
+                        .with_selection(intent.sample(step.pose.pose_time(), step.delta)?);
+                }
                 Some((step, elapsed))
             };
             if scheduled.is_some() {
@@ -150,26 +253,52 @@ impl ProbeRuntime {
                 presenter.present(scheduled.map(|(step, _)| step))
             })?;
             let returned = Instant::now();
-            if let Some((step, elapsed)) = scheduled {
-                let evaluated =
-                    !step.delta.is_zero() && matches!(&outcome, direct::Present::Returned(Some(_)));
-                let skipped = self
-                    .frame_timing
-                    .finish_direct_opportunity(evaluated.then_some(elapsed), returned)?;
-                state.note_lattice_skips(skipped);
-            }
-            state.finish_present(outcome, scheduled, began, returned)?;
+            let opportunity = scheduled.map(|(step, elapsed)| {
+                (!step.delta.is_zero() && matches!(&outcome, direct::Present::Returned(Some(_))))
+                    .then_some(elapsed)
+            });
+            let decision = match outcome {
+                direct::Present::Retry => Decision::Retry(scheduled.is_some()),
+                returned_pose => {
+                    state.finish_present(returned_pose, scheduled, began, returned)?;
+                    if opportunity.flatten().is_some() {
+                        self.display.first_step = false;
+                        if let (Some(intent), Some((step, _))) = (&mut self.intent, scheduled) {
+                            intent.returned(
+                                step.pose.selection().expect("semantic step"),
+                                step.pose.pose_time(),
+                                returned,
+                            )?;
+                        }
+                    }
+                    Decision::Complete
+                }
+            };
+            force = matches!(decision, Decision::Retry(_))
+                || state.expired(returned)
+                || super::availability::exceptional(began, returned)
+                || state.recovery_due(self.frame_timing.elapsed_at(returned)?);
+            self.display.pending = Some(Return {
+                began,
+                returned,
+                opportunity,
+                stop: None,
+                decision,
+            });
         }
+        self.display_check(conn, window, force, None)?;
         // Return through the owner event/deadline path before any
         // completed alpha is applied or another GPU call is admitted.
-        *buffered_event = conn.poll_for_event_with_sequence()?;
-        Ok(())
+        self.return_lookahead(conn, buffered_event)
     }
 
     pub(super) fn frame_eligible(&self, window: &ManagedProbeWindow, owner_busy: bool) -> bool {
         frame_host_state!(self).permits_frame(owner_busy, window.in_flight_moves.is_empty())
             && self.body_input_ready()
-            && self.direct.as_ref().is_none_or(|direct| direct.presented)
+            && self
+                .direct
+                .as_ref()
+                .is_none_or(|direct| direct.presented && !direct.retiring())
             && !self.pointer.is_grabbed()
     }
 
@@ -192,6 +321,12 @@ impl ProbeRuntime {
         owner_busy: bool,
     ) -> Result<(), HostError> {
         let eligible = self.frame_eligible(window, owner_busy);
+        if let Some(ret) = &mut self.display.pending {
+            if !eligible {
+                ret.stop.get_or_insert(now);
+            }
+            return Ok(());
+        }
         self.frame_timing.update_eligibility(now, eligible)?;
         #[cfg(feature = "managed-supervisor-fixture")]
         if let Some(managed) = &mut self.managed {
@@ -230,6 +365,10 @@ impl ProbeRuntime {
         #[cfg(feature = "managed-supervisor-fixture")]
         if let Some(managed) = &mut self.managed {
             managed.set_eligible_at(false, Some(now))?;
+        }
+        if let Some(ret) = &mut self.display.pending {
+            ret.stop.get_or_insert(now);
+            return Ok(());
         }
         self.frame_timing.update_eligibility(now, false)
     }
@@ -493,6 +632,7 @@ impl ProbeRuntime {
         owner_busy: bool,
     ) -> Result<(), HostError> {
         let eligible = self.frame_eligible(window, owner_busy);
+
         let body = window.window;
         let limit = self.animated_shape_limit;
         self.present_frame_with(
@@ -715,11 +855,15 @@ mod direct_turn_tests {
         let hold = &redraw[redraw.find("state.note_coverage_hold()").unwrap()..];
         assert!(
             hold.find("return Ok(());").unwrap()
-                < hold.find("conn.poll_for_event_with_sequence()?").unwrap()
+                < hold
+                    .find("self.return_lookahead(conn, buffered_event)")
+                    .unwrap()
         );
         assert!(
             hold.find("state.finish_present(").unwrap()
-                < hold.find("conn.poll_for_event_with_sequence()?").unwrap()
+                < hold
+                    .find("self.return_lookahead(conn, buffered_event)")
+                    .unwrap()
         );
         let root = include_str!("lib.rs");
         let dispatch = &root[root.find("runtime.service_admitted_direct_turn(").unwrap()..];

@@ -13,14 +13,39 @@ struct PollFd {
 }
 
 const POLLIN: std::os::raw::c_short = 0x0001;
+pub(crate) const POLLERR: i16 = 0x0008;
+pub(crate) const POLLHUP: i16 = 0x0010;
+pub(crate) const POLLNVAL: i16 = 0x0020;
 
 extern "C" {
     fn poll(fds: *mut PollFd, nfds: usize, timeout: std::os::raw::c_int) -> std::os::raw::c_int;
 }
 
+pub(crate) fn input_ready(fd: std::os::fd::RawFd) -> std::io::Result<i16> {
+    let mut descriptor = PollFd {
+        fd,
+        events: POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one initialized descriptor and a zero timeout.
+    let result = unsafe { poll(&mut descriptor, 1, 0) };
+    if result < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(descriptor.revents)
+}
+
 pub(crate) fn wait_x11(
     conn: &x11rb::rust_connection::RustConnection,
     deadline: Option<Instant>,
+) -> Result<(), HostError> {
+    wait_x11_with_input(conn, deadline, None)
+}
+
+pub(crate) fn wait_x11_with_input(
+    conn: &x11rb::rust_connection::RustConnection,
+    deadline: Option<Instant>,
+    input: Option<std::os::fd::RawFd>,
 ) -> Result<(), HostError> {
     conn.flush()?;
     let timeout_ms = deadline.map_or(-1, |deadline| {
@@ -31,12 +56,20 @@ pub(crate) fn wait_x11(
             .div_ceil(1_000_000)
             .min(i32::MAX as u128) as i32
     });
-    let mut pfd = PollFd {
-        fd: conn.stream().as_raw_fd(),
-        events: POLLIN,
-        revents: 0,
-    };
-    let result = unsafe { poll(&mut pfd, 1, timeout_ms) };
+    let mut descriptors = [
+        PollFd {
+            fd: conn.stream().as_raw_fd(),
+            events: POLLIN,
+            revents: 0,
+        },
+        PollFd {
+            fd: input.unwrap_or(-1),
+            events: POLLIN,
+            revents: 0,
+        },
+    ];
+    let result = unsafe { poll(descriptors.as_mut_ptr(), descriptors.len(), timeout_ms) };
+    let pfd = &descriptors[0];
     if result < 0 {
         let error = std::io::Error::last_os_error();
         if error.kind() != std::io::ErrorKind::Interrupted {

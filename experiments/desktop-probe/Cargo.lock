@@ -14,6 +14,7 @@ version = "0.1.0"
 dependencies = [
  "roomie-worker-protocol",
  "roomie-worker-supervisor",
+ "rustix",
  "x11rb",
 ]
 

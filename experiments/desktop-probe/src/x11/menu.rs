@@ -38,6 +38,7 @@ pub struct MenuPopup {
     font_resource: OwnedResource,
     pub rect: Rect,
     layout: MenuLayout,
+    items: Vec<MenuItem>,
     ascent: i16,
     descent: i16,
     black: u32,
@@ -54,14 +55,21 @@ impl MenuPopup {
         area: Rect,
         anchor: Point,
         generation: u64,
+        semantic: [Option<MenuItem>; 2],
     ) -> Result<Option<Self>, HostError> {
+        let mut items: Vec<_> = MenuItem::ALL[..3]
+            .iter()
+            .copied()
+            .chain(semantic.into_iter().flatten())
+            .chain(MenuItem::ALL[3..].iter().copied())
+            .collect();
         let font = conn.generate_id()?;
         conn.open_font(font, b"fixed")?.check()?;
         let font_resource = OwnedResource::default();
         let measured = (|| -> Result<_, HostError> {
             let metrics = conn.query_font(font)?.reply()?;
             let mut width = 0;
-            for item in MenuItem::ALL {
+            for item in &items {
                 let label = item.label();
                 let chars: Vec<_> = label
                     .iter()
@@ -89,7 +97,7 @@ impl MenuPopup {
                     .checked_add(12)
                     .ok_or("Font height overflow")?
                     .max(28),
-                MenuItem::ALL.len(),
+                items.len(),
             );
             Ok((layout, metrics.font_ascent, metrics.font_descent))
         })();
@@ -105,7 +113,7 @@ impl MenuPopup {
                 return Err(error);
             }
         };
-        let layout = match layout {
+        let mut layout = match layout {
             Ok(layout) => layout,
             Err(error) => {
                 eprintln!("[WARN] Cannot size menu: {error}");
@@ -116,7 +124,17 @@ impl MenuPopup {
                 return Ok(None);
             }
         };
-        let rect = match place_menu(area, layout.size, anchor, 4) {
+        let placement = place_menu(area, layout.size, anchor, 4).or_else(|error| {
+            if items.len() == MenuItem::ALL.len() {
+                return Err(error);
+            }
+            // Preserve the placement controls in workareas that fit only the
+            // legacy popup. All sizing is resolved before creating the window.
+            items = MenuItem::ALL.to_vec();
+            layout = MenuLayout::new(layout.size.width, layout.rows[0].height, items.len())?;
+            place_menu(area, layout.size, anchor, 4)
+        });
+        let rect = match placement {
             Ok(rect) => rect,
             Err(error) => {
                 eprintln!("[WARN] Cannot place menu: {error}");
@@ -222,6 +240,7 @@ impl MenuPopup {
                 acquisition_sequence: u64::MAX,
                 creation_sequence,
             },
+            items,
             painted_state: InteractionState::Idle,
         };
         let initialization = (|| -> Result<(), HostError> {
@@ -259,8 +278,16 @@ impl MenuPopup {
         if !same_screen {
             return MenuHit::Outside;
         }
-        self.layout
+        match self
+            .layout
             .hit(Point::new(root.x - self.rect.x, root.y - self.rect.y))
+        {
+            MenuHit::Row(row) => self
+                .items
+                .get(row)
+                .map_or(MenuHit::Background, |item| item.hit()),
+            other => other,
+        }
     }
 
     pub fn paint(&self, conn: &impl Connection, state: InteractionState) -> Result<(), HostError> {
@@ -295,7 +322,7 @@ impl MenuPopup {
             Rect::new(0, 0, self.rect.width, self.rect.height),
             self.black,
         )?;
-        for (index, item) in MenuItem::ALL.iter().copied().enumerate() {
+        for (index, item) in self.items.iter().copied().enumerate() {
             let label = item.label();
             let row = self.layout.rows[index];
             let highlighted = hover == Some(item);
@@ -403,6 +430,7 @@ impl MenuPopup {
                 acquisition_sequence: 70000,
                 creation_sequence: 69900,
             },
+            items: MenuItem::ALL.to_vec(),
             painted_state: InteractionState::Idle,
         }
     }
@@ -411,6 +439,33 @@ impl MenuPopup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn semantic_rows_translate_to_distinct_outcomes_without_reusing_legacy_indices() {
+        use crate::interaction::{HostAction, InteractionManager, MenuOutcome};
+        let mut popup = MenuPopup::test_popup(1, 1);
+        popup.items.splice(3..3, [MenuItem::Pet, MenuItem::Sit]);
+        popup.layout = MenuLayout::new(120, 28, popup.items.len()).unwrap();
+        popup.rect.width = popup.layout.size.width;
+        popup.rect.height = popup.layout.size.height;
+        let row = popup.layout.rows[3];
+        let pet = popup.hit(Point::new(popup.rect.x + row.x, popup.rect.y + row.y), true);
+        assert_eq!(MenuItem::from_hit(pet), Some(MenuItem::Pet));
+        assert_eq!(MenuItem::from_hit(MenuHit::Row(3)), Some(MenuItem::Dismiss));
+        let mut interaction = InteractionManager::new();
+        interaction.menu_acquired(pet);
+        interaction.menu_press(1, pet, 1, 0);
+        let outside = popup.hit(Point::new(popup.rect.x - 1, popup.rect.y), true);
+        assert_eq!(interaction.menu_release(1, outside, 2, 0), HostAction::None);
+        interaction.menu_press(1, pet, 3, 0);
+        assert_eq!(
+            interaction.menu_release(1, pet, 4, 0),
+            HostAction::CloseMenu {
+                time: 4,
+                outcome: MenuOutcome::Semantic(MenuItem::Pet),
+            }
+        );
+    }
 
     #[test]
     fn canonical_render_labels_and_root_hits_correspond_for_all_five_rows() {

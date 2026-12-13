@@ -11,7 +11,10 @@ path = "src/bin/managed-vulkan-probe.rs"
 required-features = ["managed-supervisor-fixture"]
 
 [dependencies]
-x11rb = { version = "0.14.0", features = ["render", "shape", "randr"] }
+x11rb = { version = "0.14.0", features = ["render", "shape", "randr", "screensaver", "dpms"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["time"] }
 
 [features]
 managed-supervisor-fixture = [

@@ -247,6 +247,7 @@ pub fn place_menu(area: Rect, size: Size, anchor: Point, gap: u32) -> Result<Rec
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuHit {
     Row(usize),
+    SemanticRow(usize),
     Background,
     Outside,
 }

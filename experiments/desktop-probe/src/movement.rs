@@ -78,6 +78,10 @@ impl MovementSettings {
         })
     }
 
+    pub(crate) fn period(self) -> Duration {
+        self.period
+    }
+
     pub(crate) fn ground(self) -> Option<GroundMovement> {
         (self.mode == MovementMode::Ground).then_some(GroundMovement {
             settings: self,

@@ -26,6 +26,14 @@ pub struct MonitorGeometry {
     pub height: u16,
 }
 
+#[derive(Debug)]
+pub(crate) struct LayoutPending(pub String);
+impl std::fmt::Display for LayoutPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for LayoutPending {}
 pub struct DesktopLayout {
     // Kept for the diagnostic display; refresh selects by name_atom, never by primary status.
     pub primary_monitor: Option<MonitorGeometry>,
@@ -139,6 +147,7 @@ fn parse_current_desktop(property: &GetPropertyReply, strict: bool) -> Result<u3
             eprintln!("[WARN] _NET_CURRENT_DESKTOP absent; using desktop 0");
             Ok(0)
         }
+        None => Err(LayoutPending("Malformed _NET_CURRENT_DESKTOP".into()).into()),
         Some(values) if values.len() == 1 && values[0] != u32::MAX => Ok(values[0]),
         _ => Err("Malformed _NET_CURRENT_DESKTOP".into()),
     }
@@ -149,14 +158,17 @@ fn select_monitor(
     selected: Option<Atom>,
 ) -> Result<MonitorGeometry, HostError> {
     if let Some(atom) = selected {
-        monitors.iter().find(|m| m.name_atom == atom).cloned().ok_or_else(|| format!("Selected monitor atom 0x{atom:x} disappeared; automatic migration is unsupported").into())
+        monitors.iter().find(|m| m.name_atom == atom).cloned().ok_or_else(|| LayoutPending(format!("Selected monitor atom 0x{atom:x} disappeared; automatic migration is unsupported")).into())
     } else {
         monitors
             .iter()
             .find(|m| m.is_primary)
             .or_else(|| monitors.first())
             .cloned()
-            .ok_or_else(|| "RandR returned no active monitors; placement unsupported".into())
+            .ok_or_else(|| {
+                LayoutPending("RandR returned no active monitors; placement unsupported".into())
+                    .into()
+            })
     }
 }
 
@@ -277,7 +289,10 @@ fn intersect_workarea(
     let right = bounds.right()?.min(area.right()?);
     let bottom = bounds.bottom()?.min(area.bottom()?);
     if right <= x || bottom <= y {
-        return Err("Selected monitor and workarea have an empty intersection".into());
+        return Err(LayoutPending(
+            "Selected monitor and workarea have an empty intersection".into(),
+        )
+        .into());
     }
     Ok(Rect::new(x, y, (right - x) as u32, (bottom - y) as u32))
 }
@@ -321,7 +336,13 @@ fn parse_workarea(property: &GetPropertyReply, desktop: u32) -> Result<Option<Re
     let offset = usize::try_from(desktop)?
         .checked_mul(4)
         .ok_or("Workarea index overflow")?;
-    if values.len() % 4 != 0 || offset.checked_add(4).is_none_or(|end| end > values.len()) {
+    if values.len() % 4 == 0 && offset.checked_add(4).is_some_and(|end| end > values.len()) {
+        return Err(LayoutPending(
+            "Malformed _NET_WORKAREA or missing current desktop entry".into(),
+        )
+        .into());
+    }
+    if values.len() % 4 != 0 {
         return Err("Malformed _NET_WORKAREA or missing current desktop entry".into());
     }
     let rect = Rect::new(
@@ -331,7 +352,7 @@ fn parse_workarea(property: &GetPropertyReply, desktop: u32) -> Result<Option<Re
         values[offset + 3],
     );
     if rect.width == 0 || rect.height == 0 {
-        return Err("Empty _NET_WORKAREA".into());
+        return Err(LayoutPending("Empty _NET_WORKAREA".into()).into());
     }
     rect.right()?;
     rect.bottom()?;
@@ -496,6 +517,38 @@ mod tests {
             Some(Rect::new(30, 40, 900, 700))
         );
         assert!(parse_workarea(&p, 3).is_err());
+    }
+
+    #[test]
+    fn only_settling_selection_and_usable_area_can_be_deferred_on_wake() {
+        use crate::availability::transient;
+        let retained = monitor(2, false);
+        for list in [vec![], vec![monitor(9, true)]] {
+            let lost = select_monitor(&list, Some(2)).unwrap_err();
+            assert!(transient(&lost));
+            assert!(lost
+                .to_string()
+                .contains("Selected monitor atom 0x2 disappeared"));
+        }
+        let found = select_monitor(&[monitor(9, true), retained], Some(2)).unwrap();
+        assert_eq!(found.name_atom, 2);
+        assert!(transient(
+            &parse_workarea(&property(&[0, 0, 0, 0]), 0).unwrap_err()
+        ));
+        assert!(transient(
+            &parse_workarea(&property(&[0, 0, 100, 100]), 1).unwrap_err()
+        ));
+        assert!(!transient(
+            &parse_workarea(&property(&[0, 1, 2]), 0).unwrap_err()
+        ));
+        assert!(transient(
+            &intersect_workarea(&found, Some(Rect::new(0, 0, 400, 400))).unwrap_err()
+        ));
+        assert!(!transient(
+            &intersect_workarea(&found, Some(Rect::new(i32::MAX, 0, 400, 400))).unwrap_err()
+        ));
+        let valid = Rect::new(-400, 0, 400, 400);
+        assert_eq!(intersect_workarea(&found, Some(valid)).unwrap(), valid);
     }
 
     #[test]

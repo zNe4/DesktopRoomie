@@ -1,5 +1,6 @@
 //! Standalone DesktopRoomie probe and X11 host.
 
+mod availability;
 mod body_presentation;
 mod cli;
 mod control;
@@ -47,7 +48,6 @@ use crate::presentation::{ClientExtent, FrameProducer, HitRegion};
 use crate::x11::control::{Acquisition, ControlWindow};
 #[cfg(any(test, not(feature = "managed-supervisor-fixture")))]
 use crate::x11::events::drain_events_bounded;
-use crate::x11::events::wait_x11;
 use crate::x11::menu::{MenuPopup, PopupInputGate};
 use crate::x11::monitors::query_desktop_layout;
 use crate::x11::pointer::{grab_pointer, CaptureOwner, PointerCaptureTracker};
@@ -614,10 +614,20 @@ fn start_body(
     renderer_resource: &mut Option<Renderer>,
     runtime: &mut ProbeRuntime,
     mut presentation: Option<&mut BodyPresentation<BodyProducer>>,
-    direct: Option<&mut direct::Launch<'_>>,
+    mut direct: Option<&mut direct::Launch<'_>>,
 ) -> Result<(), HostError> {
     let atoms = x11::monitors::LayoutAtoms::subscribe(conn, screen.root)?;
-    let layout = query_desktop_layout(conn, screen.root, &atoms, None)?;
+    let layout = if direct.is_some() {
+        runtime.display.startup_layout(
+            conn,
+            owner,
+            screen.root,
+            &atoms,
+            runtime.frames.initial_extent().size(),
+        )?
+    } else {
+        query_desktop_layout(conn, screen.root, &atoms, None)?
+    };
     let selected_monitor = layout
         .primary_monitor
         .as_ref()
@@ -712,7 +722,7 @@ fn start_body(
     println!("  Input shape: empty until presentation and placement are verified");
     println!("  Awaiting MapNotify confirmation from window manager...");
 
-    if let Some(launch) = direct.as_ref() {
+    if let Some(launch) = direct.as_deref_mut() {
         let now = Instant::now();
         let mut state = direct::DirectBody::new(extent, probe_window.window, launch.settings, now);
         let monitor = layout
@@ -724,6 +734,9 @@ fn start_body(
         runtime.frame_timing.rearm_direct(now, period)?;
         runtime.direct = Some(state);
         runtime.ground = launch.movement.ground();
+        runtime.intent_options = launch.intent;
+        runtime.movement_period = launch.movement.period();
+        runtime.developer_input = launch.controller.take();
     } else {
         let renderer = renderer_resource.insert(Renderer::new(conn, probe_window.window, extent)?);
         runtime.present_frame(
@@ -986,10 +999,15 @@ struct InputPlacement {
 }
 
 struct ProbeRuntime {
+    display: availability::Display,
     frames: FrameGeometry,
     direct: Option<direct::DirectBody>,
     ground: Option<movement::GroundMovement>,
-    autonomous_step: bool,
+    movement_owner: runtime_movement::MovementOwner,
+    intent: Option<intentional::Intentional>,
+    intent_options: direct::IntentOptions,
+    movement_period: Duration,
+    developer_input: Option<developer_input::Controller>,
     frame_timing: FrameTiming,
     animated_shape_limit: Option<usize>,
     interaction: InteractionManager,
@@ -1128,6 +1146,8 @@ macro_rules! frame_host_state {
     };
 }
 
+mod developer_input;
+mod intentional;
 mod runtime_input;
 mod runtime_presentation;
 
@@ -1140,9 +1160,14 @@ impl ProbeRuntime {
     fn with_presentation(extent: ClientExtent, frame_timing: FrameTiming) -> Self {
         Self {
             frames: FrameGeometry::new(extent),
+            display: Default::default(),
             direct: None,
             ground: None,
-            autonomous_step: false,
+            movement_owner: runtime_movement::MovementOwner::None,
+            intent: None,
+            intent_options: direct::IntentOptions::default(),
+            movement_period: movement::MovementSettings::default().period(),
+            developer_input: None,
             frame_timing,
             animated_shape_limit: None,
             interaction: InteractionManager::new(),
@@ -1175,8 +1200,11 @@ impl ProbeRuntime {
     }
 
     fn map_input_pending_for(&self, event: &MapNotifyEvent, body: u32, sequence: u64) -> bool {
-        !self.input_fence.blocked
-            && event.window == body
+        !self.input_fence.blocked && self.genuine_pending_map(event, body, sequence)
+    }
+
+    fn genuine_pending_map(&self, event: &MapNotifyEvent, body: u32, sequence: u64) -> bool {
+        event.window == body
             && event.event == body
             && event.response_type & 0x80 == 0
             && !event.override_redirect
@@ -1248,6 +1276,7 @@ impl ProbeRuntime {
         release: impl FnOnce(&Self, &ManagedProbeWindow) -> Result<(), HostError>,
         destroy: impl FnOnce(&MenuPopup) -> Result<(), HostError>,
     ) -> Result<(), HostError> {
+        let interruption = self.interrupt_intent("input fenced");
         self.ground_evaluation_needed();
         self.input_fence.blocked = true;
         self.input_fence.empty_confirmed = false;
@@ -1279,6 +1308,7 @@ impl ProbeRuntime {
             ("pointer release", release),
             ("popup cleanup", cleanup),
             ("direct sample revocation", revoke),
+            ("intentional action interruption", interruption),
         ] {
             if let Err(error) = result {
                 eprintln!("[INPUT FENCE] {step}: {error}");
@@ -1348,7 +1378,9 @@ impl ProbeRuntime {
         self.input_fence.blocked = false;
         self.input_fence.automatic_correction_blocked = false;
         if let Some(direct) = self.direct.as_mut() {
-            direct.request_redraw(Instant::now());
+            if !self.display.redrawn {
+                direct.request_redraw(Instant::now());
+            }
         }
         Ok(())
     }
@@ -1358,13 +1390,18 @@ impl ProbeRuntime {
         window: &mut ManagedProbeWindow,
         release: impl FnOnce(&mut PointerCaptureTracker) -> Result<(), HostError>,
     ) -> Result<(), HostError> {
+        let interruption = if self.movement_owner == runtime_movement::MovementOwner::Directed {
+            self.interrupt_intent("movement retired")
+        } else {
+            Ok(())
+        };
         self.safety.clear();
         self.interaction.cancel(x11rb::CURRENT_TIME);
         self.retire_ordinary_movement(window);
         if let Some(ground) = &mut self.ground {
             ground.retire_fall();
         }
-        release(&mut self.pointer)
+        release(&mut self.pointer).and(interruption)
     }
 
     fn cancel(
@@ -1415,6 +1452,7 @@ impl ProbeRuntime {
             return Err("Menu obligations remain before action dispatch".into());
         }
         match outcome {
+            MenuOutcome::Semantic(_) => {}
             MenuOutcome::Dismiss => println!("[MENU] Dismissed"),
             MenuOutcome::Quit => {
                 println!("[MENU] Quit selected");
@@ -1425,6 +1463,7 @@ impl ProbeRuntime {
                 if self.body != BodyAvailability::Ready {
                     eprintln!("[LAYER] Request {target:?} rejected: body placement is not ready");
                 } else {
+                    self.interrupt_intent("menu layer requested")?;
                     dispatch(&mut self.layers, target)?;
                 }
             }
@@ -1444,7 +1483,12 @@ impl ProbeRuntime {
             return Err("Cannot open popup with an existing capture/resource owner".into());
         }
         self.menu_generation = self.menu_generation.wrapping_add(1);
-        let Some(popup) = MenuPopup::create(conn, screen, area, anchor, self.menu_generation)?
+        let semantic = self
+            .intent
+            .as_ref()
+            .map_or([None; 2], intentional::Intentional::menu_items);
+        let Some(popup) =
+            MenuPopup::create(conn, screen, area, anchor, self.menu_generation, semantic)?
         else {
             return Ok(());
         };
@@ -1557,7 +1601,9 @@ impl ProbeRuntime {
         now: Instant,
     ) -> Option<Instant> {
         let direct = self.direct.as_ref()?;
-        if owner_busy
+        if self.display.blocked()
+            || direct.retiring()
+            || owner_busy
             || self.layers.pending().is_some()
             || !self.input_obligations_settled()
             || !window.in_flight_moves.is_empty()
@@ -1579,7 +1625,8 @@ impl ProbeRuntime {
     }
 
     fn body_input_ready(&self) -> bool {
-        !self.input_fence.blocked
+        !self.display.blocked()
+            && !self.input_fence.blocked
             && self.body == BodyAvailability::Ready
             && self.input_fence.enabled_after.is_some()
             && self.body_region().is_some()
@@ -1655,6 +1702,7 @@ impl ProbeRuntime {
         if self.body != BodyAvailability::Unavailable {
             self.ground_evaluation_needed();
         }
+        let interruption = self.interrupt_intent("body unavailable");
         self.body = BodyAvailability::Unavailable;
         self.correction = None;
         let safety = if self.input_fence.blocked {
@@ -1662,7 +1710,7 @@ impl ProbeRuntime {
         } else {
             self.fence_visibility_input(conn, window)
         };
-        safety.and(timing)
+        safety.and(timing).and(interruption)
     }
 
     fn invalidate_frame_and_fence(
@@ -2218,6 +2266,9 @@ fn interrupts_pending_movement(
 /// Small injected seam for owner progression. The active request, deadline and
 /// progress stay in ControlWindow; the native adapter owns no request or queue.
 trait VisibilityHost {
+    fn restoration_allowed(&mut self) -> Result<bool, HostError> {
+        Ok(true)
+    }
     fn now(&self) -> Instant;
     fn layer_atoms(&self) -> LayerAtoms;
     fn observe(&mut self) -> Result<x11::visibility::VisibilitySnapshot, HostError>;
@@ -3223,6 +3274,14 @@ fn service_visibility_stage_with(
                         None,
                     )));
                 }
+                if !host.restoration_allowed()? {
+                    return Ok(Some(visibility_completion(
+                        operation,
+                        Status::Failed,
+                        Reason::Unverifiable,
+                        None,
+                    )));
+                }
                 operation.show.phase = ShowPhase::EnablingInput;
                 let enabled = if recover_top(operation) {
                     let Some((snapshot, input)) = recover_readiness(operation, host, false)? else {
@@ -3245,6 +3304,14 @@ fn service_visibility_stage_with(
                     host.enable(&fresh, &verified.input, Some(visibility_cutoff(operation)))?
                 };
                 if !enabled {
+                    if !host.restoration_allowed()? {
+                        return Ok(Some(visibility_completion(
+                            operation,
+                            Status::Failed,
+                            Reason::Unverifiable,
+                            None,
+                        )));
+                    }
                     operation.show.phase = ShowPhase::Fenced;
                     return service_visibility_stage_final(operation, host);
                 }
@@ -3803,6 +3870,9 @@ struct HereEvidence {
 
 /// Here owner service with no Show, layer, activation, resize, or current-desktop operation.
 trait BringHereHost {
+    fn restoration_allowed(&mut self) -> Result<bool, HostError> {
+        Ok(true)
+    }
     fn now(&self) -> Instant;
     fn owned(&mut self) -> Result<bool, HostError>;
     fn live(&self) -> bool;
@@ -4360,13 +4430,21 @@ fn step_bring_here_with(
     if let Some(reason) = guard_recover_here(operation, host, D::Destination, Some(actual))? {
         return Ok(Some(incomplete_here(operation, reason)));
     }
+    if !host.restoration_allowed()? {
+        return Ok(Some(incomplete_here(operation, R::Unverifiable)));
+    }
     if !host.fence_settled() || !operation.consume_here_input_enable(host.now()) {
         return Ok(Some(incomplete_here(operation, R::ConfirmationTimeout)));
     }
     // Attempt consumed before checked SHAPE. The wrapper re-fences even when a
     // failing check may already have enabled native input.
     if !host.enable(&evidence, actual, here_cutoff(operation))? {
-        return Ok(Some(incomplete_here(operation, R::ConfirmationTimeout)));
+        let reason = if host.restoration_allowed()? {
+            R::ConfirmationTimeout
+        } else {
+            R::Unverifiable
+        };
+        return Ok(Some(incomplete_here(operation, reason)));
     }
     assert!(operation.here_input_restored());
     verify_here_visible(operation, host).map(Some)
@@ -4625,6 +4703,9 @@ struct NativeHere<'a, 'b, C> {
 }
 
 impl<C: Connection> BringHereHost for NativeHere<'_, '_, C> {
+    fn restoration_allowed(&mut self) -> Result<bool, HostError> {
+        self.visibility.restoration_allowed()
+    }
     fn now(&self) -> Instant {
         Instant::now()
     }
@@ -4918,6 +4999,22 @@ fn request_here_desktop_with(
 mod here_adapter_tests;
 
 impl<C: Connection> VisibilityHost for NativeVisibility<'_, C> {
+    fn restoration_allowed(&mut self) -> Result<bool, HostError> {
+        if self.runtime.display.blocked() {
+            return Ok(false);
+        }
+        if !self.observe_admission()? {
+            return Ok(false);
+        }
+        if self.runtime.display.layout {
+            match self.wake_layout() {
+                Err(e) if availability::transient(&e) => return Ok(false),
+                Err(e) => return Err(e),
+                Ok(_) => {}
+            }
+        }
+        Ok(true)
+    }
     fn now(&self) -> Instant {
         Instant::now()
     }
@@ -4933,6 +5030,15 @@ impl<C: Connection> VisibilityHost for NativeVisibility<'_, C> {
         let snapshot = self
             .atoms
             .observe(self.conn, self.root, self.window.window)?;
+        if self.runtime.direct.is_some() {
+            match snapshot.candidate.visibility {
+                control::Visibility::Minimized | control::Visibility::NotMinimizedElsewhere => {
+                    self.runtime.display.visibility(true)
+                }
+                control::Visibility::NotMinimizedHere => self.runtime.display.visibility(false),
+                _ => {}
+            }
+        }
         if snapshot.evidence.destroyed {
             self.window.window_resource.externally_destroyed();
             self.runtime.unavailable(true);
@@ -5016,6 +5122,9 @@ impl<C: Connection> VisibilityHost for NativeVisibility<'_, C> {
         let geometry = self
             .window
             .query_actual_root_geometry(self.conn, self.root)?;
+        if self.runtime.direct.is_some() {
+            self.runtime.display.observe_workarea(&layout);
+        }
         *self.bounds = bounds;
         *self.area = layout.usable_area;
         Ok(ShowPlacement {
@@ -5055,12 +5164,18 @@ impl<C: Connection> VisibilityHost for NativeVisibility<'_, C> {
         {
             return Ok(false);
         }
+        self.runtime.display.visibility(false);
+        if self.runtime.display.first_step {
+            if let Some(input) = &mut self.runtime.developer_input {
+                input.reject_buffered();
+            }
+        }
         self.window.confirmed_origin = placement.geometry.origin();
         self.window.cancel_in_flight_moves();
         self.runtime.body = BodyAvailability::Ready;
         self.runtime
             .restore_visibility_input(self.conn, self.window, snapshot, placement)?;
-        Ok(true)
+        self.observe_admission()
     }
     fn recover_owned(&mut self) -> Result<bool, HostError> {
         use x11rb::protocol::xproto::ConnectionExt;
@@ -5380,11 +5495,28 @@ fn route_owner_request<C: Connection>(
         owner,
         host,
         |owner, host| {
+            let mut busy = host.runtime.layers.pending().is_some();
+            if let Event::ClientMessage(message) = event {
+                if host.runtime.direct.is_some()
+                    && owner.is_request(message)
+                    && control::Command::try_from(message.data.as_data32()[0] & 0xffff)
+                        != Ok(control::Command::Hide)
+                {
+                    busy |= !host.observe_admission()?;
+                    if !busy && host.runtime.display.layout {
+                        match host.wake_layout() {
+                            Err(e) if availability::transient(&e) => busy = true,
+                            Err(e) => return Err(e),
+                            Ok(_) => {}
+                        }
+                    }
+                }
+            }
             owner.route_request(
                 host.conn,
                 event,
                 host.runtime.menu.as_ref().map(|popup| popup.window),
-                host.runtime.layers.pending().is_some(),
+                busy,
             )
         },
         |owner, host| {
@@ -5395,6 +5527,7 @@ fn route_owner_request<C: Connection>(
                 // Keep native tracking for the control's existing placement
                 // admission and fence, but retire the trajectory's clock.
                 host.runtime.ground_evaluation_needed();
+                host.runtime.interrupt_intent("owner operation")?;
             }
             service_owner_operation(owner, host)
         },
@@ -5433,6 +5566,30 @@ fn service_show_safely_with(
     }
 }
 
+fn interrupted_control(
+    op: &mut control::ActiveOperation,
+    now: Instant,
+) -> control::OperationResult {
+    use control::{Command, Reason};
+    let reason = if now >= remote_operation_deadline(op) {
+        Reason::ConfirmationTimeout
+    } else {
+        Reason::Unverifiable
+    };
+    match op.request.command {
+        Command::BringHere => {
+            let end = incomplete_here(op, reason);
+            standalone_here_result(op, end)
+        }
+        Command::Recover => incomplete_recover(op, reason),
+        Command::BringTop => {
+            compose_bring_top_result(op, reason, control::Confirmation::default(), false, false)
+        }
+        Command::Show => show_result(op, control::Status::Failed, reason, None),
+        Command::Hide => unreachable!("Hide remains admitted"),
+    }
+}
+
 fn service_owner_operation<C: Connection>(
     owner: &mut ControlWindow,
     host: &mut NativeVisibility<'_, C>,
@@ -5440,7 +5597,9 @@ fn service_owner_operation<C: Connection>(
     let Some(operation) = owner.active_mut() else {
         return Ok(());
     };
-    if !remote_service_due(operation, host.now())
+    let interrupted = host.runtime.display.busy(operation.request.command);
+    if !interrupted
+        && !remote_service_due(operation, host.now())
         && !host
             .layer_deadline()
             .is_some_and(|dl| remote_owns_layer(operation) && host.now() >= dl)
@@ -5455,6 +5614,22 @@ fn service_owner_operation<C: Connection>(
             selection,
             control_xid,
         };
+        if interrupted {
+            if !here.owned()? {
+                return fail_here_owner_with(
+                    active,
+                    &mut here,
+                    reply,
+                    Box::new(x11::control::OwnershipLost(
+                        "Lost owner during display interruption",
+                    )),
+                );
+            }
+            let result = interrupted_control(active.as_mut().unwrap(), here.now());
+            let outcome =
+                finalize_bring_here_with(active.as_mut().unwrap(), &mut here, Ok(Some(result)));
+            return complete_here_owner_with(active, outcome, reply);
+        }
         service_admitted_placement_with(active, &mut here, reply)
     })? {
         return Ok(());
@@ -5463,6 +5638,13 @@ fn service_owner_operation<C: Connection>(
     let operation = owner
         .active_mut()
         .expect("active remote operation checked above");
+    if interrupted {
+        if remote_owns_layer(operation) {
+            host.abort_above();
+        }
+        let result = interrupted_control(operation, host.now());
+        return owner.complete(host.conn, result);
+    }
     let outcome = service_remote_with(operation, host);
     match outcome {
         Ok(Some(result)) => owner.complete(host.conn, result),
@@ -5540,7 +5722,7 @@ fn fail_owner_operation<C: Connection>(
 /// Independent of any completed visibility command: later local lifecycle evidence validates
 /// placement before restoring fenced input. No remote result is resurrected.
 fn restore_deferred_input(host: &mut impl VisibilityHost) -> Result<(), HostError> {
-    if !host.fence_settled() {
+    if !host.fence_settled() || !host.restoration_allowed()? {
         return Ok(());
     }
     let snapshot = host.observe()?;
@@ -5566,6 +5748,9 @@ fn restore_deferred_input(host: &mut impl VisibilityHost) -> Result<(), HostErro
         && verified.current_desktop == placement.current_desktop
         && verified.input.geometry == placement.input.geometry
     {
+        if !host.restoration_allowed()? {
+            return Ok(());
+        }
         if let Err(original) = host.enable(&fresh, &verified.input, None) {
             // A failed SHAPE check may have enabled native input. Re-fence and
             // release potential automatic capture, preserving the primary error.
@@ -5793,7 +5978,41 @@ fn run_probe(
             // Ordered owner cleanup publishes Closing before layer/input teardown.
             return Ok(Some(ProbeTermination::DurationExpired));
         }
+        if direct.is_some() {
+            let hint = buffered_event
+                .as_ref()
+                .and_then(|(e, _)| runtime.display.notification(e));
+            if hint.is_some() {
+                buffered_event = None;
+            }
+            runtime.display_check(conn, window, false, hint)?;
+            if runtime.body == BodyAvailability::Destroyed {
+                return Ok(None);
+            }
+            let state = runtime.direct.as_ref().unwrap();
+            if state.prepared && state.startup_sample_deadline.is_some_and(|t| now >= t) {
+                runtime.display_check(conn, window, true, None)?;
+                return Err("Direct initial map exceeded the startup sampling deadline".into());
+            }
+            let service = runtime.display.reconciling()
+                && !runtime.display.absent()
+                && owner.active().is_none()
+                && runtime.layers.pending().is_none();
+            runtime.display.budget.run(Instant::now(), service);
+            if !service
+                && (runtime.display.blocked()
+                    || owner.active().is_some()
+                    || !runtime.input_obligations_settled())
+            {
+                runtime
+                    .direct
+                    .as_mut()
+                    .unwrap()
+                    .retirement_service(now, false);
+            }
+        }
         if owner.is_starting() && direct_startup_deadline.is_some_and(|deadline| now >= deadline) {
+            runtime.display_check(conn, window, true, None)?;
             return Err(
                 "Direct initial map, checked coverage or first returned present timed out".into(),
             );
@@ -5861,7 +6080,9 @@ fn run_probe(
                     }
                     runtime.check_correction(now, actual.origin(), &bounds)?;
                     window.cancel_in_flight_moves();
-                    runtime.placement(conn, root, window, &bounds)?;
+                    if !runtime.display.blocked() {
+                        runtime.placement(conn, root, window, &bounds)?;
+                    }
                 }
             } else {
                 let window_id = window.window;
@@ -5916,6 +6137,8 @@ fn run_probe(
         }
 
         if owner.active().is_none()
+            && !runtime.display.blocked()
+            && runtime.display.pending.is_none()
             && runtime.input_fence.blocked
             && runtime.body == BodyAvailability::Ready
         {
@@ -5950,7 +6173,64 @@ fn run_probe(
         let batch = drain_events_bounded(&mut buffered_event, 64, || {
             conn.poll_for_event_with_sequence()
         })?;
-        for (event, sequence) in batch {
+        let mut batch = batch.into_iter().peekable();
+        while let Some((event, sequence)) = batch.next() {
+            if direct.is_some() {
+                // Coalesce contiguous notifications without crossing a
+                // lifecycle/input event or losing a transient activation.
+                let mut hint = runtime.display.notification(&event);
+                if let Some(positive) = &mut hint {
+                    while let Some(next) = batch
+                        .peek()
+                        .and_then(|(e, _)| runtime.display.notification(e))
+                    {
+                        *positive |= next;
+                        batch.next();
+                    }
+                }
+                runtime.display_check(conn, window, false, hint)?;
+                if hint.is_some() {
+                    continue;
+                }
+                if runtime.display.blocked() || runtime.display.layout {
+                    let layout = relevant_layout_event(&event, root, window.window, atoms);
+                    let relevant =
+                        visibility_event(&event, root, window.window, &visibility_atoms, atoms);
+                    let repaint = matches!(&event,Event::Expose(e) if e.window==window.window);
+                    if relevant || repaint {
+                        let invalidate = repaint
+                            || matches!(&event, Event::UnmapNotify(_) | Event::MapNotify(_));
+                        if runtime.display.invalidate_proof(layout, invalidate) {
+                            runtime.fence_visibility_input(conn, window)?;
+                        }
+                    }
+                    if let Event::MapNotify(e) = &event {
+                        if runtime.genuine_pending_map(e, window.window, sequence) {
+                            runtime.pending_map_input = None;
+                            runtime.body = BodyAvailability::Validating;
+                            runtime.display.wake = true;
+                            continue;
+                        }
+                    }
+                    if relevant && !matches!(&event, Event::DestroyNotify(_)) {
+                        if !owner.is_starting()
+                            && !owner.active().is_some_and(remote_owns_placement)
+                        {
+                            runtime.display_visibility(conn, window, &visibility_atoms, root)?;
+                        }
+                        if runtime.body == BodyAvailability::Destroyed {
+                            return Ok(None);
+                        }
+                        if let Some(op) = owner.active_mut() {
+                            mark_remote_observation(op, layout);
+                        }
+                        continue;
+                    }
+                    if repaint {
+                        continue;
+                    }
+                }
+            }
             if direct.is_some()
                 && matches!(
                     &event,
@@ -6102,6 +6382,7 @@ fn run_probe(
                     }
                 }
                 if owner.active().is_none()
+                    && !runtime.display.blocked()
                     && runtime.input_fence.blocked
                     && !matches!(&event, Event::DestroyNotify(ev) if ev.window == window.window)
                 {
@@ -6193,7 +6474,7 @@ fn run_probe(
                 runtime_movement::MovementInterruption::KeepCoalescing => {}
             }
             if layout_event {
-                runtime.refresh_ordinary_layout(
+                let result = runtime.refresh_ordinary_layout(
                     conn,
                     window,
                     root,
@@ -6205,7 +6486,12 @@ fn run_probe(
                         current_desktop: &mut current_desktop,
                         ground_motion,
                     },
-                )?;
+                );
+                if let Err(e) = result {
+                    if !runtime.defer_layout_loss(conn, window, &e)? {
+                        return Err(e);
+                    }
+                }
                 continue;
             }
             if layer_property_event(&event, window.window, &layer_atoms) {
@@ -6227,6 +6513,7 @@ fn run_probe(
                     if runtime.layers.observed.is_some()
                         && runtime.layers.observed != previous_layer
                     {
+                        runtime.interrupt_intent("layer changed")?;
                         runtime.interrupt_ground(window);
                     }
                 }
@@ -6312,6 +6599,25 @@ fn run_probe(
                             )? {
                                 return Ok(None);
                             }
+                            if let MenuOutcome::Semantic(item) = outcome {
+                                let command = match item {
+                                    interaction::MenuItem::Pet => intentional::Command::Pet,
+                                    interaction::MenuItem::Sit => intentional::Command::Sit,
+                                    interaction::MenuItem::Stand => intentional::Command::Stand,
+                                    _ => return Err("Invalid semantic menu item".into()),
+                                };
+                                let host = runtime.semantic_admission(
+                                    window,
+                                    bounds,
+                                    owner.active().is_some()
+                                        || owner.is_starting()
+                                        || runtime.movement_owner
+                                            == runtime_movement::MovementOwner::Directed,
+                                );
+                                if let Some(intent) = &mut runtime.intent {
+                                    intent.admit(command, "menu", host)?;
+                                }
+                            }
                         }
                     }
                     continue;
@@ -6324,16 +6630,33 @@ fn run_probe(
                     if owner.active().is_some_and(remote_owns_layer) {
                         continue;
                     }
+                    if runtime.display_check(conn, window, true, None)? {
+                        runtime.pending_map_input = None;
+                        runtime.body = BodyAvailability::Validating;
+                        continue;
+                    }
                     #[cfg(feature = "managed-supervisor-fixture")]
                     if runtime.managed.is_some() {
                         runtime.interrupt_frame_eligibility(Instant::now())?;
                     }
                     runtime.ground_evaluation_needed();
                     runtime.cancel(conn, window, "map verification")?;
-                    let layout = query_desktop_layout(conn, root, atoms, Some(selected_monitor))?;
+                    let layout =
+                        match query_desktop_layout(conn, root, atoms, Some(selected_monitor)) {
+                            Ok(l) => l,
+                            Err(e) if runtime.defer_layout_loss(conn, window, &e)? => {
+                                runtime.pending_map_input = None;
+                                runtime.body = BodyAvailability::Validating;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        };
                     usable_area = layout.usable_area;
                     current_desktop = layout.current_desktop;
                     bounds = checked_probe_bounds(usable_area, runtime.committed_size()?)?;
+                    if direct.is_some() {
+                        runtime.display.observe_workarea(&layout);
+                    }
                     if window.verified_visible(conn, layout.current_desktop, atoms.wm_desktop)? {
                         // The initial checked blit can precede the WM's actual map.
                         // Paint the same committed frame now that the body is viewable.
@@ -6344,6 +6667,9 @@ fn run_probe(
                         // If placement needed a correction, the ordinary fenced
                         // restore path will do this only after confirmation.
                         let direct_body = runtime.direct.is_some();
+                        if runtime.display_check(conn, window, true, None)? {
+                            continue;
+                        }
                         if let Err(error) = runtime.synchronize_placed_map_input_with(
                             &ev,
                             window,
@@ -6352,6 +6678,9 @@ fn run_probe(
                         ) {
                             runtime.invalidate_frame_and_fence(conn, window);
                             return Err(error);
+                        }
+                        if runtime.display_check(conn, window, true, None)? {
+                            continue;
                         }
                         println!("[PLACEMENT] Verified map at {}", window.confirmed_origin());
                         service_layer(
@@ -6399,7 +6728,7 @@ fn run_probe(
                                 reconciliation,
                                 target_was_pending,
                                 Instant::now(),
-                            ) {
+                            )? {
                                 runtime.cancel(conn, window, reason)?;
                             }
                         }
@@ -6413,6 +6742,7 @@ fn run_probe(
                         &bounds,
                     ) {
                         if !was_dragging {
+                            runtime.reset_intent_standing("drag started")?;
                             println!("[INPUT] Drag started; target origin {target}");
                         }
                         runtime.pending_move = Some(target);
@@ -6485,6 +6815,7 @@ fn run_probe(
                     );
                     match action {
                         HostAction::ReleaseGrabAndMoveWindow { time, target } => {
+                            runtime.reset_intent_standing("drag released")?;
                             if target != window.requested_origin() {
                                 window.configure_position(conn, target)?;
                             }
@@ -6563,6 +6894,10 @@ fn run_probe(
         // Look one event ahead before the batch-end flush. An interruption at the
         // batch boundary must discard the coalesced move just like one within a batch.
         if let Some((event, sequence)) = conn.poll_for_event_with_sequence()? {
+            if runtime.display.notification(&event).is_some() {
+                buffered_event = Some((event, sequence));
+                continue;
+            }
             if owner.handle_event(conn, &event)? {
                 return Ok(Some(ProbeTermination::ControlEndpointLost));
             }
@@ -6600,7 +6935,10 @@ fn run_probe(
             let interrupted = owner.is_lifecycle_event(&event)
                 || interrupts_pending_movement(&event, root, window.window, atoms);
             buffered_event = Some((event, sequence));
-            if !interrupted {
+            if runtime.pending_move.is_some() {
+                runtime.display_check(conn, window, false, None)?;
+            }
+            if !interrupted && runtime.display.pending.is_none() && !runtime.display.blocked() {
                 runtime.flush_move(conn, window)?;
             }
             continue;
@@ -6612,6 +6950,10 @@ fn run_probe(
                 "QueryPointer confirmed initiating button released",
             )?;
             continue;
+        }
+        if direct.is_some() {
+            runtime.display_check(conn, window, false, None)?;
+            runtime.settle_return(false)?;
         }
         runtime.flush_move(conn, window)?;
         conn.flush()?;
@@ -6688,102 +7030,202 @@ fn run_probe(
             .min();
         let mut direct_deadline = None;
         let mut movement_deadline = None;
+        let owner_busy = owner.active().is_some();
+        let display_can_service =
+            !owner_busy && runtime.layers.pending().is_none() && runtime.correction.is_none();
         if let Some((target, presenter)) = direct.as_mut() {
             let now = Instant::now();
             if host_deadline.is_some_and(|deadline| now >= deadline) {
                 continue;
             }
-            let owner_busy = owner.active().is_some();
-            if direct_rate_changed && !owner_busy {
-                direct_rate_changed = false;
-                let refresh = x11::monitors::retained_refresh(conn, root, selected_monitor)?;
-                let state = runtime.direct.as_mut().expect("direct state");
-                let period = state.configure_rate(refresh)?;
-                runtime.frame_timing.rearm_direct(Instant::now(), period)?;
-                // RandR replies can buffer host events too.
-                continue;
-            }
-            if owner.is_starting() && runtime.direct_startup_ready(window) {
-                owner.verify_startup_ownership(conn)?;
-                if let Some(event) = conn.poll_for_event_with_sequence()? {
-                    buffered_event = Some(event);
-                    continue;
-                }
-                let now = Instant::now();
-                if host_deadline.is_none_or(|deadline| now < deadline)
-                    && direct_startup_deadline.is_none_or(|deadline| now < deadline)
-                {
-                    owner.publish_ready(conn)?;
+            if runtime.display.installed {
+                if !runtime.input_fence.blocked && runtime.display.redrawn && display_can_service {
+                    runtime.display.finish();
+                    if let Some(input) = &mut runtime.developer_input {
+                        input.reject_buffered()
+                    }
                     runtime.ground_evaluation_needed();
-                    direct_startup_deadline = None;
-                    println!("[DIRECT] Startup Ready published at {now:?}");
-                }
-                continue;
-            }
-
-            if runtime.ground_eligible(window, !owner.is_starting(), owner_busy) {
-                let body = window.window;
-                if runtime.evaluate_ground_with(
-                    window,
-                    &bounds,
-                    || {
-                        let actual = ManagedProbeWindow::query_window_actual_root_geometry(
-                            conn, body, root,
-                        )?;
-                        buffered_event = conn.poll_for_event_with_sequence()?;
-                        if buffered_event.is_some()
-                            || host_deadline.is_some_and(|deadline| Instant::now() >= deadline)
-                        {
-                            return Ok(None);
-                        }
-                        Ok(Some(actual))
-                    },
-                    |runtime, window, actual| {
-                        runtime.placement_snapshot(conn, window, actual, &bounds)
-                    },
-                    Instant::now,
-                )? {
+                    eprintln!("[DIRECT] Display restored at {now:?}");
                     continue;
                 }
-                if runtime.service_ground_step_with(window, Instant::now, |window, target| {
-                    window.configure_position(conn, target)
-                })? {
-                    // Return to events, confirmation and host deadlines
-                    // before reconsidering presentation.
-                    conn.flush()?;
-                    buffered_event = conn.poll_for_event_with_sequence()?;
-                    continue;
+                runtime.display.installed = false;
+                runtime.display.redrawn = false;
+            }
+            if runtime.display.absent() || runtime.display.reconciling() {
+                if !owner.is_starting() {
+                    runtime.service_developer_input(window, bounds, true)?;
                 }
-                movement_deadline = runtime
-                    .ground
-                    .as_ref()
-                    .and_then(movement::GroundMovement::deadline);
-            }
-            if movement_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                continue;
-            }
-            runtime.refresh_frame_eligibility(now, window, owner_busy)?;
-            direct_deadline = runtime.direct_service_at(window, owner_busy, now);
-            if direct_deadline.is_some_and(|deadline| now >= deadline) {
-                runtime.service_admitted_direct_turn(
-                    runtime_presentation::DirectTurn {
+                if !runtime.display.absent() && display_can_service {
+                    runtime.display.budget.run(Instant::now(), true);
+                    let mut host = NativeVisibility {
                         conn,
                         root,
-                        atoms,
+                        atoms: &visibility_atoms,
+                        layout_atoms: atoms,
                         selected_monitor,
                         window,
+                        runtime,
+                        bounds: &mut bounds,
+                        area: &mut usable_area,
+                        recover_owner: None,
+                    };
+                    if host.reconcile(availability::WakeTurn {
                         owner,
-                        bounds: &bounds,
                         target: *target,
                         presenter: &mut **presenter,
-                    },
-                    now,
-                    host_deadline,
-                    movement_deadline,
-                    &mut direct_startup_deadline,
-                    &mut buffered_event,
-                )?;
-                continue;
+                        desktop: &mut current_desktop,
+                        buffered: &mut buffered_event,
+                        host_deadline,
+                        startup: direct_startup_deadline,
+                    })? {
+                        continue;
+                    }
+                }
+            } else if runtime.direct.as_ref().unwrap().retiring() {
+                if !owner.is_starting() {
+                    runtime.service_developer_input(window, bounds, owner_busy)?;
+                }
+                if display_can_service
+                    && runtime.body_input_ready()
+                    && runtime.input_obligations_settled()
+                    && window.in_flight_moves.is_empty()
+                {
+                    if runtime.retire_turn(conn, window, &mut **presenter, &mut buffered_event)? {
+                        continue;
+                    }
+                } else {
+                    runtime.display.retry = None;
+                    runtime
+                        .direct
+                        .as_mut()
+                        .unwrap()
+                        .retirement_service(now, false);
+                }
+            } else {
+                if direct_rate_changed && !owner_busy {
+                    direct_rate_changed = false;
+                    let refresh =
+                        match x11::monitors::retained_refresh(conn, root, selected_monitor) {
+                            Ok(hz) => hz,
+                            Err(e) if runtime.defer_layout_loss(conn, window, &e)? => continue,
+                            Err(e) => return Err(e),
+                        };
+                    let state = runtime.direct.as_mut().expect("direct state");
+                    let period = state.configure_rate(refresh)?;
+                    runtime.frame_timing.rearm_direct(Instant::now(), period)?;
+                    // RandR replies can buffer host events too.
+                    continue;
+                }
+                if owner.is_starting() && runtime.direct_startup_ready(window) {
+                    if runtime.display_check(conn, window, true, None)? {
+                        continue;
+                    }
+                    owner.verify_startup_ownership(conn)?;
+                    if let Some(event) = conn.poll_for_event_with_sequence()? {
+                        buffered_event = Some(event);
+                        continue;
+                    }
+                    let now = Instant::now();
+                    if host_deadline.is_none_or(|deadline| now < deadline)
+                        && direct_startup_deadline.is_none_or(|deadline| now < deadline)
+                    {
+                        owner.publish_ready(conn)?;
+                        runtime.ground_evaluation_needed();
+                        direct_startup_deadline = None;
+                        println!("[DIRECT] Startup Ready published at {now:?}");
+                    }
+                    continue;
+                }
+
+                let movement_ready =
+                    runtime.settled_movement_ready(window, !owner.is_starting(), owner_busy);
+                if runtime.ground_eligible(window, !owner.is_starting(), owner_busy) {
+                    let body = window.window;
+                    if runtime.evaluate_ground_with(
+                        window,
+                        &bounds,
+                        || {
+                            let actual = ManagedProbeWindow::query_window_actual_root_geometry(
+                                conn, body, root,
+                            )?;
+                            buffered_event = conn.poll_for_event_with_sequence()?;
+                            if buffered_event.is_some()
+                                || host_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                            {
+                                return Ok(None);
+                            }
+                            Ok(Some(actual))
+                        },
+                        |runtime, window, actual| {
+                            runtime.placement_snapshot(conn, window, actual, &bounds)
+                        },
+                        Instant::now,
+                    )? {
+                        continue;
+                    }
+                    if runtime.service_ground_step_with(
+                        window,
+                        Instant::now,
+                        |window, target| window.configure_position(conn, target),
+                    )? {
+                        // Return to events, confirmation and host deadlines
+                        // before reconsidering presentation.
+                        conn.flush()?;
+                        buffered_event = conn.poll_for_event_with_sequence()?;
+                        continue;
+                    }
+                    movement_deadline = runtime
+                        .ground
+                        .as_ref()
+                        .and_then(movement::GroundMovement::deadline);
+                }
+                if !owner.is_starting() {
+                    runtime.service_developer_input(window, bounds, owner_busy)?;
+                }
+                if movement_ready && movement_deadline.is_none() {
+                    if let Some(intent) = &mut runtime.intent {
+                        intent.settle_arrival()?;
+                    }
+                    if runtime.service_directed_step_with(
+                        window,
+                        Instant::now,
+                        |window, target| window.configure_position(conn, target),
+                    )? {
+                        conn.flush()?;
+                        buffered_event = conn.poll_for_event_with_sequence()?;
+                        continue;
+                    }
+                    movement_deadline = runtime
+                        .intent
+                        .as_mut()
+                        .and_then(intentional::Intentional::deadline);
+                }
+                if movement_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    continue;
+                }
+                runtime.refresh_frame_eligibility(now, window, owner_busy)?;
+                direct_deadline = runtime.direct_service_at(window, owner_busy, now);
+                if direct_deadline.is_some_and(|deadline| now >= deadline) {
+                    runtime.service_admitted_direct_turn(
+                        runtime_presentation::DirectTurn {
+                            conn,
+                            root,
+                            atoms,
+                            selected_monitor,
+                            window,
+                            owner,
+                            bounds: &bounds,
+                            target: *target,
+                            presenter: &mut **presenter,
+                        },
+                        now,
+                        host_deadline,
+                        movement_deadline,
+                        &mut direct_startup_deadline,
+                        &mut buffered_event,
+                    )?;
+                    continue;
+                }
             }
         }
         // A transition during worker-before-batch progression can already
@@ -6836,19 +7278,49 @@ fn run_probe(
             .chain(presentation_deadline)
             .chain(movement_deadline)
             .chain(direct_startup_deadline)
+            // Control and correction deadlines are already in host_deadline.
+            .chain(
+                runtime
+                    .display
+                    .deadline(Instant::now(), display_can_service),
+            )
+            .chain(
+                runtime
+                    .direct
+                    .as_ref()
+                    .filter(|d| d.prepared)
+                    .and_then(|d| d.startup_sample_deadline),
+            )
             .min();
-        wait_x11(conn, timeout)?;
+        if direct.is_some() {
+            buffered_event = conn.poll_for_event_with_sequence()?;
+            if buffered_event.is_some() {
+                continue;
+            }
+        }
+        let (input, buffered) = runtime.developer_interest(!owner.is_starting());
+        if buffered {
+            continue;
+        }
+        if input.is_some() {
+            x11::events::wait_x11_with_input(conn, timeout, input)?;
+        } else {
+            x11::events::wait_x11(conn, timeout)?;
+        }
     })();
     #[cfg(feature = "managed-supervisor-fixture")]
     if let Some(managed) = &mut runtime.managed {
         let closing = managed.begin_shutdown(Instant::now());
         outcome = outcome.and_then(|reason| closing.map(|()| reason));
     }
+    if let Some(intent) = &mut runtime.intent {
+        intent.close(outcome.is_err());
+    }
     if let Some(ground) = &mut runtime.ground {
         ground.request_stop();
     }
     runtime.stop_frame_timing();
-    if let Some(direct) = &runtime.direct {
+    if let Some(direct) = &mut runtime.direct {
         // Stopped timing has already folded its final eligible interval.
         direct.log_summary(runtime.frame_timing.settled_elapsed());
     }

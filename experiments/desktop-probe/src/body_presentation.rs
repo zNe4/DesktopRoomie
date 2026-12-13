@@ -345,7 +345,7 @@ impl FrameTiming {
         self.elapsed
     }
 
-    fn elapsed_at(&self, now: Instant) -> Result<Duration, HostError> {
+    pub(crate) fn elapsed_at(&self, now: Instant) -> Result<Duration, HostError> {
         let Some(since) = self.active_since else {
             return Ok(self.elapsed);
         };
