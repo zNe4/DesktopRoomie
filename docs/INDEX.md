@@ -83,6 +83,7 @@ For source and verification entry points, see the [code map](CODEMAP.md). Source
 
 | Checkpoint | Evidence and explanation |
 | --- | --- |
+| A01-C4 daily controls and preferences | [Qualified C4 acceptance](A01-C4-ACCEPTANCE.md) · [Daily Openbox controls](host/DAILY.md) |
 | A01-C3 semantics, persistence and W1 animation profiles | [Local C3/W1 acceptance and qualifications](A01-C3-ACCEPTANCE.md) · [Content verification classes](WORKFLOW.md#risk-and-verification) |
 | A01-C2-RF maintainability and canonical renderer arrangement | [C2-RF acceptance](A01-C2-RF-ACCEPTANCE.md) |
 | A01-C2 physical placement | [C2 acceptance](A01-C2-ACCEPTANCE.md) |

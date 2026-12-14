@@ -1,12 +1,12 @@
 # Daily controls on Openbox
 
-This is a candidate for owner qualification. The [existing Openbox guide](OPENBOX.md) covers the underlying host controls. The launcher needs a selected pair and the owner's local content.
+The [C4 acceptance record](../A01-C4-ACCEPTANCE.md) describes the exercised Openbox scope and its qualifications. The [existing Openbox guide](OPENBOX.md) covers the underlying host controls. The launcher needs a selected pair and the owner's local content.
 
 ## Using the companion
 
 Search for **DesktopRoomie** in Rofi drun (bare Win through the existing ksuperkey → Alt+F1 route), or run `desktoproomie` in a terminal. Right-click the body for the popup. Drag to reposition. Choose Quit before editing settings or changing versions. A second launch reports an existing owner without showing or moving it.
 
-The proposed Openbox chain starts with **Win+V**. Release both keys, then press one letter. Delivery with either Super key still needs native testing.
+The Openbox chain starts with **Win+V**. Release both keys, then press one letter. The owner exercised all eight leaves with both Super keys represented.
 
 | Key | Terminal argument | Effect on success |
 | --- | --- | --- |
@@ -44,7 +44,7 @@ Invalid structure uses defaults. Invalid values fall back by field or group. Eit
 
 The GUI clears inherited preference overrides and developer stdin. Terminal launch with no arguments respects explicit direct tuning over saved values and defaults. Tuning, developer stdin or an alternate absolute `DESKTOPROOMIE_SETTINGS` path isolate that launch from writeback. Invalid explicit tuning fails. For a developer demonstration, launch with `DESKTOPROOMIE_DIRECT_STDIN=1 desktoproomie` and enter `layer normal` in Character mode. Forced policy or a busy owner rejects the request.
 
-Terminal controls print their result. Exit 3 means no owner, 4 duplicate, 7 failed, 8 outcome unknown and 9 partial. No automatic resend occurs. Graphical failures use notify-send where available. Private launch and GUI action logs are in `$XDG_STATE_HOME/desktoproomie/runs` (default under `~/.local/state`). Keep space available. Each run writes directly to a file without a byte cap. Up to 20 completed logs are retained. Active logs and remnants from interrupted wrappers are excluded.
+Terminal controls print their result. Exit 1 means local failure, 2 usage, 3 no owner, 4 duplicate, 5 busy, 6 protocol, 7 operation failed, 8 outcome unknown and 9 partial. Starting and Closing also use exit 5. No automatic resend occurs. Graphical failures use notify-send where available. Private launch and GUI action logs are in `$XDG_STATE_HOME/desktoproomie/runs` (default under `~/.local/state`). Keep space available. Each run writes directly to a file without a byte cap. Up to 20 completed logs are retained. Active logs and remnants from interrupted wrappers are excluded.
 
 ## Staging and later owner-managed installation
 
