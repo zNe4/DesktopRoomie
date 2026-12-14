@@ -1251,3 +1251,157 @@ fn semantic_redundant_layout_retention_requires_a_walk_and_settled_obligations()
     assert!(!runtime.input_obligations_settled());
     ordinary(&runtime);
 }
+
+#[test]
+fn daily_pause_retires_late_step_preserves_drag_allows_pet_and_resumes_fresh() {
+    let t = Instant::now();
+    let (mut r, mut w) = setup(t);
+    r.preferences = Some(settings::Preferences::load(
+        std::env::temp_dir().join("missing-roomie-drag/settings.conf"),
+        false,
+    ));
+    let late = begin_step(&mut r, &mut w, t);
+    r.pause_movement(&mut w, true).unwrap();
+    let later = t + Duration::from_secs(20);
+    notify(&mut r, &mut w, late, later);
+    assert!(!r.ground_eligible(&w, true, false));
+    assert!(!r.settled_movement_ready(&w, true, false));
+    assert!(!snapshot(&mut r, &mut w, BOUNDS, Some(late), later));
+    assert_eq!(state(&r).deadline(), None);
+    assert!(!r
+        .service_ground_step_with(&mut w, || later, record_request)
+        .unwrap());
+    assert!(!r
+        .service_directed_step_with(&mut w, || later, record_request)
+        .unwrap());
+    let manual = Point::new(110, 130);
+    record_request(&mut w, manual).unwrap();
+    r.finish_drag_placement(&w, manual, later);
+    r.pause_movement(&mut w, true).unwrap();
+    assert!(r.confirmation_deadline.is_some());
+    assert_eq!(r.drag_save, None);
+    assert_eq!(notify(&mut r, &mut w, manual, later), None);
+    assert_eq!(r.drag_save.take(), Some(manual));
+    notify(&mut r, &mut w, manual, later);
+    assert_eq!(r.drag_save, None);
+    let admission = r.semantic_admission(&w, BOUNDS, false);
+    let intent = intentional::Intentional::new(
+        100.,
+        PERIOD,
+        direct::Capabilities {
+            walk_edges_per_second: 0.5,
+            posture: None,
+            pet: Some(PERIOD),
+        },
+    );
+    assert!(intent
+        .validate(intentional::Command::Pet, admission)
+        .is_ok());
+    assert!(intent
+        .validate(intentional::Command::Walk(manual), admission)
+        .is_err());
+    r.pause_movement(&mut w, false).unwrap();
+    assert!(snapshot(&mut r, &mut w, BOUNDS, Some(manual), later));
+    assert_eq!(state(&r).deadline(), Some(later + PERIOD));
+    r.ground.as_mut().unwrap().refuse();
+    r.pause_movement(&mut w, true).unwrap();
+    r.pause_movement(&mut w, false).unwrap();
+    assert!(!state(&r).needs_evaluation());
+}
+
+#[test]
+fn daily_reservation_blocks_new_gestures_actions_and_ground_even_between_steps() {
+    let t = Instant::now();
+    let (mut runtime, mut window) = setup(t);
+    assert!(runtime.accepts_input());
+    runtime.startup = Some(Startup {
+        deadline: t + Duration::from_millis(4500),
+        layer: None,
+        workspace: Some(2),
+    });
+    assert!(!runtime.accepts_input());
+    assert!(!runtime.semantic_admission(&window, BOUNDS, false).ready);
+    assert!(!runtime.ground_eligible(&window, true, false));
+    assert!(!runtime.settled_movement_ready(&window, true, false));
+    assert!(!snapshot(
+        &mut runtime,
+        &mut window,
+        BOUNDS,
+        Some(Point::new(0, 0)),
+        t
+    ));
+    assert_eq!(state(&runtime).deadline(), None);
+    runtime.startup = None;
+    assert!(runtime.accepts_input());
+}
+
+#[test]
+fn daily_developer_forced_busy_character_and_paused_walk() {
+    use std::io::Write;
+    let t = Instant::now();
+    let (mut r, mut w) = setup(t);
+    r.ground = None;
+    enable_intent(&mut r);
+    let mut owner = ControlWindow::daily_test_owner();
+    let (input, mut writer) = developer_input::tests::pipe_controller();
+    r.developer_input = Some(input);
+    r.preferences = Some(settings::Preferences::load(
+        std::env::temp_dir().join("missing-roomie-character/settings.conf"),
+        false,
+    ));
+    r.preferences.as_mut().unwrap().forced = Some(control::Command::LayerAbove);
+    writeln!(
+        writer,
+        "layer normal\nlayer normal\nlayer normal\nlayer normal"
+    )
+    .unwrap();
+    assert!(r
+        .developer_turn(&w, BOUNDS, false, Some(&mut owner))
+        .unwrap());
+    assert!(owner.active().is_none());
+    r.preferences.as_mut().unwrap().character();
+    r.startup = Some(Startup {
+        deadline: t + Duration::from_secs(1),
+        layer: None,
+        workspace: Some(2),
+    });
+    assert!(r
+        .developer_turn(&w, BOUNDS, false, Some(&mut owner))
+        .unwrap());
+    assert!(owner.active().is_none());
+    r.startup = None;
+    assert!(r
+        .developer_turn(&w, BOUNDS, false, Some(&mut owner))
+        .unwrap());
+    let original = *owner.active().unwrap();
+    assert_eq!(original.origin, control::Origin::Character);
+    assert_eq!(original.command, control::Command::LayerNormal);
+    assert!(r
+        .developer_turn(&w, BOUNDS, true, Some(&mut owner))
+        .unwrap());
+    assert!(r
+        .daily_menu(&mut owner, &mut w, MenuOutcome::SetLayer(Layer::Below))
+        .unwrap());
+    assert_eq!(owner.active(), Some(&original));
+    assert_eq!(r.preferences.as_ref().unwrap().forced, None);
+    let mut owner = ControlWindow::daily_test_owner();
+    let origin = w.confirmed_origin();
+    writeln!(writer, "walk {} {}", origin.x + 10, origin.y).unwrap();
+    assert!(r
+        .developer_turn(&w, BOUNDS, false, Some(&mut owner))
+        .unwrap());
+    assert_eq!(return_selection(&mut r, PERIOD, t), direct::Pose::Walk);
+    assert!(r
+        .service_directed_step_with(&mut w, || t + PERIOD, record_request)
+        .unwrap());
+    let late = r.final_target.unwrap();
+    r.pause_movement(&mut w, true).unwrap();
+    notify(&mut r, &mut w, late, t + PERIOD);
+    r.pause_movement(&mut w, false).unwrap();
+    let intent = r.intent.as_mut().unwrap();
+    assert!(!intent.walking() && !intent.has_deferred());
+    assert_eq!(intent.deadline(), None);
+    assert!(!r
+        .service_directed_step_with(&mut w, || t + Duration::from_secs(1), record_request)
+        .unwrap());
+}

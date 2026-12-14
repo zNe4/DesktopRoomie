@@ -178,7 +178,7 @@ fn admission_is_value_only_without_mutation_authority_and_keeps_budgets() {
     assert_eq!(
         admit(
             &mut active,
-            op.request,
+            op.origin.request().unwrap(),
             TARGET,
             Lifecycle::Ready,
             false,
@@ -187,7 +187,7 @@ fn admission_is_value_only_without_mutation_authority_and_keeps_budgets() {
         Admission::Duplicate
     );
     assert_eq!(active.unwrap().deadline, deadline);
-    let mut other = op.request;
+    let mut other = op.origin.request().unwrap();
     other.request_id += 1;
     assert_eq!(
         admit(&mut active, other, TARGET, Lifecycle::Ready, false, now),
@@ -967,11 +967,11 @@ fn recover_handoff_is_one_way_and_retains_identity_history_and_consumption() {
         for body in [ORIGINAL, TARGET] {
             let (mut op, now, mut d, c) = recover_ready(body, minimized, LayerObservation::Below);
             let before = op.placement;
-            let request = op.request;
+            let request = op.origin.request().unwrap();
             let deadline = op.deadline;
             d.progress.host_mutation_dispatched = true; // possible host dispatch, not confirmation
             assert!(op.handoff_recover_top(now + Duration::from_millis(2000), d, c));
-            assert_eq!(op.request, request);
+            assert_eq!(op.origin.request().unwrap(), request);
             assert_eq!(op.deadline, deadline);
             assert_eq!(op.placement.baseline, before.baseline);
             assert_eq!(op.placement.layout, before.layout);
@@ -1091,7 +1091,7 @@ fn recover_here_partition_expires_exactly_and_never_renews_admission() {
     assert_eq!(
         admit(
             &mut active,
-            op.request,
+            op.origin.request().unwrap(),
             TARGET,
             Lifecycle::Ready,
             false,
@@ -1100,7 +1100,7 @@ fn recover_here_partition_expires_exactly_and_never_renews_admission() {
         Admission::Duplicate
     );
     assert_eq!(active, Some(op));
-    let mut other = op.request;
+    let mut other = op.origin.request().unwrap();
     other.request_id += 1;
     assert_eq!(
         admit(&mut active, other, TARGET, Lifecycle::Ready, false, now),

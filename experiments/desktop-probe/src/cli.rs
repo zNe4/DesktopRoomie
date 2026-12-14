@@ -13,6 +13,7 @@ pub(super) enum CliMode {
         duration_secs: Option<u64>,
     },
     Control(control::Command),
+    Send(u32),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -36,6 +37,7 @@ where
     let mut synthetic_animation = false;
     let mut duration_secs = None;
     let mut delay_secs = None;
+    let mut selected = None;
     let mut command = None;
     while let Some(arg) = args.next() {
         match arg.as_ref() {
@@ -55,13 +57,36 @@ where
                     duration_secs = Some(value);
                 }
             }
-            flag @ ("--hide" | "--show" | "--bring-top" | "--bring-here" | "--recover") => {
+            flag @ ("--hide"
+            | "--show"
+            | "--bring-top"
+            | "--bring-here"
+            | "--recover"
+            | "--layer"
+            | "--send-to-workspace") => {
                 let next = match flag {
                     "--hide" => control::Command::Hide,
                     "--show" => control::Command::Show,
                     "--bring-here" => control::Command::BringHere,
                     "--recover" => control::Command::Recover,
-                    _ => control::Command::BringTop,
+                    "--bring-top" => control::Command::BringTop,
+                    "--layer" => match args.next().as_ref().map(AsRef::as_ref) {
+                        Some("normal") => control::Command::LayerNormal,
+                        Some("above") => control::Command::LayerAbove,
+                        Some("below") => control::Command::LayerBelow,
+                        _ => return Err(UsageError("Expected --layer above|normal|below".into())),
+                    },
+                    "--send-to-workspace" => {
+                        selected = Some(
+                            args.next()
+                                .and_then(|v| crate::settings::desktop(v.as_ref()))
+                                .ok_or_else(|| {
+                                    UsageError("Expected a positive workspace number".into())
+                                })?,
+                        );
+                        control::Command::Send
+                    }
+                    _ => unreachable!(),
                 };
                 if command.replace(next).is_some() {
                     return Err(UsageError("Control commands are mutually exclusive".into()));
@@ -86,7 +111,7 @@ where
             ));
         }
         if !help {
-            return Ok(CliMode::Control(command));
+            return Ok(selected.map_or(CliMode::Control(command), CliMode::Send));
         }
     }
     if help {
@@ -124,6 +149,8 @@ OPTIONS:
   --hide       Minimize the existing body without workspace/layer changes
   --bring-top  Ensure the existing body is not minimized and set Above on its existing workspace
   --bring-here Move the existing body to the caller's current workspace, preserving its effective layer and genuine minimized state; do not activate it or switch the user's workspace
+  --layer above|normal|below  Set only the effective layer
+  --send-to-workspace N      Select a workspace (1-based), preserving layer and minimization
   --recover    Bring the existing body to the caller's frozen current workspace, restore it if minimized, and set Above; confirm placement and input readiness without activation or switching the user's workspace";
 
 pub(super) fn print_help() {

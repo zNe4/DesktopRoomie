@@ -126,6 +126,27 @@ pub fn run_with_options(
     intent: IntentOptions,
     presenter: &mut dyn Presenter,
 ) -> Result<(), HostError> {
+    run_with_preferences(display, extent, settings, movement, intent, None, presenter)
+}
+
+#[derive(Debug)]
+pub struct OwnerExit(pub u8);
+impl std::fmt::Display for OwnerExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Direct desktop owner exited with status {}", self.0)
+    }
+}
+impl std::error::Error for OwnerExit {}
+
+pub fn run_with_preferences(
+    display: &str,
+    extent: ClientExtent,
+    settings: Settings,
+    movement: MovementSettings,
+    intent: IntentOptions,
+    preferences: Option<crate::settings::Preferences>,
+    presenter: &mut dyn Presenter,
+) -> Result<(), HostError> {
     settings.periods(60.0)?;
     if intent.stdin && !intent.semantics {
         return Err("Developer stdin requires semantic direct presentation".into());
@@ -165,6 +186,7 @@ pub fn run_with_options(
             movement,
             intent,
             controller,
+            preferences,
             presenter,
         }),
         #[cfg(feature = "managed-supervisor-fixture")]
@@ -173,11 +195,12 @@ pub fn run_with_options(
     if status == crate::control::ExitCode::Success {
         Ok(())
     } else {
-        Err(format!("Direct desktop owner exited with status {}", status as i32).into())
+        Err(OwnerExit(status as u8).into())
     }
 }
 
 pub(crate) struct Launch<'a> {
+    pub preferences: Option<crate::settings::Preferences>,
     pub display: &'a str,
     pub extent: ClientExtent,
     pub settings: Settings,
@@ -227,6 +250,9 @@ fn period(rate: f64) -> Result<Duration, HostError> {
 }
 
 impl Settings {
+    pub fn validate(self) -> Result<(), HostError> {
+        self.periods(60.0).map(|_| ())
+    }
     fn periods(self, refresh: f64) -> Result<(Duration, Duration), HostError> {
         for rate in self.minimum.into_iter().chain(self.maximum) {
             if !rate.is_finite() || rate <= 0.0 {
@@ -1001,7 +1027,7 @@ pub(crate) fn call<T>(
 
 // Validate the client canvas before native setup. This also bounds the alpha
 // conversion and X11 coordinate range independently of presenter output.
-pub(crate) fn validate_extent(extent: ClientExtent) -> Result<(), HostError> {
+pub fn validate_extent(extent: ClientExtent) -> Result<(), HostError> {
     let Size { width, height } = extent.size();
     if width > 1024 || height > 1024 || width % 2 != 0 || height % 2 != 0 {
         return Err("Unsupported direct fixed canvas".into());
@@ -2598,6 +2624,53 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("coverage recovery expired"));
+    }
+
+    #[test]
+    fn daily_blocking_save_excludes_only_ineligible_coverage_time() {
+        let start = Instant::now();
+        let mut r = ProbeRuntime::with_presentation(extent(), crate::FrameTiming::new(None));
+        let (mut body, period) = body_at_rate(start, Settings::default(), 60.);
+        schedule(&mut body, start, MIN_COVERAGE_LAG, MIN_COVERAGE_LAG);
+        let entered = Duration::from_millis(140);
+        assert!(body.step(entered, period, period).unwrap().is_none());
+        let expiry = body.outstanding.as_ref().unwrap().expires;
+        let pose = body.pose_time;
+        r.direct = Some(body);
+        r.frame_timing.rearm_direct(start, period).unwrap();
+        r.frame_timing.update_eligibility(start, true).unwrap();
+        let before = start + entered + Duration::from_millis(700);
+        let deadline = before + Duration::from_millis(150);
+        r.confirmation_deadline = Some(deadline);
+        let mut clock = before;
+        r.save_with(clock, |_| clock += Duration::from_millis(1500))
+            .unwrap();
+        assert_eq!(r.confirmation_deadline, Some(deadline));
+        r.frame_timing.update_eligibility(clock, true).unwrap();
+        assert_eq!(r.frame_timing.elapsed_at(clock).unwrap(), before - start);
+        let body = r.direct.as_mut().unwrap();
+        assert_eq!(body.outstanding.as_ref().unwrap().expires, expiry);
+        assert!(body
+            .step(
+                r.frame_timing
+                    .elapsed_at(clock + Duration::from_millis(299))
+                    .unwrap(),
+                period,
+                period
+            )
+            .unwrap()
+            .is_none());
+        assert_eq!(body.pose_time, pose);
+        assert!(body
+            .step(
+                r.frame_timing
+                    .elapsed_at(clock + Duration::from_millis(300))
+                    .unwrap(),
+                period,
+                period
+            )
+            .unwrap_err()
+            .is::<RecoveryExpired>());
     }
 
     #[test]

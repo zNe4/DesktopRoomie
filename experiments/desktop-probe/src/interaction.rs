@@ -89,6 +89,10 @@ pub enum MenuItem {
     Pet,
     Sit,
     Stand,
+    Character,
+    Pause,
+    Resume,
+    Hide,
 }
 impl MenuItem {
     pub const ALL: [Self; 5] = [
@@ -99,7 +103,15 @@ impl MenuItem {
         Self::Quit,
     ];
 
-    const SEMANTIC: [Self; 3] = [Self::Pet, Self::Sit, Self::Stand];
+    const SEMANTIC: [Self; 7] = [
+        Self::Pet,
+        Self::Sit,
+        Self::Stand,
+        Self::Character,
+        Self::Pause,
+        Self::Resume,
+        Self::Hide,
+    ];
 
     pub(crate) fn hit(self) -> MenuHit {
         if let Some(row) = Self::ALL.iter().position(|&item| item == self) {
@@ -124,6 +136,10 @@ impl MenuItem {
             Self::Pet => b"Pet",
             Self::Sit => b"Sit",
             Self::Stand => b"Stand",
+            Self::Character => b"Character layer",
+            Self::Pause => b"Pause movement",
+            Self::Resume => b"Resume movement",
+            Self::Hide => b"Hide",
         }
     }
 
@@ -134,7 +150,13 @@ impl MenuItem {
             Self::Below => MenuOutcome::SetLayer(Layer::Below),
             Self::Dismiss => MenuOutcome::Dismiss,
             Self::Quit => MenuOutcome::Quit,
-            Self::Pet | Self::Sit | Self::Stand => MenuOutcome::Semantic(self),
+            Self::Character
+            | Self::Pause
+            | Self::Resume
+            | Self::Hide
+            | Self::Pet
+            | Self::Sit
+            | Self::Stand => MenuOutcome::Semantic(self),
         }
     }
 

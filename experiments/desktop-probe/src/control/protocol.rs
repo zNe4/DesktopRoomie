@@ -45,7 +45,7 @@ macro_rules! wire_enum {
     };
 }
 
-wire_enum!(Command { Hide = 1, Show = 2, BringTop = 3, BringHere = 4, Recover = 5 });
+wire_enum!(Command { Hide = 1, Show = 2, BringTop = 3, BringHere = 4, Recover = 5, LayerAbove = 6, LayerNormal = 7, LayerBelow = 8, Send = 9 });
 wire_enum!(Lifecycle { Starting = 1, Ready = 2, Closing = 3 });
 wire_enum!(Status { Success = 0, Failed = 1, Partial = 2, Busy = 3, Starting = 4, Closing = 5, ProtocolError = 6 });
 wire_enum!(Reason {
@@ -62,8 +62,37 @@ wire_enum!(Stage { Preflight = 0, Hide = 1, Show = 2, Geometry = 3, Layer = 4, S
 wire_enum!(#[derive(Default)] GeometryProof { #[default] Unknown = 0, Deferred = 1, Verified = 2 });
 
 impl Command {
+    pub fn layer(self) -> Option<LayerObservation> {
+        match self {
+            Self::LayerAbove => Some(LayerObservation::Above),
+            Self::LayerNormal => Some(LayerObservation::Normal),
+            Self::LayerBelow => Some(LayerObservation::Below),
+            Self::Hide
+            | Self::Show
+            | Self::BringHere
+            | Self::BringTop
+            | Self::Recover
+            | Self::Send => None,
+        }
+    }
+    pub fn capability(self) -> u32 {
+        match self {
+            Self::LayerAbove | Self::LayerNormal | Self::LayerBelow => 1,
+            Self::Send => 2,
+            Self::Hide | Self::Show | Self::BringHere | Self::BringTop | Self::Recover => 0,
+        }
+    }
+    pub fn initial_stage(self) -> Stage {
+        match self {
+            Self::LayerAbove | Self::LayerNormal | Self::LayerBelow => Stage::Layer,
+            Self::Send | Self::BringHere | Self::Recover => Stage::Placement,
+            Self::Hide => Stage::Hide,
+            Self::Show | Self::BringTop => Stage::Show,
+        }
+    }
+
     pub fn validate_destination(self, destination: u32) -> Result<(), DecodeError> {
-        if matches!(self, Self::BringHere | Self::Recover) == (destination != NO_DESTINATION) {
+        if (self.initial_stage() == Stage::Placement) == (destination != NO_DESTINATION) {
             Ok(())
         } else {
             Err(DecodeError::InvalidDestination)
@@ -72,17 +101,19 @@ impl Command {
 
     pub fn owner_budget(self) -> std::time::Duration {
         std::time::Duration::from_millis(match self {
-            Self::Hide => 1000,
+            Self::Hide | Self::LayerAbove | Self::LayerNormal | Self::LayerBelow => 1000,
             Self::Show => 2500,
-            Self::BringTop | Self::BringHere => 3500,
+            Self::Send | Self::BringTop | Self::BringHere => 3500,
             Self::Recover => 7000,
         })
     }
 
     pub fn caller_budget(self) -> std::time::Duration {
         std::time::Duration::from_millis(match self {
-            Self::Hide | Self::Show => 4000,
-            Self::BringTop | Self::BringHere => 5000,
+            Self::Hide | Self::Show | Self::LayerAbove | Self::LayerNormal | Self::LayerBelow => {
+                4000
+            }
+            Self::Send | Self::BringTop | Self::BringHere => 5000,
             Self::Recover => 9000,
         })
     }
@@ -100,6 +131,10 @@ impl fmt::Display for Command {
             Self::BringTop => "bring-top",
             Self::BringHere => "bring-here",
             Self::Recover => "recover",
+            Self::Send => "send-to-workspace",
+            Self::LayerAbove => "layer above",
+            Self::LayerNormal => "layer normal",
+            Self::LayerBelow => "layer below",
         })
     }
 }
@@ -342,6 +377,12 @@ impl Detail {
         if word & 0x8000_0000 != 0 {
             return Err(DecodeError::ReservedBits);
         }
+        let detail = Self::fields(word)?;
+        detail.validate_placement_wire()?;
+        Ok(detail)
+    }
+
+    fn fields(word: u32) -> Result<Self, DecodeError> {
         let detail = Self {
             reason: (word & 0xff).try_into()?,
             visibility: ((word >> 8) & 7).try_into()?,
@@ -368,7 +409,6 @@ impl Detail {
                 },
             },
         };
-        detail.validate_placement_wire()?;
         Ok(detail)
     }
 
@@ -417,7 +457,152 @@ pub struct TerminalResponse {
     pub control_xid: u32,
     pub detail: Detail,
 }
+// Bit 31 belongs exclusively to a correlated Send Success. It is not
+// destination-current evidence, even when the selected desktop is local.
+const SELECTED: u32 = 1 << 31;
+
+impl Detail {
+    pub(super) fn validate_extension(
+        self,
+        command: Command,
+        status: Status,
+    ) -> Result<(), DecodeError> {
+        use Status::*;
+        let p = self.progress;
+        let sent = p.host_mutation_dispatched;
+        let moved = self.placement.history.relocation_confirmed;
+        let empty =
+            p == Progress {
+                host_mutation_dispatched: sent,
+                ..Progress::default()
+            } && self.placement.current == PlacementConfirmation::default();
+        let admission = |reason, stage| {
+            !sent && !moved && empty && self.reason == reason && self.stage == stage
+        };
+        let protocol = matches!(
+            self.reason,
+            Reason::MalformedRequest
+                | Reason::WrongVersion
+                | Reason::UnknownCommand
+                | Reason::StaleInstance
+        );
+        let valid = match status {
+            Busy => admission(Reason::Busy, Stage::Preflight),
+            Starting => admission(Reason::Starting, Stage::Preflight),
+            Closing => admission(Reason::Closing, Stage::Shutdown),
+            ProtocolError => protocol && admission(self.reason, Stage::Preflight),
+            Failed | Partial => {
+                empty
+                    && !protocol
+                    && !matches!(self.reason, Reason::None | Reason::Busy | Reason::Starting)
+                    && moved == (status == Partial)
+                    && (!moved || sent)
+                    && match self.stage {
+                        Stage::Preflight => !sent,
+                        Stage::Shutdown => !moved || command == Command::Send,
+                        Stage::Placement | Stage::Geometry => command == Command::Send,
+                        Stage::Layer => command.layer().is_some() && !moved,
+                        Stage::Hide | Stage::Show => false,
+                    }
+            }
+            Success if command == Command::Send => {
+                let local = self.visibility == Visibility::NotMinimizedHere;
+                let minimized = self.visibility == Visibility::Minimized;
+                let row = matches!(
+                    (self.visibility, self.workspace),
+                    (Visibility::NotMinimizedHere, Workspace::Current)
+                        | (Visibility::NotMinimizedElsewhere, Workspace::Other)
+                        | (Visibility::Minimized, Workspace::Current | Workspace::Other)
+                );
+                row && self.reason == Reason::None
+                    && (self.stage == Stage::Placement || (local && self.stage == Stage::Geometry))
+                    && matches!(
+                        self.layer,
+                        LayerObservation::Normal
+                            | LayerObservation::Above
+                            | LayerObservation::Below
+                    )
+                    && (!moved || sent)
+                    && (!sent || moved || local)
+                    && p.not_minimized_confirmed != minimized
+                    && !p.above_confirmed
+                    && p.placement_deferred != local
+                    && p.input_ready == local
+                    && self.placement.current
+                        == PlacementConfirmation {
+                            destination: false,
+                            geometry: if local {
+                                GeometryProof::Verified
+                            } else {
+                                GeometryProof::Deferred
+                            },
+                            minimization_preserved: minimized,
+                            layer_preserved: true,
+                        }
+            }
+            Success => {
+                empty
+                    && !moved
+                    && self.stage == Stage::Layer
+                    && self.reason == Reason::None
+                    && command.layer() == Some(self.layer)
+            }
+        };
+        if valid && !self.placement.history.restoration_confirmed {
+            Ok(())
+        } else {
+            Err(DecodeError::ContradictoryProof)
+        }
+    }
+}
+
 impl TerminalResponse {
+    pub fn encode_for(self, command: Command) -> Result<[u32; 5], DecodeError> {
+        if command.capability() == 0 {
+            return self.encode();
+        }
+        self.detail.validate_extension(command, self.status)?;
+        nonzero(&[self.control_xid])?;
+        request_id(self.request_id as u32, (self.request_id >> 32) as u32)?;
+        let selected = if command == Command::Send && self.status == Status::Success {
+            SELECTED
+        } else {
+            0
+        };
+        Ok([
+            (VERSION << 16) | self.status as u32,
+            self.request_id as u32,
+            (self.request_id >> 32) as u32,
+            self.control_xid,
+            self.detail.encode() | selected,
+        ])
+    }
+    pub fn decode_for(command: Command, words: &[u32]) -> Result<Self, DecodeError> {
+        if command.capability() == 0 {
+            let legacy = Self::decode(words)?;
+            // A layer-only success carries no visibility or Above proof.
+            // It cannot satisfy even an identically targeted legacy request.
+            if legacy.status == Status::Success
+                && legacy.detail.stage == Stage::Layer
+                && !legacy.detail.progress.above_confirmed
+            {
+                return Err(DecodeError::ContradictoryProof);
+            }
+            return Ok(legacy);
+        }
+        let w: &[u32; 5] = words.try_into().map_err(|_| DecodeError::Length)?;
+        let response = Self {
+            status: unpack_header(w[0])?.try_into()?,
+            request_id: request_id(w[1], w[2])?,
+            control_xid: w[3],
+            detail: Detail::fields(w[4])?,
+        };
+        if response.encode_for(command)? != *w {
+            return Err(DecodeError::ContradictoryProof);
+        }
+        Ok(response)
+    }
+
     pub fn encode(self) -> Result<[u32; 5], DecodeError> {
         nonzero(&[self.control_xid])?;
         request_id(self.request_id as u32, (self.request_id >> 32) as u32)?;
@@ -451,6 +636,30 @@ pub struct ReplyCorrelation {
     pub reply_xid: u32,
 }
 impl ReplyCorrelation {
+    pub fn correlated(
+        self,
+        owner: OwnerDescriptor,
+        destination: u32,
+        marker: CallerMarker,
+        words: [u32; 5],
+    ) -> Option<TerminalResponse> {
+        marker.encode().ok()?;
+        owner.encode().ok()?;
+        if self.reply_xid == 0
+            || destination != self.reply_xid
+            || owner.control_xid != self.control_xid
+            || owner.epoch != self.epoch
+            || marker.control_xid != self.control_xid
+            || marker.epoch != self.epoch
+            || marker.request_id != self.request_id
+            || words[3] != self.control_xid
+            || request_id(words[1], words[2]).ok()? != self.request_id
+        {
+            return None;
+        }
+        TerminalResponse::decode_for(marker.command, &words).ok()
+    }
+
     // Epoch is absent from the reply wire. Verify it against the discovered owner,
     // never pretend to recover it from the terminal response.
     pub fn matches(

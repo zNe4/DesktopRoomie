@@ -376,6 +376,16 @@ impl ControlWindow {
     }
 
     pub fn publish_ready(&mut self, conn: &impl Connection) -> Result<()> {
+        if self.is_starting() {
+            conn.change_property32(
+                PropMode::REPLACE,
+                self.descriptor.control_xid,
+                self.transport.capabilities,
+                AtomEnum::CARDINAL,
+                &[3],
+            )?
+            .check()?;
+        }
         self.publish(
             conn,
             OwnerDescriptor {
@@ -540,6 +550,20 @@ impl ControlWindow {
         )
     }
 
+    pub fn internal(&mut self, op: ActiveOperation) -> bool {
+        if self.descriptor.lifecycle != Lifecycle::Ready
+            || self.active.is_some()
+            || op.origin.request().is_some()
+        {
+            return false;
+        }
+        self.active = Some(op);
+        true
+    }
+    pub fn identity(&self) -> (u32, u32) {
+        (self.selection, self.descriptor.control_xid)
+    }
+
     pub fn active(&self) -> Option<&ActiveOperation> {
         self.active.as_ref()
     }
@@ -579,12 +603,12 @@ impl ControlWindow {
             return Ok(false);
         };
         if !matches!(
-            operation.request.command,
-            Command::BringHere | Command::Recover
+            operation.command,
+            Command::BringHere | Command::Recover | Command::Send
         ) {
             return Ok(false);
         }
-        let request = operation.request;
+        let origin = operation.origin;
         let control_xid = self.descriptor.control_xid;
         let atoms = self.transport;
         service(
@@ -592,7 +616,16 @@ impl ControlWindow {
             self.selection,
             control_xid,
             &mut |result| {
-                host.send(reply_event(
+                let Some(request) = origin.request() else {
+                    eprintln!(
+                        "[CONTROL] {origin:?} {:?} {:?}",
+                        result.status(),
+                        result.detail()
+                    );
+                    return Ok(());
+                };
+                host.send(reply_for(
+                    request.command,
                     atoms,
                     request.reply_xid,
                     TerminalResponse {
@@ -614,7 +647,9 @@ impl ControlWindow {
                 != self.descriptor.control_xid
         {
             self.owns_selection = false;
-            return Err("Control selection ownership lost during visibility operation".into());
+            return Err(Box::new(OwnershipLost(
+                "Control selection ownership lost during visibility operation",
+            )));
         }
         Ok(())
     }
@@ -624,22 +659,39 @@ impl ControlWindow {
         conn: &impl Connection,
         result: control::OperationResult,
     ) -> Result<()> {
-        let operation = self.active.as_ref().ok_or("Missing admitted operation")?;
-        let response = TerminalResponse {
-            status: result.status(),
-            detail: result.detail(),
-            request_id: operation.request.request_id,
-            control_xid: self.descriptor.control_xid,
-        };
-        finish_active(
+        self.finish_result(
             &mut NativePeer {
                 conn,
                 selection: self.selection,
             },
-            self.transport,
-            &mut self.active,
-            response,
+            result,
         )
+    }
+
+    fn finish_result(
+        &mut self,
+        host: &mut impl PeerHost,
+        result: control::OperationResult,
+    ) -> Result<()> {
+        let op = self.active.as_ref().ok_or("Missing admitted operation")?;
+        let Some(request) = op.origin.request() else {
+            eprintln!(
+                "[CONTROL] {:?} {} {:?} {:?}",
+                op.origin,
+                op.command,
+                result.status(),
+                result.detail()
+            );
+            self.active = None;
+            return Ok(());
+        };
+        let response = TerminalResponse {
+            status: result.status(),
+            detail: result.detail(),
+            request_id: request.request_id,
+            control_xid: self.descriptor.control_xid,
+        };
+        finish_active(host, self.transport, &mut self.active, response)
     }
 
     /// Shutdown attempts one terminal reply without waiting or retrying.
@@ -653,8 +705,8 @@ impl ControlWindow {
             return Ok(());
         };
         if matches!(
-            operation.request.command,
-            Command::BringHere | Command::Recover
+            operation.command,
+            Command::BringHere | Command::Recover | Command::Send
         ) {
             let result = operation
                 .here_shutdown(if self.owns_selection {
@@ -663,15 +715,9 @@ impl ControlWindow {
                     Reason::OwnershipLost
                 })
                 .expect("Here shutdown clears current proof and retains relocation history");
-            let response = TerminalResponse {
-                status: result.status(),
-                detail: result.detail(),
-                request_id: operation.request.request_id,
-                control_xid: self.descriptor.control_xid,
-            };
-            return finish_active(host, self.transport, &mut self.active, response);
+            return self.finish_result(host, result);
         }
-        if operation.request.command == Command::BringTop {
+        if operation.command == Command::BringTop {
             operation.detail = control::Detail {
                 progress: control::Progress {
                     host_mutation_dispatched: operation.detail.progress.host_mutation_dispatched,
@@ -699,17 +745,28 @@ impl ControlWindow {
                 &operation.bring_top,
             )
             .expect("Shutdown retains restoration history without stale current evidence");
-            let response = TerminalResponse {
-                status: result.status(),
-                detail: result.detail(),
-                request_id: operation.request.request_id,
-                control_xid: self.descriptor.control_xid,
-            };
-            return finish_active(host, self.transport, &mut self.active, response);
+            return self.finish_result(host, result);
         }
+        if operation.command.layer().is_some() {
+            let reason = if self.owns_selection {
+                Reason::Closing
+            } else {
+                Reason::OwnershipLost
+            };
+            let result = operation.layer_failure(reason, Stage::Shutdown);
+            return self.finish_result(host, result);
+        }
+        let Some(request) = operation.origin.request() else {
+            eprintln!(
+                "[CONTROL] {:?} {} cancelled during shutdown",
+                operation.origin, operation.command
+            );
+            self.active = None;
+            return Ok(());
+        };
         let response = TerminalResponse {
             status: Status::Closing,
-            request_id: operation.request.request_id,
+            request_id: request.request_id,
             control_xid: self.descriptor.control_xid,
             detail: control::Detail {
                 reason: Reason::Closing,
@@ -823,6 +880,7 @@ struct TransportAtoms {
     request: u32,
     reply: u32,
     caller: u32,
+    capabilities: u32,
 }
 impl TransportAtoms {
     fn intern(conn: &impl Connection) -> Result<Self> {
@@ -833,6 +891,10 @@ impl TransportAtoms {
                 .atom,
             reply: conn
                 .intern_atom(false, control::REPLY.as_bytes())?
+                .reply()?
+                .atom,
+            capabilities: conn
+                .intern_atom(false, b"_DESKTOPROOMIE_CAPABILITIES")?
                 .reply()?
                 .atom,
             caller: conn
@@ -972,7 +1034,16 @@ fn direct_message(event: ClientMessageEvent) -> SendEventRequest<'static> {
     }
 }
 
+#[cfg(test)]
 fn reply_event(
+    atoms: TransportAtoms,
+    reply: u32,
+    response: TerminalResponse,
+) -> Result<ClientMessageEvent> {
+    reply_for(Command::Show, atoms, reply, response)
+}
+fn reply_for(
+    command: Command,
     atoms: TransportAtoms,
     reply: u32,
     response: TerminalResponse,
@@ -982,7 +1053,7 @@ fn reply_event(
         reply,
         atoms.reply,
         response
-            .encode()
+            .encode_for(command)
             .map_err(|e| format!("Invalid terminal response: {e:?}"))?,
     ))
 }
@@ -1065,8 +1136,17 @@ fn finish_active(
 ) -> Result<()> {
     let operation = active.take().ok_or("Missing admitted operation")?;
     // The sole slot is already clear through encoding/send failure and cleanup.
-    reply_event(atoms, operation.request.reply_xid, response)
-        .and_then(|event| host.send(event).map(|_| ()))
+    reply_for(
+        operation.command,
+        atoms,
+        operation
+            .origin
+            .request()
+            .ok_or("Internal operation has no IPC route")?
+            .reply_xid,
+        response,
+    )
+    .and_then(|event| host.send(event).map(|_| ()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1128,12 +1208,7 @@ fn route_request_with(
         }
         Admission::Admitted => {
             let operation = active.as_mut().unwrap();
-            operation.stage = match request.command {
-                Command::Hide => Stage::Hide,
-                Command::BringHere | Command::Recover => Stage::Placement,
-                _ => Stage::Show,
-            };
-            operation.detail = control::preflight_detail(Reason::None, operation.stage);
+            operation.start();
             return Ok(true);
         }
     };
@@ -1143,7 +1218,12 @@ fn route_request_with(
         control_xid: owner.control_xid,
         detail,
     };
-    host.send(reply_event(atoms, request.reply_xid, response)?)?;
+    host.send(reply_for(
+        request.command,
+        atoms,
+        request.reply_xid,
+        response,
+    )?)?;
     Ok(true)
 }
 
@@ -1316,6 +1396,7 @@ impl CallerHost for NativeCaller<'_> {
     }
 }
 
+#[cfg(test)]
 fn correlated_reply(
     event: &Event,
     atoms: TransportAtoms,
@@ -1357,6 +1438,7 @@ fn placement_caller_marker(
     })
 }
 
+#[cfg(test)]
 fn caller_with(
     host: &mut impl CallerHost,
     root: u32,
@@ -1364,12 +1446,61 @@ fn caller_with(
     command: Command,
     id: impl FnOnce() -> Result<u64>,
 ) -> Result<CallerOutcome> {
+    caller_selected(host, root, screen_num, command, None, id)
+}
+
+fn check_capability(
+    evidence: Option<&EndpointEvidence>,
+    root: u32,
+    command: Command,
+) -> std::result::Result<(), CallerOutcome> {
+    let e = evidence
+        .filter(|e| e.endpoint_matches(root))
+        .ok_or(CallerOutcome::Protocol)?;
+    if e.property.type_ == 0
+        && e.property.format == 0
+        && e.property.value_len == 0
+        && e.property.bytes_after == 0
+        && e.property.value.is_empty()
+    {
+        return Err(CallerOutcome::Unsupported);
+    }
+    let caps = e.words(1).ok_or(CallerOutcome::Protocol)?[0];
+    if caps & !3 != 0 {
+        return Err(CallerOutcome::Protocol);
+    }
+    if caps & command.capability() == 0 {
+        return Err(CallerOutcome::Unsupported);
+    }
+    Ok(())
+}
+fn caller_selected(
+    host: &mut impl CallerHost,
+    root: u32,
+    screen_num: u32,
+    command: Command,
+    selected: Option<u32>,
+    id: impl FnOnce() -> Result<u64>,
+) -> Result<CallerOutcome> {
     // This begins before atom/selection discovery and never changes.
     let deadline = host.now() + caller_budget(command);
+    let mut dispatched = false;
     let operation = (|| {
-        let captured = if matches!(command, Command::BringHere | Command::Recover) {
+        let captured = if matches!(
+            command,
+            Command::BringHere | Command::Recover | Command::Send
+        ) {
             match host.capture_desktop() {
-                Ok(captured) => Some(captured),
+                Ok(captured) => {
+                    if command == Command::Send
+                        && !selected.is_some_and(|target| captured.contains(target))
+                    {
+                        return Ok(CallerOutcome::InvalidDestination(
+                            "selected workspace is outside the live desktop count".into(),
+                        ));
+                    }
+                    Some(captured)
+                }
                 Err(error) => {
                     return Ok(CallerOutcome::InvalidDestination(format!(
                         "caller workspace capture failed: {error}"
@@ -1398,6 +1529,12 @@ fn caller_with(
         if owner.lifecycle != Lifecycle::Ready {
             return Ok(CallerOutcome::Lifecycle(owner.lifecycle));
         }
+        if command.capability() != 0 {
+            let evidence = host.evidence(owner.control_xid, atoms.capabilities)?;
+            if let Err(outcome) = check_capability(evidence.as_ref(), root, command) {
+                return Ok(outcome);
+            }
+        }
         if !host.watch(owner.control_xid)? {
             return Ok(CallerOutcome::Protocol);
         }
@@ -1406,7 +1543,17 @@ fn caller_with(
         }
         let request_id = id()?;
         let marker = if let Some(captured) = captured {
-            placement_caller_marker(command, captured, owner, request_id)?
+            if command == Command::Send {
+                CallerMarker {
+                    control_xid: owner.control_xid,
+                    epoch: owner.epoch,
+                    command,
+                    request_id,
+                    destination_desktop: selected.ok_or("Missing target")?,
+                }
+            } else {
+                placement_caller_marker(command, captured, owner, request_id)?
+            }
         } else {
             CallerMarker {
                 control_xid: owner.control_xid,
@@ -1429,7 +1576,12 @@ fn caller_with(
             Ok(owner) => owner,
             Err(outcome) => return Ok(outcome),
         };
-        if current.control_xid != owner.control_xid || current.epoch != owner.epoch {
+        if current.control_xid != owner.control_xid
+            || current.epoch != owner.epoch
+            || (command.capability() != 0
+                && current.lifecycle == Lifecycle::Ready
+                && current.body_xid != owner.body_xid)
+        {
             return Ok(CallerOutcome::Protocol);
         }
         if current.lifecycle != Lifecycle::Ready {
@@ -1453,6 +1605,7 @@ fn caller_with(
             epoch: owner.epoch,
         };
         // The only send site. No timeout, stale event, or peer loss returns here.
+        dispatched = true;
         if !host.send(request_event(atoms, owner.control_xid, request)?)? {
             return Ok(CallerOutcome::Unknown("owner disappeared at request send"));
         }
@@ -1475,8 +1628,17 @@ fn caller_with(
             }
             match event {
                 Some(event) => {
-                    if let Some(response) = correlated_reply(&event, atoms, owner, correlation) {
-                        return Ok(CallerOutcome::Terminal(response));
+                    if let Event::ClientMessage(msg) = &event {
+                        if msg.type_ == atoms.reply && msg.format == 32 {
+                            if let Some(response) = correlation.correlated(
+                                owner,
+                                msg.window,
+                                marker,
+                                msg.data.as_data32(),
+                            ) {
+                                return Ok(CallerOutcome::Terminal(response));
+                            }
+                        }
                     }
                     if matches!(event, Event::DestroyNotify(ev) if ev.window == owner.control_xid && ev.response_type & 0x80 == 0)
                     {
@@ -1502,12 +1664,15 @@ fn caller_with(
         eprintln!("[ERROR] Caller cleanup unconfirmed: {error}");
     }
     match (operation, cleanup) {
+        (Err(_), _) if dispatched && command.capability() != 0 => Ok(CallerOutcome::Unknown(
+            "transport failed after possible dispatch",
+        )),
         (Err(error), _) | (Ok(_), Err(error)) => Err(error),
         (Ok(outcome), Ok(())) => Ok(outcome),
     }
 }
 
-pub fn invoke(command: Command) -> Result<CallerOutcome> {
+pub fn invoke(command: Command, selected: Option<u32>) -> Result<CallerOutcome> {
     let (conn, screen_num) = x11rb::connect(None)?;
     let screen = conn
         .setup()
@@ -1524,11 +1689,12 @@ pub fn invoke(command: Command) -> Result<CallerOutcome> {
         reply: None,
         here_atoms: None,
     };
-    caller_with(
+    caller_selected(
         &mut host,
         screen.root,
         u32::try_from(screen_num)?,
         command,
+        selected,
         || fresh_request_id(&mut File::open("/dev/urandom")?),
     )
 }

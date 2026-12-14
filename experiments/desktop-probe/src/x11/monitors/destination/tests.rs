@@ -1070,3 +1070,21 @@ fn preserving_valid_pair_matches_accepted_stage_b_values() {
         );
     }
 }
+
+#[test]
+fn daily_selected_is_independent_of_current_but_preserves_strict_pair() {
+    let mut s = snapshot();
+    s.current = property(&[0]);
+    assert_eq!(validate(&s), Err(DestinationError::Changed));
+    assert_eq!(
+        validate_pair(&s, &s, SELECTED, TARGET, BODY, true)
+            .unwrap()
+            .current_desktop,
+        0
+    );
+    assert_eq!(
+        validate_pair(&s, &snapshot(), SELECTED, TARGET, BODY, true),
+        Err(DestinationError::Changed)
+    );
+    assert!(validate_pair(&s, &s, SELECTED, 2, BODY, true).is_err());
+}

@@ -129,6 +129,7 @@ pub(crate) struct Admission {
     pub origin: Point,
     pub bounds: ValidOriginBounds,
     pub ground: bool,
+    pub paused: bool,
     pub ready: bool,
 }
 
@@ -385,7 +386,7 @@ impl Intentional {
     }
 
     pub(crate) fn validate(&self, command: Command, host: Admission) -> Result<(), Rejection> {
-        if !host.ready || self.restoring {
+        if !host.ready || self.restoring || (host.paused && matches!(command, Command::Walk(_))) {
             return Err(Rejection::Busy);
         }
         let busy = match self.current_action() {
@@ -731,6 +732,7 @@ mod tests {
             origin,
             bounds: ValidOriginBounds::new(-100, 100, -100, 100),
             ground: false,
+            paused: false,
             ready: true,
         }
     }

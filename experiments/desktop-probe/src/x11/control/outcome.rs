@@ -4,6 +4,7 @@ use crate::control::{self, Command, ExitCode, Lifecycle, Reason, Stage, Status, 
 pub enum CallerOutcome {
     NoInstance,
     Protocol,
+    Unsupported,
     InvalidDestination(String),
     Lifecycle(Lifecycle),
     Terminal(TerminalResponse),
@@ -13,7 +14,7 @@ impl CallerOutcome {
     pub fn exit_code(&self) -> ExitCode {
         match self {
             Self::NoInstance => ExitCode::NoInstance,
-            Self::Protocol | Self::InvalidDestination(_) => ExitCode::Protocol,
+            Self::Unsupported | Self::Protocol | Self::InvalidDestination(_) => ExitCode::Protocol,
             Self::Lifecycle(_) => ExitCode::Busy,
             Self::Terminal(response) => response.status.exit_code(),
             Self::Unknown(_) => ExitCode::OutcomeUnknown,
@@ -22,6 +23,29 @@ impl CallerOutcome {
     pub fn diagnostic(&self, command: Command) -> String {
         let message = match self {
             Self::NoInstance => "no running instance".into(),
+            Self::Unsupported => "unsupported command on this owner; request not sent".into(),
+            Self::Terminal(r) if command == Command::Send => {
+                let movement = if r.detail.placement.history.relocation_confirmed {
+                    "relocation confirmed"
+                } else {
+                    "no confirmed relocation"
+                };
+                let placement = if r.detail.progress.input_ready {
+                    "geometry and input verified"
+                } else if r.detail.progress.placement_deferred {
+                    "geometry and input deferred"
+                } else {
+                    "no current proof"
+                };
+                format!(
+                    "{:?} {:?}, {movement}, {placement}, {:?} {:?}",
+                    r.status, r.detail.reason, r.detail.workspace, r.detail.layer
+                )
+            }
+            Self::Terminal(r) if command.layer().is_some() => format!(
+                "{:?} {:?}, observed {:?}",
+                r.status, r.detail.reason, r.detail.layer
+            ),
             Self::Protocol => "incompatible, stale, or malformed owner endpoint".into(),
             Self::InvalidDestination(reason) => format!("{reason}; request not sent"),
             Self::Lifecycle(lifecycle) => format!("owner is {lifecycle:?}"),

@@ -50,6 +50,30 @@ pub struct CallerDesktop {
 }
 
 impl CallerDesktop {
+    pub fn count(self) -> u32 {
+        self.desktop_count
+    }
+    pub fn owner_read(
+        conn: &impl Connection,
+        root: Window,
+        atoms: &LayoutAtoms,
+    ) -> Result<Result<Self, DestinationError>, HostError> {
+        let read = |atom| -> Result<GetPropertyReply, HostError> {
+            Ok(conn
+                .get_property(false, root, atom, AtomEnum::ANY, 0, 1)?
+                .reply()?)
+        };
+        let pair = || -> Result<_, HostError> {
+            Ok((
+                read(atoms.number_of_desktops)?,
+                read(atoms.current_desktop)?,
+            ))
+        };
+        Ok(validate_caller_pair(pair()?, pair()?))
+    }
+    pub fn contains(self, n: u32) -> bool {
+        n < self.desktop_count
+    }
     pub fn frozen_destination(self) -> u32 {
         self.current_desktop
     }
@@ -117,8 +141,13 @@ impl CallerDesktopAtoms {
 pub(crate) fn capture_caller_with(
     mut read: impl FnMut() -> Result<(GetPropertyReply, GetPropertyReply), DestinationError>,
 ) -> Result<CallerDesktop, DestinationError> {
-    let before = read()?;
-    let after = read()?;
+    validate_caller_pair(read()?, read()?)
+}
+
+fn validate_caller_pair(
+    before: (GetPropertyReply, GetPropertyReply),
+    after: (GetPropertyReply, GetPropertyReply),
+) -> Result<CallerDesktop, DestinationError> {
     let validate = |(count, current): &(GetPropertyReply, GetPropertyReply)| {
         let desktop_count = parse_count(count)?;
         let current_desktop = parse_current(current, desktop_count)?;
@@ -224,17 +253,42 @@ pub fn query_destination_layout_preserving_native(
     frozen_destination: u32,
     body_size: Size,
 ) -> Result<Result<DestinationLayout, DestinationError>, HostError> {
-    query_preserving_native_with(selected, frozen_destination, body_size, || {
-        read_destination_with(
-            atoms,
-            |atom, words| {
-                Ok(conn
-                    .get_property(false, root, atom, AtomEnum::ANY, 0, words)?
-                    .reply()?)
-            },
-            || query_monitors(conn, root),
-        )
-    })
+    query_target_layout(
+        conn,
+        root,
+        atoms,
+        selected,
+        frozen_destination,
+        body_size,
+        false,
+    )
+}
+pub fn query_target_layout(
+    conn: &impl Connection,
+    root: Window,
+    atoms: &LayoutAtoms,
+    selected: Atom,
+    frozen_destination: u32,
+    body_size: Size,
+    explicit: bool,
+) -> Result<Result<DestinationLayout, DestinationError>, HostError> {
+    target_query_preserving_native_with(
+        selected,
+        frozen_destination,
+        body_size,
+        || {
+            read_destination_with(
+                atoms,
+                |atom, words| {
+                    Ok(conn
+                        .get_property(false, root, atom, AtomEnum::ANY, 0, words)?
+                        .reply()?)
+                },
+                || query_monitors(conn, root),
+            )
+        },
+        explicit,
+    )
 }
 
 fn read_destination_with(
@@ -264,7 +318,16 @@ fn query_preserving_native_with(
     selected: Atom,
     frozen_destination: u32,
     body_size: Size,
+    read: impl FnMut() -> Result<Result<DestinationSnapshot, DestinationError>, HostError>,
+) -> Result<Result<DestinationLayout, DestinationError>, HostError> {
+    target_query_preserving_native_with(selected, frozen_destination, body_size, read, false)
+}
+fn target_query_preserving_native_with(
+    selected: Atom,
+    frozen_destination: u32,
+    body_size: Size,
     mut read: impl FnMut() -> Result<Result<DestinationSnapshot, DestinationError>, HostError>,
+    explicit: bool,
 ) -> Result<Result<DestinationLayout, DestinationError>, HostError> {
     let before = match read()? {
         Ok(snapshot) => snapshot,
@@ -280,6 +343,7 @@ fn query_preserving_native_with(
         selected,
         frozen_destination,
         body_size,
+        explicit,
     ))
 }
 
@@ -292,7 +356,14 @@ fn query_with(
 ) -> Result<DestinationLayout, DestinationError> {
     let before = read()?;
     let after = read()?;
-    validate_pair(&before, &after, selected, frozen_destination, body_size)
+    validate_pair(
+        &before,
+        &after,
+        selected,
+        frozen_destination,
+        body_size,
+        false,
+    )
 }
 
 fn validate_pair(
@@ -301,9 +372,11 @@ fn validate_pair(
     selected: Atom,
     frozen_destination: u32,
     body_size: Size,
+    explicit: bool,
 ) -> Result<DestinationLayout, DestinationError> {
-    let before = validate_snapshot(before, selected, frozen_destination, body_size)?;
-    let after = validate_snapshot(after, selected, frozen_destination, body_size)?;
+    let before =
+        target_validate_snapshot(before, selected, frozen_destination, body_size, explicit)?;
+    let after = target_validate_snapshot(after, selected, frozen_destination, body_size, explicit)?;
     if before != after {
         return Err(DestinationError::Changed);
     }
@@ -413,12 +486,21 @@ fn validate_snapshot(
     target: u32,
     body_size: Size,
 ) -> Result<DestinationLayout, DestinationError> {
+    target_validate_snapshot(snapshot, selected, target, body_size, false)
+}
+fn target_validate_snapshot(
+    snapshot: &DestinationSnapshot,
+    selected: Atom,
+    target: u32,
+    body_size: Size,
+    explicit: bool,
+) -> Result<DestinationLayout, DestinationError> {
     let desktop_count = parse_count(&snapshot.count)?;
     if target == u32::MAX || target >= desktop_count {
         return Err(unverifiable("Invalid frozen destination desktop"));
     }
     let current_desktop = parse_current(&snapshot.current, desktop_count)?;
-    if current_desktop != target {
+    if !explicit && current_desktop != target {
         return Err(DestinationError::Changed);
     }
     let target_workarea = target_workarea(&snapshot.workarea, desktop_count, target)?;

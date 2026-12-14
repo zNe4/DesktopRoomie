@@ -116,6 +116,27 @@ impl LayerAtoms {
         snapshot: &VisibilitySnapshot,
         baseline: VisibilityBaseline,
     ) -> Result<ObservedLayer, RemoteLayerIssue> {
+        self.qualified(snapshot, baseline, false)
+    }
+    pub fn qualify_only(
+        &self,
+        snapshot: &VisibilitySnapshot,
+        baseline: VisibilityBaseline,
+        minimized: bool,
+    ) -> Result<ObservedLayer, RemoteLayerIssue> {
+        if baseline.desktop == u32::MAX
+            || (snapshot.candidate.visibility == Visibility::Minimized) != minimized
+        {
+            return Err(RemoteLayerIssue::Unverifiable);
+        }
+        self.qualified(snapshot, baseline, minimized)
+    }
+    fn qualified(
+        &self,
+        snapshot: &VisibilitySnapshot,
+        baseline: VisibilityBaseline,
+        minimized: bool,
+    ) -> Result<ObservedLayer, RemoteLayerIssue> {
         use RemoteLayerIssue::*;
         if snapshot.evidence.destroyed {
             return Err(Unavailable(Visibility::Destroyed));
@@ -161,6 +182,7 @@ impl LayerAtoms {
             LayerObservation::Unknown | LayerObservation::Conflict => return Err(Unverifiable),
         };
         match snapshot.candidate.visibility {
+            Visibility::Minimized if minimized => Ok(layer),
             Visibility::NotMinimizedHere | Visibility::NotMinimizedElsewhere => Ok(layer),
             Visibility::Transitional => Err(Waiting),
             Visibility::Minimized | Visibility::Withdrawn | Visibility::Destroyed => {

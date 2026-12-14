@@ -287,7 +287,7 @@ fn rejects_reserved_bits_and_all_unknown_discriminants() {
     for word in [18, 255, 7 << 8, 5 << 11, 6 << 11, 7 << 11, 7 << 21] {
         assert!(Detail::decode(word).is_err());
     }
-    for value in [0, 6, u32::MAX] {
+    for value in [0, 10, u32::MAX] {
         assert!(Command::try_from(value).is_err());
     }
     for value in [0, 4, u32::MAX] {
@@ -346,10 +346,10 @@ fn codecs_reject_wrong_lengths_headers_and_unknown_fields() {
     d[5] = 4;
     assert!(OwnerDescriptor::decode(&d).is_err());
     let mut m = marker().encode().unwrap();
-    m[6] = 6;
+    m[6] = 10;
     assert!(CallerMarker::decode(&m).is_err());
     let mut r = request().encode().unwrap();
-    r[0] = 0x20006;
+    r[0] = 0x2000a;
     assert!(Request::decode(&r).is_err());
     let mut r = response().encode().unwrap();
     r[0] = 0x20007;
@@ -1453,5 +1453,143 @@ fn terminal_and_cli_exit_mapping() {
     ] {
         assert_eq!(code as u32, value);
         assert_eq!(ExitCode::try_from(value), Ok(code));
+    }
+}
+
+#[test]
+fn daily_send_wire_truth_table_and_contradictions() {
+    use Command::*;
+    for (cmd, id) in [
+        (LayerAbove, 6),
+        (LayerNormal, 7),
+        (LayerBelow, 8),
+        (Send, 9),
+    ] {
+        assert_eq!(Command::try_from(id), Ok(cmd));
+        assert_eq!(
+            cmd.validate_destination(NO_DESTINATION).is_err(),
+            cmd == Send
+        );
+    }
+    for (visibility, workspace) in [
+        (Visibility::NotMinimizedHere, Workspace::Current),
+        (Visibility::Minimized, Workspace::Current),
+        (Visibility::NotMinimizedElsewhere, Workspace::Other),
+        (Visibility::Minimized, Workspace::Other),
+    ] {
+        let local = visibility == Visibility::NotMinimizedHere;
+        let minimized = visibility == Visibility::Minimized;
+        for stage in [Stage::Placement, Stage::Geometry, Stage::Layer] {
+            for sent in [false, true] {
+                for moved in [false, true] {
+                    let mut r = response();
+                    r.status = Status::Success;
+                    r.detail = Detail {
+                        reason: Reason::None,
+                        visibility,
+                        workspace,
+                        layer: LayerObservation::Below,
+                        stage,
+                        progress: Progress {
+                            not_minimized_confirmed: !minimized,
+                            above_confirmed: false,
+                            placement_deferred: !local,
+                            host_mutation_dispatched: sent,
+                            input_ready: local,
+                        },
+                        placement: PlacementProof {
+                            current: PlacementConfirmation {
+                                destination: false,
+                                layer_preserved: true,
+                                minimization_preserved: minimized,
+                                geometry: if local {
+                                    GeometryProof::Verified
+                                } else {
+                                    GeometryProof::Deferred
+                                },
+                            },
+                            history: RecoveryHistory {
+                                relocation_confirmed: moved,
+                                restoration_confirmed: false,
+                            },
+                        },
+                    };
+                    let valid = (!moved || sent)
+                        && (!sent || moved || local)
+                        && (stage == Stage::Placement || local && stage == Stage::Geometry);
+                    let words = r.encode_for(Send);
+                    assert_eq!(words.is_ok(), valid);
+                    if let Ok(w) = words {
+                        assert_eq!(TerminalResponse::decode_for(Send, &w), Ok(r));
+                        assert_eq!(w[4] >> 31, 1);
+                        assert!(TerminalResponse::decode(&w).is_err());
+                        for other in [
+                            BringHere,
+                            Recover,
+                            Hide,
+                            Show,
+                            BringTop,
+                            LayerAbove,
+                            LayerNormal,
+                            LayerBelow,
+                        ] {
+                            assert!(TerminalResponse::decode_for(other, &w).is_err())
+                        }
+                        for bit in [16, 17, 18, 20, 24, 26, 27, 28, 29, 30, 31] {
+                            let mut bad = w;
+                            bad[4] ^= 1 << bit;
+                            assert!(TerminalResponse::decode_for(Send, &bad).is_err(), "{bit}")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn daily_failure_shutdown_and_admission_wire() {
+    for cmd in [
+        Command::Send,
+        Command::LayerAbove,
+        Command::LayerNormal,
+        Command::LayerBelow,
+    ] {
+        for (status, reason, stage) in [
+            (Status::Busy, Reason::Busy, Stage::Preflight),
+            (Status::Starting, Reason::Starting, Stage::Preflight),
+            (Status::Closing, Reason::Closing, Stage::Shutdown),
+            (
+                Status::ProtocolError,
+                Reason::StaleInstance,
+                Stage::Preflight,
+            ),
+            (Status::Failed, Reason::Closing, Stage::Shutdown),
+            (Status::Failed, Reason::Unsupported, Stage::Preflight),
+        ] {
+            let mut r = TerminalResponse {
+                status,
+                detail: preflight_detail(reason, stage),
+                ..response()
+            };
+            let words = r.encode_for(cmd).unwrap();
+            assert_eq!(TerminalResponse::decode_for(cmd, &words), Ok(r));
+            for bit in [16, 17, 18, 20, 24, 25, 26, 27, 28, 29, 30, 31] {
+                let mut bad = words;
+                bad[4] |= 1 << bit;
+                assert!(TerminalResponse::decode_for(cmd, &bad).is_err());
+            }
+            r.detail.progress.host_mutation_dispatched = true;
+            assert_eq!(
+                r.encode_for(cmd).is_ok(),
+                status == Status::Failed && stage == Stage::Shutdown
+            );
+            r.status = Status::Partial;
+            r.detail.placement.history.relocation_confirmed = true;
+            assert_eq!(
+                r.encode_for(cmd).is_ok(),
+                cmd == Command::Send && stage == Stage::Shutdown
+            );
+        }
     }
 }

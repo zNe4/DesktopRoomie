@@ -1,0 +1,90 @@
+#!/bin/sh
+# Resolve a matched release once. All graphical actions use the same public client.
+umask 077
+gui=false
+case ${1-} in
+    --help|-h)
+        printf '%s\n' 'desktoproomie [--launch | --hide | --show | --bring-top | --bring-here | --recover | --layer above|normal|below | --send-to-workspace N]' \
+            'No arguments starts the owner. Workspace numbers start at 1.'
+        exit 0 ;;
+    --desktop-action) gui=true; shift; [ "$#" -gt 0 ] || exit 2 ;;
+    --launch) gui=true ;;
+esac
+
+report() {
+    printf '%s\n' "$1" >&2
+    if "$gui" && command -v notify-send >/dev/null 2>&1; then
+        notify-send -t 5000 DesktopRoomie "$1" >/dev/null 2>&1 || :
+    fi
+}
+fail() { report "$1"; exit 1; }
+case $HOME in /*) ;; *) fail 'Missing absolute home directory' ;; esac
+case ${XDG_DATA_HOME-} in /*) data=$XDG_DATA_HOME ;; *) data=$HOME/.local/share ;; esac
+case ${XDG_STATE_HOME-} in /*) state=$XDG_STATE_HOME ;; *) state=$HOME/.local/state ;; esac
+case ${XDG_CONFIG_HOME-} in /*) config=$XDG_CONFIG_HOME ;; *) config=$HOME/.config ;; esac
+
+case ${1---launch} in
+    --launch) [ "$#" -le 1 ] || exit 2; launch=true ;;
+    --hide|--show|--bring-top|--bring-here|--recover|--layer|--send-to-workspace) launch=false ;;
+    *) exit 2 ;;
+esac
+release=$(readlink -e -- "$data/desktoproomie/current") || fail 'No selected DesktopRoomie release'
+body=$release/desktoproomie-spine-direct
+client=$release/desktop-probe
+[ -x "$client" ] && [ -x "$body" ] || fail 'Incomplete DesktopRoomie release'
+
+if ! "$gui" && ! "$launch"; then exec "$client" "$@"; fi
+logs=$state/desktoproomie/runs
+mkdir -p -- "$logs" || fail 'Cannot create DesktopRoomie log directory'
+log=$(mktemp "$logs/run-$(date +%s%N)-XXXXXXXX.active") || fail 'Cannot create DesktopRoomie log'
+if "$launch"; then
+    if "$gui"; then
+        unset DESKTOPROOMIE_DIRECT_CANVAS_SIZE DESKTOPROOMIE_DIRECT_MOVEMENT \
+            DESKTOPROOMIE_DIRECT_GRAVITY DESKTOPROOMIE_DIRECT_MOVEMENT_HZ \
+            DESKTOPROOMIE_DIRECT_WALK_MULTIPLIER DESKTOPROOMIE_DIRECT_PACE \
+            DESKTOPROOMIE_DIRECT_MIN_FPS DESKTOPROOMIE_DIRECT_MAX_FPS \
+            DESKTOPROOMIE_DIRECT_MASK_CAP DESKTOPROOMIE_DIRECT_STDIN DESKTOPROOMIE_SETTINGS
+    fi
+    : "${DESKTOPROOMIE_SETTINGS:=$config/desktoproomie/settings.conf}"
+    export DESKTOPROOMIE_SETTINGS
+    run_body() {
+        { IFS= read -r skeleton && IFS= read -r atlas && IFS= read -r profile &&
+          IFS= read -r driver && IFS= read -r digest; } < "$release/inputs" || return 1
+        actual=$(sha256sum -- "$profile") || return 1
+        [ "${actual%% *}" = "$digest" ] || { echo 'Profile identity mismatch'; return 1; }
+        unset VK_ICD_FILENAMES VK_ADD_DRIVER_FILES VK_LOADER_DRIVERS_SELECT \
+            VK_LOADER_DRIVERS_DISABLE WGPU_ADAPTER_NAME WGPU_BACKEND
+        printf 'body=%s\nskeleton=%s\natlas=%s\nprofile=%s\nsettings=%s\n' \
+            "$body" "$skeleton" "$atlas" "$profile" "$DESKTOPROOMIE_SETTINGS"
+        VK_DRIVER_FILES=$driver DESKTOPROOMIE_DIRECT_PROFILE=$profile \
+            DESKTOPROOMIE_DIRECT_SEMANTICS=1 "$body" "$skeleton" "$atlas"
+    }
+    if "$gui"; then run_body </dev/null >"$log" 2>&1; else
+        printf 'Log %s\n' "$log" >&2
+        run_body >"$log" 2>&1
+    fi
+    result=$?
+else
+    printf 'client=%s\n' "$client" >"$log"
+    printf 'argument=%s\n' "$@" >>"$log"
+    "$client" "$@" >>"$log" 2>&1
+    result=$?
+fi
+printf '\nexit=%s\n' "$result" >>"$log"
+done_log=${log%.active}.log
+if mv -- "$log" "$done_log"; then log=$done_log; fi
+# Only completed logs in this dedicated directory. Never prune a live child.
+LC_ALL=C
+export LC_ALL
+set -- "$logs"/run-[0-9]*-????????.log
+while [ "$#" -gt 20 ]; do
+    rm -f -- "$1"
+    shift
+done
+case $result in
+    0) ;;
+    3) report "No running instance. Log $log" ;;
+    4) report "Already running. Log $log" ;;
+    *) report "Exit $result. Log $log" ;;
+esac
+exit "$result"

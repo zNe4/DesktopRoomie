@@ -162,6 +162,9 @@ impl ProbeRuntime {
         self.confirmation_deadline = None;
         match std::mem::take(&mut self.movement_owner) {
             MovementOwner::Drag if target.is_some() => {
+                if self.preferences.is_some() && target == Some(origin) {
+                    self.drag_save = Some(origin)
+                }
                 if let Some(ground) = &mut self.ground {
                     ground.drag_completed();
                 }
@@ -304,6 +307,8 @@ impl ProbeRuntime {
         owner_busy: bool,
     ) -> bool {
         owner_ready
+            && !self.paused
+            && self.startup.is_none()
             && !owner_busy
             && self.layers.pending().is_none()
             && self.accepts_input()
@@ -321,10 +326,12 @@ impl ProbeRuntime {
         synchronize: impl FnOnce(&mut Self, &mut ManagedProbeWindow, Rect) -> Result<(), HostError>,
         now: impl FnOnce() -> Instant,
     ) -> Result<bool, HostError> {
-        if !self
-            .ground
-            .as_ref()
-            .is_some_and(GroundMovement::needs_evaluation)
+        if self.paused
+            || self.startup.is_some()
+            || !self
+                .ground
+                .as_ref()
+                .is_some_and(GroundMovement::needs_evaluation)
         {
             return Ok(false);
         }
@@ -352,7 +359,7 @@ impl ProbeRuntime {
         now: impl Fn() -> Instant,
         request: impl FnOnce(&mut ManagedProbeWindow, Point) -> Result<(), HostError>,
     ) -> Result<bool, HostError> {
-        if self.ordinary_target_pending(window) {
+        if self.paused || self.startup.is_some() || self.ordinary_target_pending(window) {
             return Ok(false);
         }
         let Some(target) = self
@@ -388,7 +395,9 @@ impl ProbeRuntime {
         now: impl Fn() -> Instant,
         request: impl FnOnce(&mut ManagedProbeWindow, Point) -> Result<(), HostError>,
     ) -> Result<bool, HostError> {
-        if self.ordinary_target_pending(window)
+        if self.paused
+            || self.startup.is_some()
+            || self.ordinary_target_pending(window)
             || self
                 .intent
                 .as_ref()
@@ -441,7 +450,9 @@ impl ProbeRuntime {
             origin,
             bounds,
             ground: self.ground.is_some(),
-            ready: !owner_busy
+            paused: self.paused,
+            ready: self.startup.is_none()
+                && !owner_busy
                 && self.layers.pending().is_none()
                 && self.accepts_input()
                 && !self.pointer.is_grabbed()
@@ -452,18 +463,47 @@ impl ProbeRuntime {
                 && self.pending_move.is_none()
                 && (directed_pending
                     || self.input_obligations_settled() && !self.ordinary_target_pending(window))
-                && self.ground.as_ref().is_none_or(|ground| {
-                    !ground.falling() && (!ground.needs_evaluation() || origin.y == bounds.max_y)
-                })
+                && (self.paused
+                    || self.ground.as_ref().is_none_or(|ground| {
+                        !ground.falling()
+                            && (!ground.needs_evaluation() || origin.y == bounds.max_y)
+                    }))
                 && bounds.contains(origin),
         }
     }
 
+    pub(super) fn pause_movement(
+        &mut self,
+        window: &mut ManagedProbeWindow,
+        paused: bool,
+    ) -> Result<(), HostError> {
+        if self
+            .intent
+            .as_ref()
+            .is_some_and(|i| i.walking() || i.has_deferred())
+        {
+            self.interrupt_intent("movement pause")?;
+        }
+        self.interrupt_ground(window);
+        self.paused = paused;
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(super) fn service_developer_input(
         &mut self,
         window: &ManagedProbeWindow,
         bounds: ValidOriginBounds,
         owner_busy: bool,
+    ) -> Result<bool, HostError> {
+        self.developer_turn(window, bounds, owner_busy, None)
+    }
+    pub(super) fn developer_turn(
+        &mut self,
+        window: &ManagedProbeWindow,
+        bounds: ValidOriginBounds,
+        owner_busy: bool,
+        owner: Option<&mut ControlWindow>,
     ) -> Result<bool, HostError> {
         let host = self.semantic_admission(window, bounds, owner_busy);
         let directed_pending = self.movement_owner == MovementOwner::Directed;
@@ -487,6 +527,19 @@ impl ProbeRuntime {
             return Ok(false);
         };
         match line {
+            developer_input::Line::Complete(line) if line == b"layer normal" => {
+                if !host.ready || directed_pending || self.display.reconciling() {
+                    intentional::reject("stdin", "busy")
+                } else if self.preferences.as_ref().is_none_or(|p| p.forced.is_some()) {
+                    intentional::reject("stdin", "forced layer or daily controls disabled")
+                } else if let Some(owner) = owner {
+                    self.local_operation(
+                        owner,
+                        control::Origin::Character,
+                        control::Command::LayerNormal,
+                    )?;
+                }
+            }
             developer_input::Line::Complete(line) => match intentional::Command::parse(&line) {
                 Some(command) if directed_pending => match intent.validate(command, host) {
                     Ok(()) => intent.defer(command),

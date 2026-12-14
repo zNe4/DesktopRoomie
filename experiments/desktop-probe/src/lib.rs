@@ -18,6 +18,7 @@ pub mod managed_vulkan;
 mod managed_vulkan_evidence;
 mod movement;
 mod runtime_movement;
+pub mod settings;
 #[cfg(feature = "managed-supervisor-fixture")]
 use managed_vulkan_evidence::{Capture, Kind};
 pub mod presentation;
@@ -78,8 +79,13 @@ pub fn run_cli(args: impl IntoIterator<Item = impl AsRef<str>>) {
             print_help();
             return;
         }
-        CliMode::Control(command) => {
-            let exit = match x11::control::invoke(command) {
+        mode @ (CliMode::Control(_) | CliMode::Send(_)) => {
+            let (command, target) = match mode {
+                CliMode::Control(cmd) => (cmd, None),
+                CliMode::Send(n) => (control::Command::Send, Some(n)),
+                _ => unreachable!(),
+            };
+            let exit = match x11::control::invoke(command, target) {
                 Ok(outcome) => {
                     eprintln!("{}", outcome.diagnostic(command));
                     outcome.exit_code()
@@ -659,8 +665,41 @@ fn start_body(
     // 2. Validate geometry & bounds
     let extent = runtime.frames.initial_extent();
     let body_size = extent.size();
+    if direct
+        .as_ref()
+        .is_some_and(|launch| launch.preferences.is_some())
+    {
+        eprintln!(
+            "[SETTINGS] Startup canvas {body_size:?}, usable area {:?}",
+            layout.usable_area
+        );
+    }
     let valid_bounds = checked_probe_bounds(layout.usable_area, body_size)?;
-    let requested_origin = calculate_centered_origin(layout.usable_area, body_size)?;
+    let mut requested_origin = calculate_centered_origin(layout.usable_area, body_size)?;
+    runtime.preferences = direct
+        .as_deref_mut()
+        .and_then(|launch| launch.preferences.take());
+    if let Some(p) = &runtime.preferences {
+        let context =
+            x11::monitors::destination::CallerDesktop::owner_read(conn, screen.root, &atoms)?;
+        let position = context
+            .ok()
+            .filter(|c| c.frozen_destination() == layout.current_desktop)
+            .and_then(|c| {
+                settings::Position::new(&layout, c.count(), requested_origin, body_size.width)
+            })
+            .and_then(|local| p.restore(local));
+        if let Some(point) = position {
+            requested_origin = point
+        } else {
+            eprintln!("[SETTINGS] No compatible local origin, starting centered")
+        }
+        eprintln!(
+            "[SETTINGS] Requested layer={:?} workspace={:?}",
+            p.forced,
+            p.workspace.map(|n| n + 1)
+        );
+    }
 
     if let Some(ref pm) = layout.primary_monitor {
         println!(
@@ -998,7 +1037,56 @@ struct InputPlacement {
     bounds: crate::geometry::ValidOriginBounds,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Startup {
+    deadline: Instant,
+    layer: Option<control::Command>,
+    workspace: Option<u32>,
+}
+impl Startup {
+    fn new(p: &settings::Preferences, now: Instant) -> Option<Self> {
+        (p.forced.is_some() || p.workspace.is_some()).then_some(Self {
+            deadline: now + Duration::from_millis(4500),
+            layer: p.forced,
+            workspace: p.workspace,
+        })
+    }
+    fn take_step(
+        &mut self,
+        now: Instant,
+        current: Option<(u32, u32)>,
+    ) -> Option<control::ActiveOperation> {
+        if now >= self.deadline {
+            return None;
+        }
+        let (command, target) = if let Some(cmd) = self.layer.take() {
+            (cmd, control::NO_DESTINATION)
+        } else {
+            let target = self.workspace.take()?;
+            match current {
+                Some((n, count)) if target < count && n != target => {
+                    (control::Command::Send, target)
+                }
+                Some((n, count)) if target < count && n == target => return None,
+                _ => {
+                    eprintln!("[SETTINGS] Saved workspace unavailable, retaining local placement");
+                    return None;
+                }
+            }
+        };
+        let mut op =
+            control::ActiveOperation::begin(control::Origin::Startup, command, target, now);
+        op.start();
+        op.deadline = op.deadline.min(self.deadline);
+        Some(op)
+    }
+}
+
 struct ProbeRuntime {
+    preferences: Option<settings::Preferences>,
+    startup: Option<Startup>,
+    paused: bool,
+    drag_save: Option<Point>,
     display: availability::Display,
     frames: FrameGeometry,
     direct: Option<direct::DirectBody>,
@@ -1159,6 +1247,10 @@ impl ProbeRuntime {
 
     fn with_presentation(extent: ClientExtent, frame_timing: FrameTiming) -> Self {
         Self {
+            preferences: None,
+            startup: None,
+            paused: false,
+            drag_save: None,
             frames: FrameGeometry::new(extent),
             display: Default::default(),
             direct: None,
@@ -1487,8 +1579,15 @@ impl ProbeRuntime {
             .intent
             .as_ref()
             .map_or([None; 2], intentional::Intentional::menu_items);
-        let Some(popup) =
-            MenuPopup::create(conn, screen, area, anchor, self.menu_generation, semantic)?
+        let Some(popup) = MenuPopup::create(
+            conn,
+            screen,
+            area,
+            anchor,
+            self.menu_generation,
+            semantic,
+            self.preferences.as_ref().map(|_| self.paused),
+        )?
         else {
             return Ok(());
         };
@@ -1633,7 +1732,8 @@ impl ProbeRuntime {
     }
 
     fn accepts_input(&self) -> bool {
-        self.body_input_ready()
+        self.startup.is_none()
+            && self.body_input_ready()
             && self.direct.as_ref().is_none_or(|direct| direct.presented)
             && self.menu.is_none()
             && !matches!(self.pointer.owner(), Some(CaptureOwner::Menu { .. }))
@@ -2480,7 +2580,7 @@ fn service_visibility_with(
     operation: &mut control::ActiveOperation,
     host: &mut impl VisibilityHost,
 ) -> Result<Option<control::OperationResult>, HostError> {
-    match operation.request.command {
+    match operation.command {
         control::Command::Show => service_show_safely_with(operation, host),
         control::Command::Hide => {
             let outcome = service_hide_with(operation, host)?;
@@ -2499,7 +2599,11 @@ fn service_visibility_with(
             Ok(outcome)
         }
         control::Command::BringTop => unreachable!("Bring Top uses the remote composition service"),
-        control::Command::BringHere => {
+        control::Command::LayerAbove
+        | control::Command::LayerNormal
+        | control::Command::LayerBelow
+        | control::Command::Send
+        | control::Command::BringHere => {
             Err("Bring Here requires the dedicated Here owner service".into())
         }
         control::Command::Recover => {
@@ -2509,7 +2613,7 @@ fn service_visibility_with(
 }
 
 fn recover_top(operation: &control::ActiveOperation) -> bool {
-    operation.request.command == control::Command::Recover
+    operation.command == control::Command::Recover
         && operation.recover_phase == control::RecoverPhase::Top
 }
 
@@ -2715,7 +2819,7 @@ fn observe_visibility(
     if terminal.is_some() {
         return Ok((snapshot, terminal));
     }
-    let (baseline, layout_interrupted) = match operation.request.command {
+    let (baseline, layout_interrupted) = match operation.command {
         control::Command::Hide => (
             &mut operation.hide.baseline,
             operation.hide.layout_interrupted,
@@ -2724,7 +2828,12 @@ fn observe_visibility(
             &mut operation.show.baseline,
             operation.show.layout_interrupted,
         ),
-        control::Command::BringHere | control::Command::Recover => {
+        control::Command::LayerAbove
+        | control::Command::LayerNormal
+        | control::Command::LayerBelow
+        | control::Command::BringHere
+        | control::Command::Recover
+        | control::Command::Send => {
             unreachable!("Placement uses its dedicated owner service")
         }
     };
@@ -2740,7 +2849,7 @@ fn observe_visibility(
                     if desktop != baseline.desktop || current_desktop != baseline.current_desktop {
                         return Ok((snapshot, Some(Reason::LayoutChanged)));
                     }
-                    if operation.request.command != control::Command::BringTop
+                    if operation.command != control::Command::BringTop
                         && snapshot.layer != LayerObservation::Unknown
                         && snapshot.layer != baseline.layer
                     {
@@ -2758,14 +2867,14 @@ fn observe_visibility(
                             | LayerObservation::Above
                             | LayerObservation::Below
                     ) {
-                        let reason = if operation.request.command == control::Command::BringTop {
+                        let reason = if operation.command == control::Command::BringTop {
                             visibility_layer_issue(host, &snapshot).unwrap_or(Reason::Unverifiable)
                         } else {
                             Reason::Unverifiable
                         };
                         return Ok((snapshot, Some(reason)));
                     }
-                    if operation.request.command == control::Command::BringTop {
+                    if operation.command == control::Command::BringTop {
                         operation.bring_top.minimized_at_start =
                             snapshot.candidate.visibility == Visibility::Minimized;
                     }
@@ -2778,7 +2887,7 @@ fn observe_visibility(
             }
         }
     }
-    if operation.request.command == control::Command::BringTop
+    if operation.command == control::Command::BringTop
         && snapshot.evidence.coherent
         && baseline.is_some()
     {
@@ -2834,13 +2943,18 @@ fn visibility_observation_eligible(
                 control::Visibility::Minimized | control::Visibility::NotMinimizedHere
             );
     }
-    let baseline = match operation.request.command {
+    let baseline = match operation.command {
         control::Command::Hide => operation.hide.baseline,
         control::Command::Show | control::Command::BringTop => operation.show.baseline,
-        control::Command::BringHere | control::Command::Recover => return false,
+        control::Command::LayerAbove
+        | control::Command::LayerNormal
+        | control::Command::LayerBelow
+        | control::Command::BringHere
+        | control::Command::Recover
+        | control::Command::Send => return false,
     };
     baseline.is_some_and(|b| {
-        if operation.request.command == control::Command::BringTop {
+        if operation.command == control::Command::BringTop {
             matches!(
                 snapshot.layer,
                 control::LayerObservation::Normal
@@ -2921,7 +3035,7 @@ fn visibility_completion(
 }
 
 fn visibility_cutoff(operation: &control::ActiveOperation) -> Instant {
-    if operation.request.command == control::Command::BringTop || recover_top(operation) {
+    if operation.command == control::Command::BringTop || recover_top(operation) {
         operation
             .bring_top
             .visibility_cutoff
@@ -3780,20 +3894,81 @@ fn service_bring_top_with(
     )
 }
 
+fn qualify_only_read(
+    op: &mut control::ActiveOperation,
+    atoms: LayerAtoms,
+    snapshot: &x11::visibility::VisibilitySnapshot,
+    count: u32,
+) -> Result<ObservedLayer, RemoteLayerIssue> {
+    use control::{Visibility, VisibilityBaseline};
+    let observation = here_observation(snapshot);
+    op.detail.layer = observation.layer;
+    op.detail.visibility = observation.visibility;
+    op.detail.workspace = snapshot.evidence.workspace;
+    let (desktop, current_desktop) = observation
+        .membership
+        .ok_or(RemoteLayerIssue::Unverifiable)?;
+    if desktop >= count || current_desktop >= count || *op.layer_count.get_or_insert(count) != count
+    {
+        return Err(RemoteLayerIssue::WorkspaceChanged);
+    }
+    if op.show.baseline.is_none() {
+        op.show.baseline = Some(VisibilityBaseline {
+            desktop,
+            current_desktop,
+            layer: observation.layer,
+        });
+        op.bring_top.minimized_at_start = observation.visibility == Visibility::Minimized;
+    }
+    atoms.qualify_only(
+        snapshot,
+        op.show.baseline.unwrap(),
+        op.bring_top.minimized_at_start,
+    )
+}
+
+fn service_layer_only(
+    op: &mut control::ActiveOperation,
+    host: &mut impl BringTopHost,
+) -> Result<Option<control::OperationResult>, HostError> {
+    use control::{Reason, Stage};
+    op.bring_top.layer_observe = false;
+    let (outcome, issue) = host.service_above(op)?;
+    if outcome == LayerOutcome::Waiting {
+        return Ok(None);
+    }
+    host.abort_above();
+    let reason = issue.map(remote_layer_reason).unwrap_or(match outcome {
+        LayerOutcome::Confirmed | LayerOutcome::AlreadyMatches
+            if Some(op.detail.layer) == op.command.layer() && op.show.baseline.is_some() =>
+        {
+            Reason::None
+        }
+        LayerOutcome::TimedOut(_) => Reason::ConfirmationTimeout,
+        LayerOutcome::Unsupported => Reason::Unsupported,
+        LayerOutcome::Interrupted(_) => Reason::LayerChanged,
+        _ => Reason::Unverifiable,
+    });
+    Ok(Some(if reason == Reason::None {
+        op.detail.reason = reason;
+        op.layer_success()
+            .map_err(|_| "Contradictory layer result")?
+    } else {
+        op.layer_failure(reason, Stage::Layer)
+    }))
+}
+
 fn service_remote_with(
     operation: &mut control::ActiveOperation,
     host: &mut impl BringTopHost,
 ) -> Result<Option<control::OperationResult>, HostError> {
-    if operation.request.command == control::Command::BringHere {
-        return Err("Bring Here requires the dedicated Here owner service".into());
-    }
-    if operation.request.command == control::Command::Recover {
-        return Err("Recover requires the dedicated placement owner service".into());
-    }
-    if operation.request.command == control::Command::BringTop {
-        service_bring_top_with(operation, host)
-    } else {
-        service_visibility_with(operation, host)
+    use control::Command::*;
+    match operation.command {
+        BringHere => Err("Bring Here requires the dedicated Here owner service".into()),
+        Send | Recover => Err("Recover requires the dedicated placement owner service".into()),
+        BringTop => service_bring_top_with(operation, host),
+        Show | Hide => service_visibility_with(operation, host),
+        LayerNormal | LayerAbove | LayerBelow => service_layer_only(operation, host),
     }
 }
 
@@ -3819,7 +3994,18 @@ fn service_remote_layer_with(
     if layers.pending().is_none() && operation.bring_top.layer_attempted {
         return Ok((LayerOutcome::Interrupted(layer::Phase::AwaitFinal), None));
     }
-    let request = layers.pending().is_none().then_some(Layer::Above);
+    let target = match operation.command {
+        control::Command::LayerNormal => Layer::Normal,
+        control::Command::LayerBelow => Layer::Below,
+        control::Command::LayerAbove | control::Command::BringTop | control::Command::Recover => {
+            Layer::Above
+        }
+        control::Command::Send
+        | control::Command::BringHere
+        | control::Command::Hide
+        | control::Command::Show => return Err("No layer authority".into()),
+    };
+    let request = layers.pending().is_none().then_some(target);
     let operation = std::cell::RefCell::new(operation);
     let result = service_qualified_layer_with(
         layers,
@@ -3876,6 +4062,9 @@ trait BringHereHost {
     fn now(&self) -> Instant;
     fn owned(&mut self) -> Result<bool, HostError>;
     fn live(&self) -> bool;
+    fn selected_evidence(&mut self, destination: u32) -> Result<HereEvidence, HostError> {
+        self.evidence(destination)
+    }
     fn evidence(&mut self, destination: u32) -> Result<HereEvidence, HostError>;
     fn placement_busy(&self) -> bool;
     fn input_active(&self) -> bool;
@@ -3957,7 +4146,7 @@ fn step_recover_with(
     operation: &mut control::ActiveOperation,
     host: &mut impl RecoverHost,
 ) -> Result<Option<control::OperationResult>, HostError> {
-    if operation.request.command != control::Command::Recover {
+    if operation.command != control::Command::Recover {
         return Err("Internal Recover requires its original request identity".into());
     }
     if operation.recover_phase == control::RecoverPhase::Here {
@@ -4026,6 +4215,9 @@ fn standalone_here_result(
                 .here_result(operation.detail, control::Confirmation::default())
                 .expect("Incomplete Here clears current claims and retains genuine history")
         }
+        HereCompletion::Busy if operation.command == control::Command::Send => {
+            control::OperationResult::send_busy()
+        }
         HereCompletion::Busy => control::OperationResult::placement(
             control::Command::BringHere,
             control::Status::Busy,
@@ -4041,9 +4233,22 @@ fn read_here(
     operation: &mut control::ActiveOperation,
     host: &mut impl BringHereHost,
 ) -> Result<(HereEvidence, control::HereDecision), HostError> {
-    let evidence = host.evidence(operation.placement.destination_desktop)?;
+    let evidence = if operation.command == control::Command::Send {
+        let evidence = host.selected_evidence(operation.placement.destination_desktop)?;
+        if !host.owned()? || !host.live() {
+            let reason = if host.live() {
+                control::Reason::OwnershipLost
+            } else {
+                control::Reason::BodyDestroyed
+            };
+            return Ok((evidence, operation.placement.invalidate_here(reason)));
+        }
+        evidence
+    } else {
+        host.evidence(operation.placement.destination_desktop)?
+    };
     let layout = destination_evidence(&evidence);
-    let decision = if operation.request.command == control::Command::Recover {
+    let decision = if operation.command == control::Command::Recover {
         let stage = operation.stage;
         let decision = operation.observe_recover_here(layout, evidence.observation);
         if stage == control::Stage::Geometry {
@@ -4067,7 +4272,10 @@ fn guard_recover_here(
     expected: control::HereDecision,
     geometry: Option<geometry::Rect>,
 ) -> Result<Option<control::Reason>, HostError> {
-    if operation.request.command != control::Command::Recover {
+    if !matches!(
+        operation.command,
+        control::Command::Recover | control::Command::Send
+    ) {
         return Ok(None);
     }
     let (_, decision) = read_here(operation, host)?;
@@ -4112,10 +4320,17 @@ fn complete_here(
 ) -> HereCompletion {
     use control::{ConfirmedVisibility, GeometryProof, LayerObservation, Visibility};
     let minimized = evidence.observation.visibility == Visibility::Minimized;
-    let above = !minimized && evidence.observation.layer == LayerObservation::Above;
+    let remote = operation.placement.remote_target();
+    let above = operation.command != control::Command::Send
+        && !minimized
+        && evidence.observation.layer == LayerObservation::Above;
     operation.detail = control::Detail {
         visibility: evidence.observation.visibility,
-        workspace: control::Workspace::Current,
+        workspace: if remote {
+            control::Workspace::Other
+        } else {
+            control::Workspace::Current
+        },
         layer: evidence.observation.layer,
         progress: control::Progress {
             host_mutation_dispatched: operation.detail.progress.host_mutation_dispatched,
@@ -4131,6 +4346,8 @@ fn complete_here(
     HereCompletion::Ready(control::Confirmation {
         visibility: Some(if minimized {
             ConfirmedVisibility::Minimized
+        } else if remote {
+            ConfirmedVisibility::NotMinimizedElsewhere
         } else {
             ConfirmedVisibility::NotMinimizedHere
         }),
@@ -4170,7 +4387,10 @@ fn verify_here_visible(
     if !host.owned()? {
         return Ok(stop_here(operation, Reason::OwnershipLost));
     }
-    if operation.request.command == control::Command::Recover {
+    if matches!(
+        operation.command,
+        control::Command::Recover | control::Command::Send
+    ) {
         let (fresh, decision) = read_here(operation, host)?;
         if let HereDecision::Invalid(reason) = decision {
             return Ok(incomplete_here(operation, reason));
@@ -4225,14 +4445,18 @@ fn step_bring_here_with(
     // already enabled input). No mutation authority is renewed by a late read.
     if host.now() >= here_cutoff(operation) {
         if decision == D::Destination {
-            if evidence.observation.visibility == V::Minimized
+            if (evidence.observation.visibility == V::Minimized
+                || operation.placement.remote_target())
                 && host.fence_settled()
                 && operation.placement.defer_here_geometry()
             {
                 if !host.owned()? {
                     return Ok(Some(stop_here(operation, R::OwnershipLost)));
                 }
-                if operation.request.command == control::Command::Recover {
+                if matches!(
+                    operation.command,
+                    control::Command::Recover | control::Command::Send
+                ) {
                     let (fresh, decision) = read_here(operation, host)?;
                     if let D::Invalid(reason) = decision {
                         return Ok(Some(incomplete_here(operation, reason)));
@@ -4332,7 +4556,7 @@ fn step_bring_here_with(
     if decision != D::Destination {
         return Ok(None);
     }
-    if operation.placement.baseline.unwrap().minimized {
+    if operation.placement.baseline.unwrap().minimized || operation.placement.remote_target() {
         // No geometry query, correction, map, hidden mutation, or enable here.
         let (fresh, final_decision) = read_here(operation, host)?;
         if let D::Invalid(reason) = final_decision {
@@ -4345,7 +4569,10 @@ fn step_bring_here_with(
             if !host.owned()? {
                 return Ok(Some(stop_here(operation, R::OwnershipLost)));
             }
-            if operation.request.command == control::Command::Recover {
+            if matches!(
+                operation.command,
+                control::Command::Recover | control::Command::Send
+            ) {
                 let (fresh, decision) = read_here(operation, host)?;
                 if let D::Invalid(reason) = decision {
                     return Ok(Some(incomplete_here(operation, reason)));
@@ -4483,8 +4710,14 @@ fn finalize_bring_here_with(
         ),
         Ok(None) => false,
     };
-    let recover = operation.request.command == control::Command::Recover;
-    let ownership_lost = recover
+    let recover = operation.command == control::Command::Recover;
+    if failed
+        && operation.command == control::Command::Send
+        && operation.placement.correction().is_some()
+    {
+        host.restrict_automatic_correction();
+    }
+    let ownership_lost = (recover || operation.command == control::Command::Send)
         && operation.placement.invalidation_reason() == Some(control::Reason::OwnershipLost);
     if failed && recover {
         host.abort_recovery_layer();
@@ -4573,13 +4806,14 @@ fn service_admitted_placement_with(
     host: &mut impl RecoverHost,
     reply: impl FnMut(control::OperationResult) -> Result<(), HostError>,
 ) -> Result<(), HostError> {
-    if active
-        .as_ref()
-        .is_some_and(|op| op.request.command == control::Command::Recover)
-    {
-        service_recover_owner_with(active, host, reply)
-    } else {
-        service_here_owner_with(active, host, reply)
+    use control::Command::*;
+    match active.as_ref().map(|op| op.command) {
+        None => Ok(()),
+        Some(Recover) => service_recover_owner_with(active, host, reply),
+        Some(Send | BringHere) => service_here_owner_with(active, host, reply),
+        Some(Show | Hide | BringTop | LayerAbove | LayerNormal | LayerBelow) => {
+            Err("Not a placement operation".into())
+        }
     }
 }
 
@@ -4612,18 +4846,22 @@ fn fail_here_owner_with(
 ) -> Result<(), HostError> {
     let Some(operation) = active.as_mut().filter(|operation| {
         matches!(
-            operation.request.command,
-            control::Command::BringHere | control::Command::Recover
+            operation.command,
+            control::Command::BringHere | control::Command::Recover | control::Command::Send
         )
     }) else {
         return Err(original);
     };
-    if operation.request.command == control::Command::Recover
-        && original.is::<x11::control::OwnershipLost>()
+    if matches!(
+        operation.command,
+        control::Command::Recover | control::Command::Send
+    ) && original.is::<x11::control::OwnershipLost>()
     {
-        host.abort_recovery_layer();
+        if operation.command == control::Command::Recover {
+            host.abort_recovery_layer();
+        }
         let result = operation
-            .recover_shutdown(control::Reason::OwnershipLost)
+            .here_shutdown(control::Reason::OwnershipLost)
             .unwrap();
         // Proven transport loss is the same ordinary lifecycle outcome as the
         // scheduler's mismatch. Reuse terminal clearing, without native cleanup
@@ -4650,8 +4888,10 @@ fn complete_here_owner_with(
             // ordinary local services must not resume against a replacement.
             let primary: Option<HostError> =
                 (result.detail().reason == control::Reason::OwnershipLost).then(|| {
-                    if operation.request.command == control::Command::Recover {
+                    if operation.command == control::Command::Recover {
                         "Control selection ownership lost during Recover".into()
+                    } else if operation.command == control::Command::Send {
+                        "Control selection ownership lost during Send".into()
                     } else {
                         "Control selection ownership lost during Bring Here".into()
                     }
@@ -4679,7 +4919,7 @@ fn fatal_placement_result(operation: &mut control::ActiveOperation) -> control::
     let shutdown = operation
         .here_shutdown(control::Reason::X11Failure)
         .unwrap();
-    if operation.request.command != control::Command::Recover {
+    if operation.command != control::Command::Recover {
         return shutdown;
     }
     let mut detail = shutdown.detail();
@@ -4723,7 +4963,10 @@ impl<C: Connection> BringHereHost for NativeHere<'_, '_, C> {
         self.visibility.runtime.body != BodyAvailability::Destroyed
     }
     fn evidence(&mut self, destination: u32) -> Result<HereEvidence, HostError> {
-        self.visibility.here_observe(destination)
+        self.visibility.here_observe(destination, false)
+    }
+    fn selected_evidence(&mut self, destination: u32) -> Result<HereEvidence, HostError> {
+        self.visibility.here_observe(destination, true)
     }
     fn placement_busy(&self) -> bool {
         self.visibility.runtime.correction.is_some()
@@ -4870,8 +5113,12 @@ fn here_evidence_with(
 }
 
 impl<C: Connection> NativeVisibility<'_, C> {
-    fn here_observe(&mut self, frozen_destination: u32) -> Result<HereEvidence, HostError> {
-        use x11::monitors::destination::query_destination_layout_preserving_native;
+    fn here_observe(
+        &mut self,
+        frozen_destination: u32,
+        explicit: bool,
+    ) -> Result<HereEvidence, HostError> {
+        use x11::monitors::destination::query_target_layout;
         let (conn, root, atoms, selected) = (
             self.conn,
             self.root,
@@ -4881,13 +5128,14 @@ impl<C: Connection> NativeVisibility<'_, C> {
         let body_size = self.runtime.committed_size()?;
         here_evidence_with(
             || {
-                let layout = query_destination_layout_preserving_native(
+                let layout = query_target_layout(
                     conn,
                     root,
                     atoms,
                     selected,
                     frozen_destination,
                     body_size,
+                    explicit,
                 )?;
                 Ok(layout.and_then(here_destination_identity))
             },
@@ -5000,6 +5248,11 @@ mod here_adapter_tests;
 
 impl<C: Connection> VisibilityHost for NativeVisibility<'_, C> {
     fn restoration_allowed(&mut self) -> Result<bool, HostError> {
+        if self.recover_owner.is_some() && !self.recover_owned()? {
+            return Err(Box::new(x11::control::OwnershipLost(
+                "Lost selection during safety restoration",
+            )));
+        }
         if self.runtime.display.blocked() {
             return Ok(false);
         }
@@ -5185,7 +5438,7 @@ impl<C: Connection> VisibilityHost for NativeVisibility<'_, C> {
         Ok(self.conn.get_selection_owner(selection)?.reply()?.owner == control_xid)
     }
     fn recover_evidence(&mut self, destination: u32) -> Result<HereEvidence, HostError> {
-        self.here_observe(destination)
+        self.here_observe(destination, false)
     }
     fn recover_geometry(
         &mut self,
@@ -5242,6 +5495,42 @@ fn recover_layer_dispatch_eligible(
     Ok(true)
 }
 
+impl<C: Connection> NativeVisibility<'_, C> {
+    fn read_only_layer(
+        &mut self,
+        op: &mut control::ActiveOperation,
+    ) -> Result<Result<ObservedLayer, RemoteLayerIssue>, HostError> {
+        use x11::monitors::destination::CallerDesktop;
+        if !self.observe_admission()? {
+            return Ok(Err(RemoteLayerIssue::Unverifiable));
+        }
+        let before = CallerDesktop::owner_read(self.conn, self.root, self.layout_atoms)?;
+        let snapshot = self.observe()?;
+        let after = CallerDesktop::owner_read(self.conn, self.root, self.layout_atoms)?;
+        if !self.recover_owned()? {
+            return Err(Box::new(x11::control::OwnershipLost(
+                "Lost selection during layer request",
+            )));
+        }
+        let Ok(context) = before else {
+            return Ok(Err(RemoteLayerIssue::Unverifiable));
+        };
+        if after != Ok(context)
+            || !here_observation(&snapshot)
+                .membership
+                .is_some_and(|(_, c)| c == context.frozen_destination())
+        {
+            return Ok(Err(RemoteLayerIssue::WorkspaceChanged));
+        }
+        Ok(qualify_only_read(
+            op,
+            self.layer_atoms(),
+            &snapshot,
+            context.count(),
+        ))
+    }
+}
+
 impl<C: Connection> BringTopHost for NativeVisibility<'_, C> {
     fn qualify_layer(
         &self,
@@ -5255,10 +5544,7 @@ impl<C: Connection> BringTopHost for NativeVisibility<'_, C> {
         operation: &mut control::ActiveOperation,
     ) -> Result<(LayerOutcome, Option<RemoteLayerIssue>), HostError> {
         let atoms = self.layer_atoms();
-        let baseline = operation
-            .show
-            .baseline
-            .expect("visibility readiness establishes baseline");
+        let baseline = operation.show.baseline;
         let mut layers = std::mem::take(&mut self.runtime.layers);
         let host = std::cell::RefCell::new(&mut *self);
         let result = service_remote_layer_with(
@@ -5266,6 +5552,10 @@ impl<C: Connection> BringTopHost for NativeVisibility<'_, C> {
             operation,
             |operation| {
                 let mut h = host.borrow_mut();
+                if operation.command.layer().is_some() {
+                    return h.read_only_layer(operation);
+                }
+                let baseline = baseline.expect("visibility readiness establishes baseline");
                 if recover_top(operation) {
                     let (evidence, decision) = read_recover_top(operation, &mut **h)?;
                     return Ok(match decision {
@@ -5287,6 +5577,15 @@ impl<C: Connection> BringTopHost for NativeVisibility<'_, C> {
                 if recover_top(operation) && !recover_layer_dispatch_eligible(operation, &mut **h)?
                 {
                     return Ok(false);
+                }
+                if operation.command.layer().is_some() {
+                    let prior = operation.detail.layer;
+                    if h.read_only_layer(operation)?.is_err()
+                        || prior != operation.detail.layer
+                        || Instant::now() >= operation.deadline
+                    {
+                        return Ok(false);
+                    }
                 }
                 atoms.send_marked(h.conn, h.root, h.window.window, mutation, dispatched)?;
                 Ok(true)
@@ -5346,8 +5645,10 @@ fn here_evidence_event(
 }
 
 fn remote_owns_placement(operation: &control::ActiveOperation) -> bool {
-    operation.request.command == control::Command::BringHere
-        || (operation.request.command == control::Command::Recover && !remote_owns_layer(operation))
+    matches!(
+        operation.command,
+        control::Command::BringHere | control::Command::Send
+    ) || (operation.command == control::Command::Recover && !remote_owns_layer(operation))
 }
 
 /// Consume before every legacy map/layout/geometry consumer. Notification
@@ -5390,7 +5691,7 @@ fn remote_operation_deadline(operation: &control::ActiveOperation) -> Instant {
             });
     }
     let cutoff = visibility_cutoff(operation);
-    if operation.request.command == control::Command::Hide {
+    if operation.command == control::Command::Hide {
         return cutoff;
     }
     operation
@@ -5400,7 +5701,9 @@ fn remote_operation_deadline(operation: &control::ActiveOperation) -> Instant {
 }
 
 fn remote_owns_layer(operation: &control::ActiveOperation) -> bool {
-    (operation.request.command == control::Command::BringTop || recover_top(operation))
+    (operation.command.layer().is_some()
+        || operation.command == control::Command::BringTop
+        || recover_top(operation))
         && operation.stage == control::Stage::Layer
 }
 
@@ -5419,14 +5722,19 @@ fn local_layer_service_allowed(operation: Option<&control::ActiveOperation>) -> 
 }
 
 fn remote_service_due(operation: &control::ActiveOperation, now: Instant) -> bool {
-    let observe = match operation.request.command {
+    let observe = match operation.command {
         control::Command::Show => operation.show.observe,
         control::Command::Hide => operation.hide.observe,
         control::Command::BringTop if remote_owns_layer(operation) => {
             operation.bring_top.layer_observe
         }
         control::Command::BringTop => operation.show.observe,
-        control::Command::BringHere => operation.placement.observation_due(),
+        control::Command::LayerAbove
+        | control::Command::LayerNormal
+        | control::Command::LayerBelow => operation.bring_top.layer_observe,
+        control::Command::Send | control::Command::BringHere => {
+            operation.placement.observation_due()
+        }
         control::Command::Recover if !recover_top(operation) => {
             operation.placement.observation_due()
         }
@@ -5439,7 +5747,7 @@ fn remote_service_due(operation: &control::ActiveOperation, now: Instant) -> boo
 }
 
 fn mark_remote_observation(operation: &mut control::ActiveOperation, layout_interrupted: bool) {
-    match operation.request.command {
+    match operation.command {
         control::Command::Show | control::Command::BringTop => {
             operation.show.observe = true;
             operation.show.layout_interrupted |= layout_interrupted;
@@ -5451,7 +5759,12 @@ fn mark_remote_observation(operation: &mut control::ActiveOperation, layout_inte
             operation.hide.observe = true;
             operation.hide.layout_interrupted |= layout_interrupted;
         }
-        control::Command::BringHere => operation.placement.request_here_observation(),
+        control::Command::LayerAbove
+        | control::Command::LayerNormal
+        | control::Command::LayerBelow => operation.bring_top.layer_observe = true,
+        control::Command::Send | control::Command::BringHere => {
+            operation.placement.request_here_observation()
+        }
         control::Command::Recover => {
             // Notifications invalidate readiness, never the immutable identity,
             // history, correction allowance or phase deadlines. Fresh strict
@@ -5495,7 +5808,8 @@ fn route_owner_request<C: Connection>(
         owner,
         host,
         |owner, host| {
-            let mut busy = host.runtime.layers.pending().is_some();
+            let mut busy =
+                host.runtime.startup.is_some() || host.runtime.layers.pending().is_some();
             if let Event::ClientMessage(message) = event {
                 if host.runtime.direct.is_some()
                     && owner.is_request(message)
@@ -5576,8 +5890,11 @@ fn interrupted_control(
     } else {
         Reason::Unverifiable
     };
-    match op.request.command {
-        Command::BringHere => {
+    match op.command {
+        Command::LayerAbove | Command::LayerNormal | Command::LayerBelow => {
+            op.layer_failure(reason, control::Stage::Layer)
+        }
+        Command::Send | Command::BringHere => {
             let end = incomplete_here(op, reason);
             standalone_here_result(op, end)
         }
@@ -5590,14 +5907,301 @@ fn interrupted_control(
     }
 }
 
+impl ProbeRuntime {
+    fn local_operation(
+        &mut self,
+        owner: &mut ControlWindow,
+        origin: control::Origin,
+        command: control::Command,
+    ) -> Result<(), HostError> {
+        if self.startup.is_some()
+            || self.layers.pending().is_some()
+            || owner.active().is_some()
+            || owner.is_starting()
+            || self.display.busy(command)
+        {
+            eprintln!("[CONTROL] {origin:?} {command} Busy");
+            return Ok(());
+        }
+        self.interrupt_frame_eligibility(Instant::now())?;
+        self.ground_evaluation_needed();
+        let mut op = control::ActiveOperation::begin(
+            origin,
+            command,
+            control::NO_DESTINATION,
+            Instant::now(),
+        );
+        op.start();
+        if !owner.internal(op) {
+            eprintln!("[CONTROL] {origin:?} {command} Busy")
+        }
+        Ok(())
+    }
+    fn daily_menu(
+        &mut self,
+        owner: &mut ControlWindow,
+        window: &mut ManagedProbeWindow,
+        outcome: MenuOutcome,
+    ) -> Result<bool, HostError> {
+        use control::{Command, Origin};
+        use interaction::MenuItem::*;
+        match outcome {
+            MenuOutcome::SetLayer(layer) if self.body == BodyAvailability::Ready => self
+                .local_operation(
+                    owner,
+                    Origin::Popup,
+                    match layer {
+                        Layer::Normal => Command::LayerNormal,
+                        Layer::Above => Command::LayerAbove,
+                        Layer::Below => Command::LayerBelow,
+                    },
+                )?,
+            MenuOutcome::Semantic(Hide) => {
+                self.local_operation(owner, Origin::Popup, Command::Hide)?
+            }
+            MenuOutcome::Semantic(Character) => {
+                if owner.active().is_some()
+                    || self.layers.pending().is_some()
+                    || self.startup.is_some()
+                {
+                    eprintln!("[CONTROL] Character Busy")
+                } else if let Some(p) = &mut self.preferences {
+                    p.character();
+                    self.save_preferences()?;
+                }
+            }
+            MenuOutcome::Semantic(item @ (Pause | Resume)) => {
+                self.pause_movement(window, item == Pause)?
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+    // Completion is an owner decision even if the caller vanished.
+    fn record_completion(
+        &mut self,
+        op: &control::ActiveOperation,
+        status: control::Status,
+    ) -> Result<(), HostError> {
+        if status == control::Status::Success {
+            if let Some(p) = &mut self.preferences {
+                p.confirmed(
+                    op.origin,
+                    op.command,
+                    op.placement.destination_desktop,
+                    status,
+                );
+                self.save_preferences()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn save_preferences(&mut self) -> Result<(), HostError> {
+        if self
+            .preferences
+            .as_ref()
+            .is_some_and(settings::Preferences::needs_save)
+        {
+            self.save_with(Instant::now(), |r| r.preferences.as_mut().unwrap().save())?;
+        }
+        Ok(())
+    }
+    fn save_with(&mut self, now: Instant, save: impl FnOnce(&mut Self)) -> Result<(), HostError> {
+        self.interrupt_frame_eligibility(now)?;
+        save(self);
+        Ok(())
+    }
+}
+
+impl<C: Connection> NativeVisibility<'_, C> {
+    fn advance_startup(&mut self, owner: &mut ControlWindow) -> Result<(), HostError> {
+        let Some(mut reservation) = self.runtime.startup.take() else {
+            return Ok(());
+        };
+        if self.runtime.display.reconciling()
+            || !self.observe_admission()?
+            || !self.runtime.body_input_ready()
+            || self.placement_busy()
+            || !self.runtime.input_obligations_settled()
+            || Instant::now() >= reservation.deadline
+        {
+            eprintln!("[SETTINGS] Startup reservation expired or unavailable");
+            return Ok(());
+        }
+        let mut context = None;
+        if reservation.layer.is_none() && reservation.workspace.is_some() {
+            let current = x11::monitors::destination::CallerDesktop::owner_read(
+                self.conn,
+                self.root,
+                self.layout_atoms,
+            )?;
+            let snapshot = self.observe()?;
+            if snapshot.candidate.visibility != control::Visibility::NotMinimizedHere {
+                return Ok(());
+            }
+            context = current
+                .ok()
+                .filter(|c| {
+                    here_observation(&snapshot).membership
+                        == Some((c.frozen_destination(), c.frozen_destination()))
+                })
+                .map(|c| (c.frozen_destination(), c.count()));
+        }
+        if let Some(op) = reservation.take_step(Instant::now(), context) {
+            self.runtime.interrupt_frame_eligibility(Instant::now())?;
+            if owner.internal(op) {
+                self.runtime.startup = Some(reservation);
+            }
+        }
+        Ok(())
+    }
+
+    fn terminal_restore(&mut self, owner: &mut ControlWindow) -> Result<(), HostError> {
+        if self.runtime.body == BodyAvailability::Destroyed {
+            return Ok(());
+        }
+        owner.verify_startup_ownership(self.conn)?;
+        self.recover_owner = Some(owner.identity());
+        let restored = restore_deferred_input(self);
+        terminal_layout_result(self.runtime, restored)
+    }
+
+    fn snapshot_position(
+        &mut self,
+        owner: &mut ControlWindow,
+        drag: Option<Point>,
+    ) -> Result<(), HostError> {
+        if self
+            .runtime
+            .preferences
+            .as_ref()
+            .is_none_or(|p| !p.writable)
+            || owner.is_starting()
+            || self.runtime.startup.is_some()
+            || !here_runtime_ready(self.runtime, self.window)
+            || self.runtime.display.reconciling()
+        {
+            return Ok(());
+        }
+        owner.verify_startup_ownership(self.conn)?;
+        let current = x11::monitors::destination::CallerDesktop::owner_read(
+            self.conn,
+            self.root,
+            self.layout_atoms,
+        )?;
+        let Ok(context) = current else { return Ok(()) };
+        let desktop = context.frozen_destination();
+        let evidence = self.here_observe(desktop, false)?;
+        let Ok(layout) = evidence.layout else {
+            return Ok(());
+        };
+        let actual = self
+            .window
+            .query_actual_root_geometry(self.conn, self.root)?;
+        if actual.origin() != self.window.confirmed_origin()
+            || drag.is_some_and(|d| d != actual.origin())
+            || actual.size() != layout.body_size
+            || !layout.valid_origins.contains(actual.origin())
+        {
+            return Ok(());
+        }
+        let local = match x11::monitors::query_control_layout(
+            self.conn,
+            self.root,
+            self.layout_atoms,
+            self.selected_monitor,
+        ) {
+            Ok(l) => l,
+            Err(e) if availability::transient(&e) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let fresh = self.here_observe(desktop, false)?;
+        if fresh.layout != Ok(layout)
+            || layout.desktop_count != context.count()
+            || local.current_desktop != desktop
+            || local.usable_area != layout.usable_area
+            || fresh.observation != evidence.observation
+            || fresh.observation.visibility != control::Visibility::NotMinimizedHere
+            || fresh.observation.membership != Some((desktop, desktop))
+            || !self.observe_admission()?
+        {
+            return Ok(());
+        }
+        owner.verify_startup_ownership(self.conn)?;
+        let position =
+            settings::Position::new(&local, context.count(), actual.origin(), actual.width);
+        self.runtime
+            .preferences
+            .as_mut()
+            .unwrap()
+            .position(position);
+        self.runtime.save_preferences()
+    }
+}
+
+fn terminal_layout_result(
+    runtime: &mut ProbeRuntime,
+    result: Result<(), HostError>,
+) -> Result<(), HostError> {
+    match result {
+        Err(e) if runtime.direct.is_some() && availability::transient(&e) => {
+            runtime.display.layout = true;
+            eprintln!("[CONTROL] Deferring local restoration: {e}");
+            Ok(())
+        }
+        other => other,
+    }
+}
+
 fn service_owner_operation<C: Connection>(
     owner: &mut ControlWindow,
     host: &mut NativeVisibility<'_, C>,
 ) -> Result<(), HostError> {
+    // A completed first step may leave the second ready immediately.
+    // Bound same-turn progression to the two reserved operations.
+    for _ in 0..2 {
+        if owner.active().is_none() {
+            host.advance_startup(owner)?;
+        }
+        let Some(op) = owner.active().copied() else {
+            return Ok(());
+        };
+        let mut terminal = None;
+        let outcome = progress_owner_operation(owner, host, &mut terminal);
+        let Some(result) = terminal else {
+            return outcome;
+        };
+        let status = result.status();
+        let saved = host.runtime.record_completion(&op, status);
+        // An earlier native error always wins, including over a timing fault.
+        outcome.and(saved)?;
+        if (op.command == control::Command::Send
+            && matches!(status, control::Status::Failed | control::Status::Partial))
+            || (op.command.layer().is_some() && host.fenced())
+        {
+            host.terminal_restore(owner)?;
+        }
+        if op.origin != control::Origin::Startup {
+            return Ok(());
+        }
+        if op.command == control::Command::Send {
+            host.runtime.startup = None;
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+fn progress_owner_operation<C: Connection>(
+    owner: &mut ControlWindow,
+    host: &mut NativeVisibility<'_, C>,
+    terminal: &mut Option<control::OperationResult>,
+) -> Result<(), HostError> {
     let Some(operation) = owner.active_mut() else {
         return Ok(());
     };
-    let interrupted = host.runtime.display.busy(operation.request.command);
+    let interrupted = host.runtime.display.busy(operation.command);
     if !interrupted
         && !remote_service_due(operation, host.now())
         && !host
@@ -5609,6 +6213,10 @@ fn service_owner_operation<C: Connection>(
     // Placement borrows the one active slot before the legacy ownership check.
     // Both phases validate ownership through the shared D4.1 failure policy.
     if owner.service_here_with(host.conn, |active, selection, control_xid, reply| {
+        let reply = |r| {
+            *terminal = Some(r);
+            reply(r)
+        };
         let mut here = NativeHere {
             visibility: host,
             selection,
@@ -5634,7 +6242,13 @@ fn service_owner_operation<C: Connection>(
     })? {
         return Ok(());
     }
-    owner.verify_active_ownership(host.conn)?; // unchanged legacy check
+    if owner
+        .active()
+        .is_some_and(|op| op.command.layer().is_some())
+    {
+        host.recover_owner = Some(owner.identity());
+    }
+    owner.verify_active_ownership(host.conn)?;
     let operation = owner
         .active_mut()
         .expect("active remote operation checked above");
@@ -5643,11 +6257,15 @@ fn service_owner_operation<C: Connection>(
             host.abort_above();
         }
         let result = interrupted_control(operation, host.now());
+        *terminal = Some(result);
         return owner.complete(host.conn, result);
     }
     let outcome = service_remote_with(operation, host);
     match outcome {
-        Ok(Some(result)) => owner.complete(host.conn, result),
+        Ok(Some(result)) => {
+            *terminal = Some(result);
+            owner.complete(host.conn, result)
+        }
         Ok(None) => Ok(()),
         Err(error) => {
             let reason = if operation.detail.reason == control::Reason::ReleaseFailed
@@ -5657,9 +6275,24 @@ fn service_owner_operation<C: Connection>(
             } else {
                 operation.detail.reason
             };
-            let result = match operation.request.command {
-                control::Command::BringHere | control::Command::Recover => {
+            let result = match operation.command {
+                control::Command::BringHere
+                | control::Command::Recover
+                | control::Command::Send => {
                     unreachable!("Placement uses the shared owner finalizer")
+                }
+                control::Command::LayerAbove
+                | control::Command::LayerNormal
+                | control::Command::LayerBelow => {
+                    host.abort_above();
+                    operation.layer_failure(
+                        if error.is::<x11::control::OwnershipLost>() {
+                            control::Reason::OwnershipLost
+                        } else {
+                            control::Reason::X11Failure
+                        },
+                        control::Stage::Layer,
+                    )
                 }
                 control::Command::Hide => hide_result(operation, control::Status::Failed, reason),
                 control::Command::Show => {
@@ -5699,6 +6332,19 @@ fn fail_owner_operation<C: Connection>(
     host: &mut NativeVisibility<'_, C>,
     original: HostError,
 ) -> HostError {
+    if let Some(op) = owner.active().filter(|op| op.command.layer().is_some()) {
+        let reason = if original.is::<x11::control::OwnershipLost>() {
+            control::Reason::OwnershipLost
+        } else {
+            control::Reason::X11Failure
+        };
+        let result = op.layer_failure(reason, control::Stage::Shutdown);
+        host.abort_above();
+        if let Err(e) = owner.complete(host.conn, result) {
+            eprintln!("[CONTROL] Fatal completion: {e}")
+        }
+        return original;
+    }
     let mut original = Some(original);
     match owner.service_here_with(host.conn, |active, selection, control_xid, reply| {
         let mut here = NativeHere {
@@ -6175,6 +6821,21 @@ fn run_probe(
         })?;
         let mut batch = batch.into_iter().peekable();
         while let Some((event, sequence)) = batch.next() {
+            if let Some(point) = runtime.drag_save.take() {
+                NativeVisibility {
+                    recover_owner: None,
+                    conn,
+                    root,
+                    atoms: &visibility_atoms,
+                    layout_atoms: atoms,
+                    selected_monitor,
+                    window,
+                    runtime,
+                    bounds: &mut bounds,
+                    area: &mut usable_area,
+                }
+                .snapshot_position(owner, Some(point))?;
+            }
             if direct.is_some() {
                 // Coalesce contiguous notifications without crossing a
                 // lifecycle/input event or losing a transient activation.
@@ -6301,7 +6962,7 @@ fn run_probe(
                 }
                 if owner
                     .active()
-                    .is_some_and(|op| op.request.command == control::Command::Recover)
+                    .is_some_and(|op| op.command == control::Command::Recover)
                 {
                     service_owner_operation(
                         owner,
@@ -6575,12 +7236,16 @@ fn run_probe(
                         runtime.sync_safety(previous);
                         if let HostAction::CloseMenu { time, outcome } = action {
                             let body = window.window;
+                            let daily = runtime.preferences.is_some();
                             if runtime.complete_menu_with(
                                 window,
                                 outcome,
                                 |pointer| pointer.release_if_held(conn, time).map(|_| ()),
                                 |popup| popup.destroy(conn),
                                 |layers, target| {
+                                    if daily {
+                                        return Ok(());
+                                    }
                                     local_layer_after_menu_with(
                                         owner.active().is_some(),
                                         target,
@@ -6598,6 +7263,9 @@ fn run_probe(
                                 },
                             )? {
                                 return Ok(None);
+                            }
+                            if daily && runtime.daily_menu(owner, window, outcome)? {
+                                continue;
                             }
                             if let MenuOutcome::Semantic(item) = outcome {
                                 let command = match item {
@@ -6865,6 +7533,21 @@ fn run_probe(
             }
         }
 
+        if let Some(point) = runtime.drag_save.take() {
+            NativeVisibility {
+                recover_owner: None,
+                conn,
+                root,
+                atoms: &visibility_atoms,
+                layout_atoms: atoms,
+                selected_monitor,
+                window,
+                runtime,
+                bounds: &mut bounds,
+                area: &mut usable_area,
+            }
+            .snapshot_position(owner, Some(point))?;
+        }
         // Notifications in this batch can make visibility work actionable without leaving
         // another event to wake the socket. Settle that work before any wait.
         service_owner_operation(
@@ -7053,7 +7736,7 @@ fn run_probe(
             }
             if runtime.display.absent() || runtime.display.reconciling() {
                 if !owner.is_starting() {
-                    runtime.service_developer_input(window, bounds, true)?;
+                    runtime.developer_turn(window, bounds, true, Some(owner))?;
                 }
                 if !runtime.display.absent() && display_can_service {
                     runtime.display.budget.run(Instant::now(), true);
@@ -7083,7 +7766,10 @@ fn run_probe(
                 }
             } else if runtime.direct.as_ref().unwrap().retiring() {
                 if !owner.is_starting() {
-                    runtime.service_developer_input(window, bounds, owner_busy)?;
+                    runtime.developer_turn(window, bounds, owner_busy, Some(owner))?;
+                    if !owner_busy && owner.active().is_some() {
+                        continue;
+                    }
                 }
                 if display_can_service
                     && runtime.body_input_ready()
@@ -7130,6 +7816,10 @@ fn run_probe(
                         && direct_startup_deadline.is_none_or(|deadline| now < deadline)
                     {
                         owner.publish_ready(conn)?;
+                        runtime.startup = runtime
+                            .preferences
+                            .as_ref()
+                            .and_then(|p| Startup::new(p, Instant::now()));
                         runtime.ground_evaluation_needed();
                         direct_startup_deadline = None;
                         println!("[DIRECT] Startup Ready published at {now:?}");
@@ -7180,7 +7870,10 @@ fn run_probe(
                         .and_then(movement::GroundMovement::deadline);
                 }
                 if !owner.is_starting() {
-                    runtime.service_developer_input(window, bounds, owner_busy)?;
+                    runtime.developer_turn(window, bounds, owner_busy, Some(owner))?;
+                    if !owner_busy && owner.active().is_some() {
+                        continue;
+                    }
                 }
                 if movement_ready && movement_deadline.is_none() {
                     if let Some(intent) = &mut runtime.intent {
@@ -7308,6 +8001,30 @@ fn run_probe(
             x11::events::wait_x11(conn, timeout)?;
         }
     })();
+    if matches!(outcome, Ok(None | Some(ProbeTermination::WmClose)))
+        && runtime.preferences.is_some()
+        && owner.active().is_none()
+        && runtime.startup.is_none()
+        && runtime.body != BodyAvailability::Destroyed
+    {
+        if let Err(e) = (NativeVisibility {
+            recover_owner: None,
+            conn,
+            root,
+            atoms: &visibility_atoms,
+            layout_atoms: atoms,
+            selected_monitor,
+            window,
+            runtime,
+            bounds: &mut bounds,
+            area: &mut usable_area,
+        })
+        .snapshot_position(owner, None)
+        {
+            outcome = Err(e);
+        }
+    }
+    runtime.startup = None;
     #[cfg(feature = "managed-supervisor-fixture")]
     if let Some(managed) = &mut runtime.managed {
         let closing = managed.begin_shutdown(Instant::now());
@@ -7330,7 +8047,7 @@ fn run_probe(
     if outcome.is_ok()
         && owner
             .active()
-            .is_some_and(|op| op.request.command == control::Command::Recover)
+            .is_some_and(|op| op.command == control::Command::Recover)
     {
         outcome = owner
             .closing(conn)
@@ -7402,7 +8119,11 @@ fn probe_duration_deadline(
 }
 
 fn probe_deadline(runtime: &ProbeRuntime, duration: Option<Instant>) -> Option<Instant> {
-    frame_host_state!(runtime).deadline(duration)
+    frame_host_state!(runtime)
+        .deadline(duration)
+        .into_iter()
+        .chain(runtime.startup.map(|s| s.deadline))
+        .min()
 }
 
 #[cfg(feature = "managed-supervisor-fixture")]

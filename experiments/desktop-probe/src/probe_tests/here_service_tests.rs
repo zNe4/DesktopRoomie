@@ -248,7 +248,7 @@ impl BringHereHost for Fake {
         deadline: Instant,
         dispatched: &mut bool,
     ) -> Result<bool, HostError> {
-        assert_eq!(target, 2);
+        assert_eq!(target, self.layout.as_ref().unwrap().destination_desktop);
         assert!(self.fence_settled());
         if self.now >= deadline {
             return Ok(false);
@@ -2777,7 +2777,7 @@ pub(crate) mod recover_tests {
         h.here.window.window = 88;
         let original = *active.as_ref().unwrap();
         h.here.now = original.deadline - Command::Recover.owner_budget();
-        assert_eq!(original.request.command, Command::Recover);
+        assert_eq!(original.command, Command::Recover);
         assert_eq!(original.placement.destination_desktop, 2);
         assert_eq!(original.stage, Stage::Placement);
         match fault {
@@ -2797,7 +2797,10 @@ pub(crate) mod recover_tests {
                 assert!(h.here.count("correct") <= 1);
                 return Ok(());
             };
-            assert_eq!(op.request, original.request);
+            assert_eq!(
+                op.origin.request().unwrap(),
+                original.origin.request().unwrap()
+            );
             assert_eq!(op.deadline, original.deadline);
             let history = op.placement.proof.history;
             let fail_now = match fault {
@@ -3400,7 +3403,10 @@ pub(crate) mod recover_tests {
             );
             assert_eq!(h.here.count("desktop"), 0);
             if let Some(active) = owner.active() {
-                assert_eq!(active.request, admitted.request);
+                assert_eq!(
+                    active.origin.request().unwrap(),
+                    admitted.origin.request().unwrap()
+                );
                 assert_eq!(active.deadline, admitted.deadline);
                 assert_eq!(active.placement.destination_desktop, 2);
                 assert!(remote_owns_layer(active));
@@ -3664,15 +3670,22 @@ pub(crate) mod recover_tests {
             assert!(h.here.runtime.input_fence.blocked);
         }
         let reply = assert_terminal(owner, h, Reason::X11Failure);
-        assert_eq!(reply.request_id, operation.request.request_id);
+        assert_eq!(
+            reply.request_id,
+            operation.origin.request().unwrap().request_id
+        );
         assert_eq!(reply.control_xid, owner.descriptor().control_xid);
         assert!(control::ReplyCorrelation {
             control_xid: owner.descriptor().control_xid,
-            epoch: operation.request.epoch,
-            request_id: operation.request.request_id,
-            reply_xid: operation.request.reply_xid,
+            epoch: operation.origin.request().unwrap().epoch,
+            request_id: operation.origin.request().unwrap().request_id,
+            reply_xid: operation.origin.request().unwrap().reply_xid,
         }
-        .matches(owner.descriptor(), operation.request.reply_xid, reply));
+        .matches(
+            owner.descriptor(),
+            operation.origin.request().unwrap().reply_xid,
+            reply
+        ));
         assert_eq!(reply.detail.stage, Stage::Shutdown);
         assert_eq!(
             reply.detail.progress,
@@ -4240,9 +4253,12 @@ pub(crate) mod recover_tests {
             assert_eq!(consumed, remote_consumes_visibility_event(&before, &e, 88));
             assert!(remote_service_due(
                 after,
-                before.deadline - before.request.command.owner_budget()
+                before.deadline - before.command.owner_budget()
             ));
-            assert_eq!(after.request, before.request);
+            assert_eq!(
+                after.origin.request().unwrap(),
+                before.origin.request().unwrap()
+            );
             assert_eq!(after.stage, before.stage);
             assert_eq!(after.deadline, before.deadline);
             assert_eq!(after.recover_phase, before.recover_phase);
@@ -4287,8 +4303,8 @@ pub(crate) mod recover_tests {
         let id = owner.original_id() + 1;
         owner.request_placement(command, id, 2, false);
         let op = *owner.active().unwrap();
-        assert_eq!(op.request.command, command);
-        assert_eq!(op.request.request_id, id);
+        assert_eq!(op.command, command);
+        assert_eq!(op.origin.request().unwrap().request_id, id);
         assert_eq!(op.deadline, h.here.now + command.owner_budget());
         assert_eq!(op.placement.destination_desktop, 2);
         assert_eq!(op.placement.baseline, None);
@@ -4341,7 +4357,10 @@ pub(crate) mod recover_tests {
             }
             assert!(owner.active().is_none());
             let predecessor = owner.replies()[0]; // a recorded attempt in case 3
-            assert_eq!(predecessor.request_id, original.request.request_id);
+            assert_eq!(
+                predecessor.request_id,
+                original.origin.request().unwrap().request_id
+            );
             assert_eq!(
                 predecessor.status,
                 if case == 2 {
@@ -4500,7 +4519,10 @@ pub(crate) mod recover_tests {
                 h.here.runtime.layers.observed,
             );
             let successor = fresh_successor(&mut owner, &mut h, Command::Recover);
-            assert_ne!(successor.request.request_id, original.request.request_id);
+            assert_ne!(
+                successor.origin.request().unwrap().request_id,
+                original.origin.request().unwrap().request_id
+            );
             assert!(successor.deadline > original.deadline);
             assert_eq!(successor.recover_phase, RecoverPhase::Here);
             assert_eq!(
@@ -4531,7 +4553,10 @@ pub(crate) mod recover_tests {
             let replies = owner.replies();
             assert_eq!(replies.len(), 3);
             assert_eq!(replies[0..2], [predecessor, busy]);
-            assert_eq!(replies[2].request_id, successor.request.request_id);
+            assert_eq!(
+                replies[2].request_id,
+                successor.origin.request().unwrap().request_id
+            );
             assert_eq!(replies[2].status, Status::Success);
             assert_eq!(
                 replies[2].detail.placement.history,
@@ -4652,7 +4677,10 @@ pub(crate) mod recover_tests {
         let replies = owner.replies();
         assert_eq!(replies.len(), 2);
         assert_eq!(replies[0], predecessor);
-        assert_eq!(replies[1].request_id, successor.request.request_id);
+        assert_eq!(
+            replies[1].request_id,
+            successor.origin.request().unwrap().request_id
+        );
         assert_eq!(replies[1].status, Status::Success);
         assert_eq!(
             h.here.actual.origin(),
@@ -4711,7 +4739,10 @@ pub(crate) mod recover_tests {
             let replies = owner.replies();
             assert_eq!(replies.len(), 2);
             assert_eq!(replies[0], predecessor);
-            assert_eq!(replies[1].request_id, successor.request.request_id);
+            assert_eq!(
+                replies[1].request_id,
+                successor.origin.request().unwrap().request_id
+            );
             assert_eq!(
                 replies[1].detail.placement.history,
                 control::RecoveryHistory::default()
@@ -4859,7 +4890,10 @@ pub(crate) mod recover_tests {
                 assert_eq!(replies.len(), 2);
                 assert_eq!(replies[0], predecessor);
                 assert_eq!(replies[1].status, Status::Success);
-                assert_eq!(replies[1].request_id, successor.request.request_id);
+                assert_eq!(
+                    replies[1].request_id,
+                    successor.origin.request().unwrap().request_id
+                );
                 assert!(!replies[1].detail.placement.history.restoration_confirmed);
             }
         }
@@ -4936,7 +4970,10 @@ pub(crate) mod recover_tests {
             assert!(owner.active().is_none());
             let replies = owner.replies();
             assert_eq!(replies.len(), 2);
-            assert_eq!(replies[1].request_id, successor.request.request_id);
+            assert_eq!(
+                replies[1].request_id,
+                successor.origin.request().unwrap().request_id
+            );
             assert_eq!(
                 replies[1].status,
                 if invalid_geometry {
@@ -5130,7 +5167,7 @@ pub(crate) mod recover_tests {
             }
         );
         assert_eq!(
-            op.request,
+            op.origin.request().unwrap(),
             control::Request {
                 command: Command::Recover,
                 request_id: 99,
@@ -5646,7 +5683,7 @@ pub(crate) mod recover_tests {
                     h.here.count("map"),
                     usize::from(!["desktop", "zero", "layout", "geometry"].contains(&step))
                 );
-                assert_eq!(op.request.command, Command::Recover);
+                assert_eq!(op.command, Command::Recover);
             }
         }
     }
@@ -5806,4 +5843,224 @@ pub(crate) mod recover_tests {
             }
         }
     }
+}
+
+fn daily_send(h: &mut Fake, target: u32) -> ActiveOperation {
+    h.layout.as_mut().unwrap().destination_desktop = target;
+    let mut op = ActiveOperation::begin(control::Origin::Startup, Command::Send, target, h.now);
+    op.start();
+    op
+}
+
+fn send_wire(r: control::OperationResult) -> u32 {
+    let response = control::TerminalResponse {
+        status: r.status(),
+        detail: r.detail(),
+        control_xid: 11,
+        request_id: 7,
+    };
+    let wire = response.encode_for(Command::Send).unwrap();
+    assert_eq!(
+        control::TerminalResponse::decode_for(Command::Send, &wire),
+        Ok(response)
+    );
+    if !r.detail().placement.history.relocation_confirmed {
+        assert!(!x11::control::CallerOutcome::Terminal(response)
+            .diagnostic(Command::Send)
+            .contains("moved"))
+    }
+    wire[4]
+}
+
+#[test]
+fn daily_send_all_successes_with_noop_or_dispatch_and_correction_only() {
+    for minimized in [true, false] {
+        for remote in [true, false] {
+            for relocate in [true, false] {
+                let mut h = Fake::new(remote != relocate, minimized, L::Below);
+                let target = if remote { 0 } else { 2 };
+                let mut op = daily_send(&mut h, target);
+                if relocate {
+                    assert!(h.run(&mut op).is_none());
+                    h.current.desktop = target;
+                    mark_remote_observation(&mut op, false);
+                }
+                let r = h.run(&mut op).unwrap();
+                assert_eq!(r.status(), Status::Success);
+                let bits = send_wire(r);
+                assert_eq!(bits >> 31, 1);
+                assert_eq!(bits >> 25 & 1, u32::from(relocate));
+                assert_eq!(h.count("desktop"), usize::from(relocate));
+                assert_eq!(r.detail().progress.input_ready, !remote && !minimized);
+                if remote || minimized {
+                    assert!(h.fence_settled());
+                    for action in ["geometry", "shape", "correct"] {
+                        assert_eq!(h.count(action), 0)
+                    }
+                } else if !relocate {
+                    assert_eq!(r.detail().stage, Stage::Placement)
+                }
+            }
+        }
+    }
+    let mut h = Fake::new(false, false, L::Above);
+    let mut op = daily_send(&mut h, 2);
+    h.actual.x = 900;
+    assert!(h.run(&mut op).is_none());
+    mark_remote_observation(&mut op, false);
+    let r = h.run(&mut op).unwrap();
+    assert_eq!(r.status(), Status::Success);
+    assert_eq!(send_wire(r) & ((1 << 19) | (1 << 25)), 1 << 19);
+    assert_eq!((h.count("desktop"), h.count("correct")), (0, 1));
+}
+
+#[test]
+fn daily_send_quit_drift_refusal_loss_and_safety_preserve_history() {
+    for moved in [true, false] {
+        for quit in [true, false] {
+            let mut h = Fake::new(false, false, L::Above);
+            let mut op = daily_send(&mut h, 0);
+            assert!(h.run(&mut op).is_none());
+            if moved {
+                h.current.desktop = 0
+            }
+            h.layout.as_mut().unwrap().current_desktop = 0;
+            mark_remote_observation(&mut op, true);
+            let r = if quit {
+                read_here(&mut op, &mut h).unwrap();
+                op.here_shutdown(Reason::Closing).unwrap()
+            } else {
+                h.run(&mut op).unwrap()
+            };
+            assert_eq!(
+                r.status(),
+                if moved {
+                    Status::Partial
+                } else {
+                    Status::Failed
+                }
+            );
+            if quit {
+                assert_eq!(r.detail().stage, Stage::Shutdown);
+                assert_eq!(r.detail().reason, Reason::Closing)
+            }
+            assert_eq!(send_wire(r) >> 25 & 1, u32::from(moved));
+            assert_eq!(h.count("desktop"), 1);
+            assert!(h.fence_settled());
+        }
+    }
+    for loss in [false, true] {
+        let mut h = Fake::new(false, false, L::Normal);
+        let mut op = daily_send(&mut h, 0);
+        assert!(h.run(&mut op).is_none());
+        h.owned = !loss;
+        if loss {
+            h.current.desktop = 0
+        }
+        h.now = op.deadline;
+        let r = h.run(&mut op).unwrap();
+        assert_eq!(r.status(), Status::Failed);
+        assert_eq!(
+            r.detail().reason,
+            if loss {
+                Reason::OwnershipLost
+            } else {
+                Reason::ConfirmationTimeout
+            }
+        );
+        assert_eq!(send_wire(r) >> 25 & 1, 0);
+    }
+    let mut h = Fake::new(false, false, L::Normal);
+    let mut op = daily_send(&mut h, 0);
+    h.layouts.extend([
+        h.layout.clone(),
+        h.layout.clone(),
+        Err(DestinationError::Changed),
+    ]);
+    let r = h.run(&mut op).unwrap();
+    assert_eq!(r.status(), Status::Failed);
+    assert_eq!(h.count("desktop"), 0);
+    assert!(h.fence_settled());
+    let mut h = Fake::new(false, false, L::Normal);
+    let mut op = daily_send(&mut h, 2);
+    h.actual.x = 900;
+    h.refuse_correction = true;
+    assert!(h.run(&mut op).is_none());
+    h.now += CONFIRMATION_TIMEOUT;
+    assert_eq!(h.run(&mut op).unwrap().status(), Status::Failed);
+    assert!(h.runtime.input_fence.automatic_correction_blocked);
+    assert_eq!(h.count("correct"), 1);
+}
+
+#[test]
+fn daily_send_external_loss_preserves_primary_and_never_reads_replacement() {
+    for moved in [false, true] {
+        let mut h = Fake::new(false, false, L::Normal);
+        let mut op = daily_send(&mut h, 0);
+        assert!(h.run(&mut op).is_none());
+        if moved {
+            h.current.desktop = 0;
+            read_here(&mut op, &mut h).unwrap();
+        }
+        let mut active = Some(op);
+        let mut replies = Vec::new();
+        h.owned = false;
+        h.log.clear();
+        let error = fail_here_owner_with(
+            &mut active,
+            &mut h,
+            |r| {
+                replies.push(r);
+                Err("reply failure".into())
+            },
+            Box::new(x11::control::OwnershipLost("lost during Send")),
+        )
+        .unwrap_err();
+        assert!(error.is::<x11::control::OwnershipLost>());
+        assert!(h.log.is_empty() && active.is_none());
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].detail().reason, Reason::OwnershipLost);
+        assert_eq!(replies[0].detail().stage, Stage::Shutdown);
+        assert_eq!(send_wire(replies[0]) >> 25 & 1, u32::from(moved));
+    }
+}
+
+#[test]
+fn daily_send_lost_reply_still_saves_once_before_next_action() {
+    let mut h = Fake::new(false, false, L::Above);
+    let mut op = daily_send(&mut h, 0);
+    op.origin = control::Origin::Ipc(control::Request {
+        command: Command::Send,
+        request_id: 1,
+        reply_xid: 2,
+        epoch: 3,
+    });
+    let path = std::env::temp_dir()
+        .join(format!(
+            "roomie-send-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ))
+        .join("settings.conf");
+    h.runtime.preferences = Some(settings::Preferences::load(path.clone(), true));
+    let mut active = Some(op);
+    service_here_owner_with(&mut active, &mut h, |_| panic!("premature reply")).unwrap();
+    h.current.desktop = 0;
+    mark_remote_observation(active.as_mut().unwrap(), false);
+    let mut terminal = None;
+    let reply = service_here_owner_with(&mut active, &mut h, |r| {
+        assert!(!path.exists());
+        terminal = Some(r);
+        Err("reply lost".into())
+    });
+    assert!(reply.is_err() && active.is_none());
+    let result = terminal.unwrap();
+    assert_eq!(result.status(), Status::Success);
+    h.runtime.record_completion(&op, result.status()).unwrap();
+    assert_eq!(
+        settings::Preferences::load(path.clone(), true).workspace,
+        Some(0)
+    );
+    assert!(!h.runtime.preferences.as_ref().unwrap().needs_save());
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }

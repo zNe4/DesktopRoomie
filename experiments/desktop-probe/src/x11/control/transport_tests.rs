@@ -11,6 +11,7 @@ fn atoms() -> TransportAtoms {
         request: 40,
         reply: 41,
         caller: 42,
+        capabilities: 43,
     }
 }
 fn owner() -> OwnerDescriptor {
@@ -319,7 +320,7 @@ fn g_shutdown_at_every_progression_snapshot_replies_once_and_cleans_pending_laye
                     ..control::Progress::default()
                 }
             );
-            assert_eq!(response.request_id, op.request.request_id);
+            assert_eq!(response.request_id, op.origin.request().unwrap().request_id);
             assert_eq!(h.sent[0].type_, atoms().reply);
             assert_eq!(h.log.iter().filter(|s| **s == "send").count(), 1);
         }
@@ -410,7 +411,7 @@ fn g_caller_disappearance_and_reply_loss_do_not_undo_host_progress() {
             } else {
                 Status::Partial
             },
-            request_id: op.request.request_id,
+            request_id: op.origin.request().unwrap().request_id,
             control_xid: CONTROL,
             detail: op.detail,
         };
@@ -644,7 +645,7 @@ fn caller_timeout_does_not_cancel_admitted_show_or_make_vanished_reply_fatal() {
                 let response = TerminalResponse {
                     status: result.status(),
                     detail: result.detail(),
-                    request_id: operation.request.request_id,
+                    request_id: operation.origin.request().unwrap().request_id,
                     control_xid: CONTROL,
                 };
                 self.completed = Some((self.transport.now, result));
@@ -678,7 +679,10 @@ fn caller_timeout_does_not_cancel_admitted_show_or_make_vanished_reply_fatal() {
                 assert_eq!(self.transport.marker, Some(marker(Command::Show)));
                 self.transport
                     .route(&mut self.active, Lifecycle::Ready, false, &event)?;
-                assert_eq!(self.active.unwrap().request, request(Command::Show));
+                assert_eq!(
+                    self.active.unwrap().origin.request().unwrap(),
+                    request(Command::Show)
+                );
                 assert!(self.admitted_at.replace(self.transport.now).is_none());
                 self.service_owner()?;
                 assert!(
@@ -796,7 +800,7 @@ fn caller_timeout_does_not_cancel_admitted_show_or_make_vanished_reply_fatal() {
     assert_eq!(coupled.transport.sent.len(), 2); // one request and one terminal attempt
     assert_eq!(
         Request::decode(&coupled.transport.sent[0].data.as_data32()).unwrap(),
-        pending.request
+        pending.origin.request().unwrap()
     );
     let terminal = TerminalResponse::decode(&coupled.transport.sent[1].data.as_data32()).unwrap();
     assert_eq!(terminal.status, Status::Success);
@@ -1087,16 +1091,19 @@ fn assert_recover_lifecycle_terminal(
     assert!(endpoint.active().is_none(), "clear even on a failed send");
     assert_eq!(peer.sent.len(), 1);
     let event = &peer.sent[0];
-    assert_eq!(event.window, operation.request.reply_xid);
+    assert_eq!(event.window, operation.origin.request().unwrap().reply_xid);
     assert_eq!(event.type_, atoms().reply);
     let reply = TerminalResponse::decode(&event.data.as_data32()).unwrap();
     assert_eq!(reply.control_xid, CONTROL);
-    assert_eq!(reply.request_id, operation.request.request_id);
+    assert_eq!(
+        reply.request_id,
+        operation.origin.request().unwrap().request_id
+    );
     assert!(ReplyCorrelation {
         control_xid: CONTROL,
-        epoch: operation.request.epoch,
-        request_id: operation.request.request_id,
-        reply_xid: operation.request.reply_xid,
+        epoch: operation.origin.request().unwrap().epoch,
+        request_id: operation.origin.request().unwrap().request_id,
+        reply_xid: operation.origin.request().unwrap().reply_xid,
     }
     .matches(descriptor, event.window, reply));
     let history = operation.placement.proof.history;
@@ -1727,7 +1734,7 @@ fn bring_top_is_asynchronously_admitted_without_an_unsupported_reply() {
     host.route(&mut active, Lifecycle::Ready, false, &event)
         .unwrap();
     let op = active.unwrap();
-    assert_eq!(op.request.command, command);
+    assert_eq!(op.command, command);
     assert_eq!(op.stage, Stage::Show);
     assert_eq!(op.deadline, host.now + Duration::from_millis(3500));
     assert_eq!(
@@ -1760,7 +1767,7 @@ fn hide_is_deferred_with_one_terminal_duplicate_suppression_and_competitor_busy(
     }
     assert!(host.sent.is_empty());
     let original = active.unwrap();
-    assert_eq!(original.request, req);
+    assert_eq!(original.origin.request().unwrap(), req);
     assert_eq!(original.stage, Stage::Hide);
     assert_eq!(original.deadline, host.now + Duration::from_millis(1000));
     host.route(
@@ -1859,11 +1866,14 @@ fn assert_shutdown_snapshot(
     assert_eq!(response.detail.progress, operation.detail.progress);
     assert_eq!(response.detail.visibility, operation.detail.visibility);
     assert_eq!(response.detail.workspace, operation.detail.workspace);
-    assert_eq!(response.request_id, operation.request.request_id);
+    assert_eq!(
+        response.request_id,
+        operation.origin.request().unwrap().request_id
+    );
     assert_eq!(response.control_xid, CONTROL);
     assert_eq!(
         (host.sent[0].type_, host.sent[0].window),
-        (atoms().reply, operation.request.reply_xid)
+        (atoms().reply, operation.origin.request().unwrap().reply_xid)
     );
     assert_eq!(fixture.state(), state); // no rollback, including InputRestored
 
@@ -1934,7 +1944,7 @@ fn assert_post_dispatch_hide_loss(destroyed: bool) {
         let terminal = TerminalResponse {
             status: result.status(),
             detail: result.detail(),
-            request_id: operation.request.request_id,
+            request_id: operation.origin.request().unwrap().request_id,
             control_xid: CONTROL,
         };
         finish_active(&mut host, atoms(), &mut endpoint.active, terminal).unwrap();
@@ -2016,7 +2026,7 @@ fn hide_noop_terminal_leaves_same_ready_endpoint_available_for_show() {
         &request_event(atoms(), CONTROL, request(Command::Show)).unwrap(),
     )
     .unwrap();
-    assert_eq!(endpoint.active().unwrap().request.command, Command::Show);
+    assert_eq!(endpoint.active().unwrap().command, Command::Show);
     assert_eq!(host.sent.len(), 1);
     assert!(
         !TerminalResponse::decode(&host.sent[0].data.as_data32())
@@ -2041,7 +2051,7 @@ fn valid_show_is_pending_without_ack_and_gets_one_correlated_terminal() {
     .unwrap();
     assert!(host.sent.is_empty());
     let operation = active.unwrap();
-    assert_eq!(operation.request, req);
+    assert_eq!(operation.origin.request().unwrap(), req);
     assert_eq!(operation.stage, Stage::Show);
     assert_eq!(operation.deadline, host.now + Duration::from_millis(2500));
     assert_eq!(operation.detail.reason, Reason::None);
@@ -2229,7 +2239,7 @@ fn active_duplicate_is_ignored_competitor_busy_and_completed_replay_is_new() {
     )
     .unwrap();
     assert_eq!(host.sent.len(), 2);
-    assert_eq!(active.unwrap().request, req); // replay is a new pending admission
+    assert_eq!(active.unwrap().origin.request().unwrap(), req); // replay is a new pending admission
     finish_active(&mut host, atoms(), &mut active, response()).unwrap();
     assert_eq!(host.sent.len(), 3);
 }
@@ -2622,7 +2632,7 @@ fn public_recover_admission_retains_the_sole_placement_slot_without_reply() {
     )
     .unwrap();
     let operation = active.unwrap();
-    assert_eq!(operation.request, request(command));
+    assert_eq!(operation.origin.request().unwrap(), request(command));
     assert_eq!(operation.placement.destination_desktop, 7);
     assert_eq!(operation.stage, Stage::Placement);
     assert_eq!(operation.recover_phase, control::RecoverPhase::Here);
@@ -2808,7 +2818,7 @@ fn matching_v2_callers_retain_all_three_existing_command_routes_and_budgets() {
             &request_event(atoms(), CONTROL, request(command)).unwrap(),
         )
         .unwrap();
-        assert_eq!(active.unwrap().request, request(command));
+        assert_eq!(active.unwrap().origin.request().unwrap(), request(command));
         assert!(host.sent.is_empty());
     }
     for (command, millis) in [
@@ -2881,7 +2891,7 @@ impl HereOwner {
         result.request_placement(command, ID, destination, false);
         assert!(result.peer.sent.is_empty());
         let active = result.active().unwrap();
-        assert_eq!(active.request, request(command));
+        assert_eq!(active.origin.request().unwrap(), request(command));
         assert_eq!(active.placement.destination_desktop, destination);
         assert_eq!(active.stage, Stage::Placement);
         assert!(active.placement.observation_due());
@@ -3101,7 +3111,10 @@ fn late_event_turnover_terminal_correlation_and_completed_replay_keep_existing_p
         endpoint.advance_peer(Duration::from_millis(100));
         endpoint.request_placement(successor_command, ID + 1, 2, false);
         let replay = endpoint.active().unwrap();
-        assert_eq!(replay.request, successor.request);
+        assert_eq!(
+            replay.origin.request().unwrap(),
+            successor.origin.request().unwrap()
+        );
         assert!(replay.deadline > successor.deadline);
         assert_eq!(replay.placement, control::PlacementProgress::new(2));
         assert_eq!(endpoint.replies(), [old, fresh]);
@@ -3189,7 +3202,7 @@ fn genuine_local_layer_pending_blocks_placement_route_until_shared_controller_co
         endpoint.advance_peer(Duration::from_millis(20));
         endpoint.request_placement(command, ID + 1, 2, runtime.layers.pending().is_some());
         let active = *endpoint.active().unwrap();
-        assert_eq!(active.request.request_id, ID + 1);
+        assert_eq!(active.origin.request().unwrap().request_id, ID + 1);
         assert_eq!(
             active.deadline,
             now + Duration::from_millis(20) + command.owner_budget()
@@ -3236,7 +3249,7 @@ impl PeerHost for PublicPlacementCaller {
         self.peer
             .route(&mut self.endpoint.active, Lifecycle::Ready, false, &event)?;
         let active = self.endpoint.active.as_ref().unwrap();
-        assert_eq!(active.request.command, command);
+        assert_eq!(active.command, command);
         assert_eq!(active.stage, Stage::Placement);
         assert_eq!(active.placement.destination_desktop, 2);
         assert!(
@@ -3893,7 +3906,7 @@ fn recover_public_duplicates_competitors_and_local_layer_busy_preserve_the_activ
         &request_event(atoms(), CONTROL, request(Command::Show)).unwrap(),
     )
     .unwrap();
-    assert_eq!(endpoint.active.unwrap().request.command, Command::Show);
+    assert_eq!(endpoint.active.unwrap().command, Command::Show);
     assert_eq!(
         h.sent.len(),
         before,
@@ -4417,4 +4430,183 @@ fn pre_send_capture_failure_or_drift_cannot_rewrite_the_marker_or_choose_another
             );
         }
     }
+}
+
+#[test]
+fn daily_extension_capability_epoch_reply_loss_and_command_binding() {
+    let call = |f: &mut Fake, cmd| caller_selected(f, ROOT, 0, cmd, Some(2), || Ok(ID)).unwrap();
+    let endpoint = || Some(evidence(&owner().encode().unwrap()));
+    for cmd in [Command::Send, Command::LayerBelow] {
+        for cap in [
+            None,
+            Some(evidence(&[0])),
+            Some(evidence(&[4])),
+            Some(evidence(&[3, 3])),
+        ] {
+            let mut f = Fake::new();
+            f.evidence.extend([endpoint(), cap]);
+            assert!(matches!(
+                call(&mut f, cmd),
+                CallerOutcome::Protocol | CallerOutcome::Unsupported
+            ));
+            assert!(f.sent.is_empty());
+        }
+        let mut f = Fake::new();
+        let stale = OwnerDescriptor {
+            epoch: 78,
+            ..owner()
+        };
+        f.evidence.extend([
+            endpoint(),
+            Some(evidence(&[3])),
+            Some(evidence(&stale.encode().unwrap())),
+        ]);
+        assert_eq!(call(&mut f, cmd), CallerOutcome::Protocol);
+        assert!(f.sent.is_empty());
+        let mut f = Fake::new();
+        f.evidence.extend([endpoint(), Some(evidence(&[3]))]);
+        let r = TerminalResponse {
+            status: Status::Success,
+            request_id: ID,
+            control_xid: CONTROL,
+            detail: control::Detail {
+                layer: control::LayerObservation::Above,
+                ..control::preflight_detail(Reason::None, Stage::Layer)
+            },
+        };
+        let event = reply_for(Command::LayerAbove, atoms(), REPLY_WINDOW, r).unwrap();
+        let cutoff = f.now + cmd.caller_budget();
+        f.events.push_back(Event::ClientMessage(event));
+        assert!(matches!(call(&mut f, cmd), CallerOutcome::Unknown(_)));
+        assert_eq!(f.sent.len(), 1);
+        assert_eq!(
+            f.marker.unwrap().destination_desktop,
+            if cmd == Command::Send {
+                2
+            } else {
+                control::NO_DESTINATION
+            }
+        );
+        assert_eq!(f.waits, [cutoff]);
+    }
+    let mut f = Fake::new();
+    f.discovery_pair = Some((9, 2));
+    f.evidence.extend([endpoint(), Some(evidence(&[3]))]);
+    assert!(matches!(
+        call(&mut f, Command::Send),
+        CallerOutcome::InvalidDestination(_)
+    ));
+    assert!(f.sent.is_empty());
+}
+
+impl ControlWindow {
+    pub(crate) fn daily_test_owner() -> Self {
+        let mut endpoint = Self::candidate(0, CONTROL, 77, 50, 51, 52);
+        endpoint.descriptor = owner();
+        endpoint.owns_selection = true;
+        endpoint
+    }
+}
+
+#[test]
+fn daily_internal_startup_hide_quit_no_ipc_and_busy_gap() {
+    let mut f = Fake::new();
+    let mut endpoint = ControlWindow::daily_test_owner();
+    let mut prefs = crate::settings::Preferences::load(
+        std::env::temp_dir().join("roomie-missing-startup-fixture/settings.conf"),
+        false,
+    );
+    prefs.workspace = Some(3);
+    let mut startup = crate::Startup::new(&prefs, f.now).unwrap();
+    let first = startup.take_step(f.now, None).unwrap();
+    assert_eq!(first.command, Command::LayerAbove);
+    assert!(endpoint.internal(first));
+    assert_eq!(
+        endpoint.active().unwrap().deadline,
+        f.now + Duration::from_secs(1)
+    );
+    let result = first.layer_failure(Reason::Unsupported, Stage::Layer);
+    endpoint.finish_result(&mut f, result).unwrap();
+    assert!(f.sent.is_empty() && endpoint.active().is_none());
+    assert_eq!(
+        control::admit(
+            &mut endpoint.active,
+            request(Command::Hide),
+            control::NO_DESTINATION,
+            Lifecycle::Ready,
+            true,
+            f.now
+        ),
+        Admission::Reply(Status::Busy, Reason::Busy, Stage::Preflight)
+    );
+    let second = startup
+        .take_step(f.now + Duration::from_millis(1200), Some((2, 5)))
+        .unwrap();
+    assert_eq!(second.command, Command::Send);
+    assert_eq!(second.deadline, f.now + Duration::from_millis(4500));
+    assert!(endpoint.internal(second));
+    assert!(!endpoint.internal(first));
+    endpoint.finish_remote_with(&mut f).unwrap();
+    assert!(endpoint.active().is_none() && f.sent.is_empty());
+    let mut hide = ActiveOperation::begin(
+        control::Origin::Popup,
+        Command::Hide,
+        control::NO_DESTINATION,
+        f.now,
+    );
+    hide.start();
+    assert!(endpoint.internal(hide));
+    endpoint.finish_remote_with(&mut f).unwrap();
+    assert!(endpoint.active().is_none() && f.sent.is_empty());
+    prefs.character();
+    for context in [Some((3, 5)), Some((1, 2)), None] {
+        assert!(crate::Startup::new(&prefs, f.now)
+            .unwrap()
+            .take_step(f.now, context)
+            .is_none())
+    }
+    assert!(crate::Startup::new(&prefs, f.now)
+        .unwrap()
+        .take_step(startup.deadline, Some((1, 5)))
+        .is_none());
+    prefs.workspace = None;
+    assert!(crate::Startup::new(&prefs, f.now).is_none());
+}
+
+#[test]
+fn daily_correlated_layer_success_cannot_substitute_for_legacy_proof() {
+    let mut f = Fake::new();
+    f.evidence.extend([
+        Some(evidence(&owner().encode().unwrap())),
+        Some(evidence(&[1])),
+    ]);
+    let r = TerminalResponse {
+        status: Status::Success,
+        detail: control::Detail {
+            layer: control::LayerObservation::Above,
+            ..control::preflight_detail(Reason::None, Stage::Layer)
+        },
+        ..response()
+    };
+    let words = r.encode_for(Command::LayerAbove).unwrap();
+    for command in [
+        Command::Show,
+        Command::Hide,
+        Command::BringTop,
+        Command::BringHere,
+        Command::Recover,
+        Command::Send,
+        Command::LayerNormal,
+        Command::LayerBelow,
+    ] {
+        assert!(TerminalResponse::decode_for(command, &words).is_err());
+    }
+    f.events.push_back(Event::ClientMessage(
+        reply_for(Command::LayerAbove, atoms(), REPLY_WINDOW, r).unwrap(),
+    ));
+    assert_eq!(
+        caller_selected(&mut f, ROOT, 0, Command::LayerAbove, None, || Ok(ID)).unwrap(),
+        CallerOutcome::Terminal(r)
+    );
+    assert_eq!(f.sent.len(), 1);
 }

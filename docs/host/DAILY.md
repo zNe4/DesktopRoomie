@@ -1,0 +1,81 @@
+# Daily controls on Openbox
+
+This is a candidate for owner qualification. The [existing Openbox guide](OPENBOX.md) covers the underlying host controls. The launcher needs a selected pair and the owner's local content.
+
+## Using the companion
+
+Search for **DesktopRoomie** in Rofi drun (bare Win through the existing ksuperkey → Alt+F1 route), or run `desktoproomie` in a terminal. Right-click the body for the popup. Drag to reposition. Choose Quit before editing settings or changing versions. A second launch reports an existing owner without showing or moving it.
+
+The proposed Openbox chain starts with **Win+V**. Release both keys, then press one letter. Delivery with either Super key still needs native testing.
+
+| Key | Terminal argument | Effect on success |
+| --- | --- | --- |
+| t | `--bring-top` | Show on its workspace and force Above |
+| n | `--layer normal` | Force Normal in place |
+| b | `--layer below` | Force Below in place |
+| h | `--bring-here` | Move here, preserve minimization and layer, save `current` |
+| r | `--recover` | Bring here, show and force Above, save `current` |
+| x | `--hide` | Minimize |
+| s | `--show` | Show on its workspace |
+| l | `--launch` | Launch with GUI defaults |
+
+Use `desktoproomie --layer above` to force Above without showing. A layer request preserves workspace and minimization. A WM may refuse it, particularly while minimized. Above cannot guarantee visibility over fullscreen windows. Choosing **Character** releases the forced policy without changing the observed layer. External WM changes never trigger a fight to restore policy.
+
+Select a specific workspace from the CLI. `wmctrl -d` uses zero-based indices, so index 2 means `desktoproomie --send-to-workspace 3`. Send saves that explicit number and keeps the user on their workspace. Remote or minimized placement defers geometry and input until validated locally. Changes in workspace context, count or layout can end the request even after a move. Check the result before issuing another command. Recover is the explicit way back.
+
+The popup includes Above, Normal, Below, available Pet and posture actions, Character, Pause/Resume movement, Hide, Dismiss and Quit. A small workarea falls back to the three layers, Dismiss and Quit if those fit, otherwise the popup is refused. Use CLI Hide when the row is absent. Pause stops automatic movement and new walks. Manual drag, safe placement, presentation and eligible stationary actions remain available. A sent move can still settle. Resume starts fresh and requires a new walk request.
+
+## Preferences
+
+Use an absolute XDG config root or the default `~/.config/desktoproomie/settings.conf`. The [optional template](../../tools/daily/settings.conf) shows defaults. Missing settings use a 380 px square, plane movement, Balanced pacing, Forced Above and the current workspace. Pause starts off.
+
+**Edit after Quit.** Saves rewrite the entire UTF-8 file in canonical order, replacing comments. Use one known key per line, `version=1`, and at most 8192 bytes. Keep the generated `origin` record intact or delete it. Restart for these changes.
+
+- `canvas_size` is positive, even and at most 1024. If a valid size cannot fit the usable area or content, choose a smaller compatible size and relaunch.
+- `movement_mode` is `plane` or `ground`. Ground uses the existing usable-area floor. Keep supported gravity, movement rate and walk multiplier values.
+- `pace` accepts `balanced`, `power-saving` or `high-refresh`. Frame limits and mask cap must pass the launcher's joint pacing validation.
+- `layer_policy` accepts `force-above`, `force-normal`, `force-below` or `character`. `workspace` accepts `current` or a one-based number.
+
+Startup may briefly show locally before a saved remote move. A missing workspace falls back locally without rewriting the target. Only compatible local origins are restored, clamped for an extent change. Other starts center locally. There is no exact remote-origin restore, live resize, raised floor, anchor or pack selector.
+
+Confirmed user policy changes, workspace choices and settled manual placement save promptly. Quit can save a final settled local position. Hide, Show, pause, autonomous steps, startup and unsuccessful operations do not save preferences. A partial result may leave a visible change. A lost reply does not undo owner confirmation. File errors do not undo native results. A crash can lose unsaved work.
+
+Invalid structure uses defaults. Invalid values fall back by field or group. Either makes that launch read-only. The permanent sibling `settings.lock` protects cooperating writers only. A detected outside edit or uncertain replacement disables further saves until restart. Saves can briefly stall owner processing. Synchronous filesystem and X11 calls have no hard latency guarantee.
+
+The GUI clears inherited preference overrides and developer stdin. Terminal launch with no arguments respects explicit direct tuning over saved values and defaults. Tuning, developer stdin or an alternate absolute `DESKTOPROOMIE_SETTINGS` path isolate that launch from writeback. Invalid explicit tuning fails. For a developer demonstration, launch with `DESKTOPROOMIE_DIRECT_STDIN=1 desktoproomie` and enter `layer normal` in Character mode. Forced policy or a busy owner rejects the request.
+
+Terminal controls print their result. Exit 3 means no owner, 4 duplicate, 7 failed, 8 outcome unknown and 9 partial. No automatic resend occurs. Graphical failures use notify-send where available. Private launch and GUI action logs are in `$XDG_STATE_HOME/desktoproomie/runs` (default under `~/.local/state`). Keep space available. Each run writes directly to a file without a byte cap. Up to 20 completed logs are retained. Active logs and remnants from interrupted wrappers are excluded.
+
+## Staging and later owner-managed installation
+
+Only stage in a fresh private directory. Run [stage.py](../../tools/daily/stage.py) with Python 3.11+ and the absolute paths for a verified matched release. Keep the approved profile hash and content paths outside the public checkout. No compiler is needed at launch.
+
+```sh
+python3 tools/daily/stage.py --output "$stage" --home "$HOME" --version "$version" \
+  --client "$client" --body "$body" --skeleton "$skeleton" --atlas "$atlas" \
+  --profile "$profile" --driver "$driver" --sha256 "$approved_profile_sha256"
+(cd "$stage/releases/$version" && sha256sum -c SHA256SUMS)
+desktop-file-validate "$stage/desktoproomie.desktop"
+xmllint --noout "$stage/openbox.xml"
+```
+
+After separate approval, Quit first. Back up the existing selector target, launcher, desktop entry, settings and Openbox configuration, recording absent files. Retain earlier releases and independent fallback launch commands. Use the same absolute XDG roots as the desktop session. For a new version, copy the whole release into a fresh directory and verify the recorded source and binary identities and local inputs before selecting. The following assumes the destination version and temporary link are unused. Stop on any error.
+
+```sh
+set -eu
+umask 077
+case ${XDG_DATA_HOME-} in /*) data=$XDG_DATA_HOME ;; *) data=$HOME/.local/share ;; esac
+root=$data/desktoproomie
+mkdir -p "$root/releases" "$HOME/.local/bin" "$data/applications"
+mkdir "$root/releases/$version"
+cp -p "$stage/releases/$version/"* "$root/releases/$version/"
+(cd "$root/releases/$version" && sha256sum -c SHA256SUMS)
+install -m 700 "$stage/desktoproomie" "$HOME/.local/bin/desktoproomie"
+install -m 600 "$stage/desktoproomie.desktop" "$data/applications/desktoproomie.desktop"
+ln -s "releases/$version" "$root/.next-$$"
+mv -Tf "$root/.next-$$" "$root/current"
+```
+
+The launcher resolves `current` once per invocation. Keep private release inputs and referenced content unchanged. Inspect existing bindings for conflicts before adding only the staged keybind under the current Openbox keyboard element. Preserve the root menu, helpers, Win+D and Win+Space. Validate the resulting XML with `xmllint --noout` and reload with the existing Ctrl+Shift+R or `openbox --reconfigure`. Check bare Win search, both Super keys, release, timeout, Ctrl+G cancellation and unrelated typing.
+
+To roll back, Quit, recheck the prior pair and repeat only the last two selector commands with the previous version. Restore the backed-up launcher, entry and binding fragment, validate and reload. On a first install restore prior absence and use the retained fallback. Restore backed-up preferences if needed for compatibility. Never overwrite a running executable.

@@ -151,7 +151,7 @@ fn exact_marker_rejects_v1_trailing_words_wrong_headers_and_unknown_command() {
         (0, 0, DecodeError::Magic),
         (1, 1, DecodeError::Version),
         (1, 3, DecodeError::Version),
-        (6, 6, DecodeError::UnknownValue("Command", 6)),
+        (6, 10, DecodeError::UnknownValue("Command", 10)),
     ] {
         let mut bad = words;
         bad[index] = word;

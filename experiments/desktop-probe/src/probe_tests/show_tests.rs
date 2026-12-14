@@ -374,13 +374,13 @@ impl BringTopHost for Fake {
         &mut self,
         operation: &mut ActiveOperation,
     ) -> Result<(LayerOutcome, Option<RemoteLayerIssue>), HostError> {
-        let baseline = operation.show.baseline.unwrap();
+        let baseline = operation.show.baseline;
         let mut layers = std::mem::take(&mut self.runtime.layers);
         let host = RefCell::new(&mut *self);
         let result = service_remote_layer_with(
             &mut layers,
             operation,
-            |_| {
+            |op| {
                 let mut h = host.borrow_mut();
                 h.step("layer_read")?;
                 if let Some(issue) = h.layer_issue {
@@ -390,7 +390,10 @@ impl BringTopHost for Fake {
                     h.current = read;
                 }
                 let snapshot = h.observe()?;
-                Ok(fake_layer_atoms().qualify_remote(&snapshot, baseline))
+                if op.command.layer().is_some() {
+                    return Ok(qualify_only_read(op, fake_layer_atoms(), &snapshot, 5));
+                }
+                Ok(fake_layer_atoms().qualify_remote(&snapshot, baseline.unwrap()))
             },
             || {
                 let mut h = host.borrow_mut();
@@ -398,7 +401,7 @@ impl BringTopHost for Fake {
                 let default = h.layer_support;
                 Ok(h.support_reads.pop_front().unwrap_or(Ok(default)))
             },
-            |mutation, _, dispatched| {
+            |mutation, op, dispatched| {
                 let mut h = host.borrow_mut();
                 if h.fail_before_layer_dispatch {
                     return Err("injected before layer dispatch".into());
@@ -408,12 +411,14 @@ impl BringTopHost for Fake {
                 h.step(match mutation {
                     Mutation::Remove(_) => "remove_below",
                     Mutation::AddAbove => "add_above",
+                    Mutation::AddBelow if op.command == Command::LayerBelow => "add_below",
                     Mutation::AddBelow => panic!("G targets only Above"),
                 })?;
                 match mutation {
                     Mutation::Remove(_) if h.layer_mode == 3 => h.current.layer = L::Above,
                     Mutation::Remove(_) if h.layer_mode != 1 => h.current.layer = L::Normal,
                     Mutation::AddAbove if h.layer_mode == 0 => h.current.layer = L::Above,
+                    Mutation::AddBelow if h.layer_mode == 0 => h.current.layer = L::Below,
                     _ => {}
                 }
                 Ok(true)
@@ -1285,11 +1290,9 @@ pub(crate) mod g3_hardening {
                 },
                 |_, target| {
                     log.borrow_mut().push("busy");
-                    local_layer_after_menu_with(
-                        op.request.command == Command::BringTop,
-                        target,
-                        || panic!("no local layer work during remote visibility"),
-                    )
+                    local_layer_after_menu_with(op.command == Command::BringTop, target, || {
+                        panic!("no local layer work during remote visibility")
+                    })
                 },
             )
             .unwrap();
@@ -2835,7 +2838,7 @@ mod scheduling {
             }
             if let Some(result) = service_remote_with(op, host)? {
                 self.replies.push((
-                    op.request.command,
+                    op.command,
                     result.status(),
                     result.detail().reason,
                     host.now,
@@ -3119,7 +3122,7 @@ mod scheduling {
         assert_eq!(s.host.count("map"), 1);
         assert!(s.waits.is_empty());
         assert_eq!(s.host.log.last(), Some(&"map"));
-        assert_eq!(s.owner.active.unwrap().request.command, Command::BringTop);
+        assert_eq!(s.owner.active.unwrap().command, Command::BringTop);
     }
     #[test]
     fn bring_top_visibility_ready_and_immediate_layer_complete_in_same_service() {
@@ -3169,7 +3172,7 @@ mod scheduling {
         ]))
         .unwrap();
         let original = s.owner.active.unwrap();
-        assert_eq!(original.request.command, Command::BringTop);
+        assert_eq!(original.command, Command::BringTop);
         assert_eq!(original.stage, control::Stage::Layer);
         assert_eq!(original.deadline, t0 + Duration::from_millis(3500));
         assert!(s.owner.replies.is_empty());
@@ -3587,7 +3590,7 @@ mod scheduling {
             [(Command::Show, Status::Busy, Reason::Busy, admission)]
         );
         let op = scheduler.owner.active.unwrap();
-        assert_eq!(op.request.request_id, 99);
+        assert_eq!(op.origin.request().unwrap().request_id, 99);
         assert_eq!(op.deadline, admission + Duration::from_millis(2500));
     }
 
@@ -3599,7 +3602,7 @@ mod scheduling {
             .iteration(&mut VecDeque::from([request(Command::BringTop, 2)]))
             .unwrap();
         let op = scheduler.owner.active.unwrap();
-        assert_eq!(op.request.command, Command::BringTop);
+        assert_eq!(op.command, Command::BringTop);
         assert_eq!(op.deadline, admitted + Duration::from_millis(3500));
         assert_eq!(scheduler.host.count("map"), 1);
         assert!(scheduler.host.mutations.is_empty());
@@ -5333,5 +5336,132 @@ fn new_explicit_show_and_bring_top_have_fresh_correction_budget_after_here_restr
         assert_eq!(result.status(), Status::Success);
         assert!(!h.runtime.input_fence.automatic_correction_blocked);
         assert_eq!(h.count("correct"), 1);
+    }
+}
+
+#[test]
+fn daily_layer_preservation_absolute_noop_refusal_and_switch() {
+    for visibility in [
+        Visibility::NotMinimizedHere,
+        Visibility::Minimized,
+        Visibility::NotMinimizedElsewhere,
+    ] {
+        for cmd in [
+            Command::LayerNormal,
+            Command::LayerAbove,
+            Command::LayerBelow,
+        ] {
+            let desktop = if visibility == Visibility::NotMinimizedElsewhere {
+                1
+            } else {
+                2
+            };
+            let mut h = Fake::new(reading(visibility, L::Normal, desktop, 2));
+            let mut op = h.command_operation(cmd);
+            op.start();
+            let r = service_remote_with(&mut op, &mut h).unwrap().unwrap();
+            assert_eq!(r.status(), Status::Success);
+            assert_eq!(Some(r.detail().layer), cmd.layer());
+            assert_eq!(
+                r.detail().progress.host_mutation_dispatched,
+                cmd != Command::LayerNormal
+            );
+            assert_eq!(r.detail().visibility, visibility);
+            assert!(h.log.iter().all(|x| matches!(
+                *x,
+                "observe" | "layer_read" | "layer_support" | "add_above" | "add_below"
+            )));
+        }
+    }
+    for change in [
+        None,
+        Some(reading(Visibility::NotMinimizedHere, L::Above, 2, 2)),
+        Some(reading(Visibility::Minimized, L::Above, 1, 2)),
+    ] {
+        let mut h = minimized();
+        h.layer_mode = 1;
+        let mut op = h.command_operation(Command::LayerAbove);
+        op.start();
+        let deadline = op.deadline;
+        assert!(service_remote_with(&mut op, &mut h).unwrap().is_none());
+        if let Some(read) = change {
+            h.current = read
+        } else {
+            h.now = deadline
+        }
+        mark_remote_observation(&mut op, false);
+        let r = service_remote_with(&mut op, &mut h).unwrap().unwrap();
+        assert_eq!(r.status(), Status::Failed);
+        assert_eq!(op.deadline, deadline);
+        assert_eq!(h.mutations.len(), 1);
+    }
+    let mut h = Fake::new(reading(Visibility::NotMinimizedElsewhere, L::Below, 2, 1));
+    h.fence().unwrap();
+    h.layer_mode = 2;
+    let mut op = h.command_operation(Command::LayerAbove);
+    op.start();
+    assert!(service_remote_with(&mut op, &mut h).unwrap().is_none());
+    assert_eq!(h.current.layer, L::Normal);
+    h.current = visible();
+    mark_remote_observation(&mut op, true);
+    let r = service_remote_with(&mut op, &mut h).unwrap().unwrap();
+    assert_eq!(r.status(), Status::Failed);
+    assert!(r.detail().progress.host_mutation_dispatched && h.fenced());
+    restore_deferred_input(&mut h).unwrap();
+    assert!(!h.fenced());
+}
+
+#[test]
+fn daily_terminal_restoration_defers_only_transient_layout_and_keeps_failures() {
+    let mut h = Fake::new(visible());
+    direct::install_test_coverage(&mut h.runtime, h.window.window, h.now, false);
+    h.fence().unwrap();
+    let pending = x11::monitors::LayoutPending("changing".into());
+    terminal_layout_result(&mut h.runtime, Err(Box::new(pending))).unwrap();
+    assert!(h.runtime.display.layout && h.fence_settled());
+    assert!(terminal_layout_result(&mut h.runtime, Err("fatal".into())).is_err());
+    h.runtime.display.finish();
+    h.runtime.display.simulate_absence(true);
+    restore_deferred_input(&mut h).unwrap();
+    assert!(h.fenced());
+    h.runtime.display.simulate_absence(false);
+    restore_deferred_input(&mut h).unwrap();
+    assert!(!h.fenced());
+}
+
+#[test]
+fn daily_layer_support_loss_after_removal_keeps_policy_and_cutoff() {
+    for bad in [
+        Err("malformed"),
+        Ok(LayerSupport {
+            above: false,
+            state: true,
+            below: true,
+        }),
+    ] {
+        let mut h = Fake::new(reading(Visibility::Minimized, L::Below, 2, 2));
+        let mut op = h.command_operation(Command::LayerAbove);
+        op.start();
+        let deadline = op.deadline;
+        h.support_reads.extend([Ok(h.layer_support), bad]);
+        let result = service_remote_with(&mut op, &mut h).unwrap().unwrap();
+        assert_eq!(result.status(), Status::Failed);
+        assert_eq!(op.deadline, deadline);
+        assert_eq!(h.current.layer, L::Normal);
+        assert_eq!(h.mutations.len(), 1);
+        assert!(result.detail().progress.host_mutation_dispatched);
+        assert!(h.runtime.layers.pending().is_none());
+        let mut p = settings::Preferences::load(
+            std::env::temp_dir().join("missing-layer-test/settings.conf"),
+            false,
+        );
+        p.forced = Some(Command::LayerBelow);
+        p.confirmed(
+            op.origin,
+            op.command,
+            control::NO_DESTINATION,
+            result.status(),
+        );
+        assert_eq!(p.forced, Some(Command::LayerBelow));
     }
 }

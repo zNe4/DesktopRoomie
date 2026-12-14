@@ -16,10 +16,29 @@ pub use protocol::{
     VERSION,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    Ipc(Request),
+    Startup,
+    Popup,
+    Character,
+}
+impl Origin {
+    pub fn request(self) -> Option<Request> {
+        if let Self::Ipc(req) = self {
+            Some(req)
+        } else {
+            None
+        }
+    }
+}
+
 /// One admitted operation, with no queue or completed-request history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActiveOperation {
-    pub request: Request,
+    pub origin: Origin,
+    pub command: Command,
+    pub layer_count: Option<u32>,
     pub stage: Stage,
     pub deadline: std::time::Instant,
     pub detail: Detail,
@@ -43,7 +62,8 @@ pub struct PlacementProgress {
     pub destination_desktop: u32,
     pub baseline: Option<PlacementBaseline>,
     pub proof: PlacementProof,
-    // Recover composition is pure and unwired; standalone Here is accepted.
+    // Only Send can target a desktop other than the caller’s current one.
+    selected: bool,
     here_phase: HerePhase,
     layout: Option<DestinationIdentity>,
     observe: bool,
@@ -140,6 +160,7 @@ impl PlacementProgress {
             destination_desktop,
             baseline: None,
             proof: PlacementProof::default(),
+            selected: false,
             here_phase: HerePhase::Observe,
             layout: None,
             observe: true,
@@ -185,7 +206,7 @@ impl PlacementProgress {
                 && self.desktop_attempted
                 && self.desktop_dispatched
                 && body == self.destination_desktop
-                && current == self.destination_desktop
+                && (self.selected || current == self.destination_desktop)
             {
                 // Checked transport is neither necessary nor sufficient for this.
                 self.proof.history.relocation_confirmed = true;
@@ -201,7 +222,8 @@ impl PlacementProgress {
         if self.destination_desktop == NO_DESTINATION
             || self.destination_desktop >= layout.desktop_count
             || layout.destination_desktop != self.destination_desktop
-            || layout.current_desktop != self.destination_desktop
+            || layout.current_desktop >= layout.desktop_count
+            || (!self.selected && layout.current_desktop != self.destination_desktop)
             || self.layout.is_some_and(|admitted| admitted != layout)
         {
             return self.invalidate_here(Reason::LayoutChanged);
@@ -221,7 +243,7 @@ impl PlacementProgress {
         if body == NO_DESTINATION {
             return self.invalidate_here(Reason::Unsupported);
         }
-        if current != self.destination_desktop || body >= layout.desktop_count {
+        if current != layout.current_desktop || body >= layout.desktop_count {
             return self.invalidate_here(Reason::LayoutChanged);
         }
         let minimized = match observation.visibility {
@@ -266,7 +288,8 @@ impl PlacementProgress {
             geometry: GeometryProof::Unknown,
         };
         self.original_confirmed = !destination && minimized.is_some() && layer_known;
-        self.local_geometry_eligible = destination && minimized == Some(false) && layer_known;
+        self.local_geometry_eligible =
+            destination && body == current && minimized == Some(false) && layer_known;
         if minimized.is_none() || !layer_known {
             HereDecision::Pending
         } else if destination {
@@ -346,18 +369,74 @@ impl PlacementProgress {
         valid
     }
 
+    pub fn remote_target(&self) -> bool {
+        self.selected
+            && self
+                .layout
+                .is_some_and(|l| l.current_desktop != self.destination_desktop)
+    }
+
     pub fn defer_here_geometry(&mut self) -> bool {
         if self.invalidated.is_some()
             || self.observe
             || self.here_phase == HerePhase::Observe
             || !self.proof.current.destination
             || !self.proof.current.layer_preserved
-            || !self.proof.current.minimization_preserved
+            || !(self.proof.current.minimization_preserved || self.remote_target())
         {
             return false;
         }
         self.proof.current.geometry = GeometryProof::Deferred;
         true
+    }
+
+    // Reuse the placement machine's membership and geometry joins, but
+    // project separate wire evidence. Current destination is never asserted.
+    fn send_result(
+        &self,
+        mut detail: Detail,
+        confirmed: Confirmation,
+    ) -> Result<OperationResult, ResultError> {
+        let moved = self.proof.history.relocation_confirmed;
+        let status = if let Some(visibility) = confirmed.visibility {
+            let baseline = self.baseline.ok_or(ResultError::UnconfirmedSuccess)?;
+            let minimized = visibility == ConfirmedVisibility::Minimized;
+            let remote = self.remote_target();
+            if confirmed.above
+                || self.invalidated.is_some()
+                || self.observe
+                || self.layout.is_none()
+                || !self.proof.current.destination
+                || baseline.minimized != minimized
+                || baseline.layer != detail.layer
+                || (baseline.desktop != self.destination_desktop) != moved
+                || self.desktop_dispatched != moved
+                || (moved && !self.desktop_checked)
+                || (detail.progress.host_mutation_dispatched && !moved && self.correction.is_none())
+                || (detail.workspace == Workspace::Other) != remote
+                || detail.visibility
+                    != match visibility {
+                        ConfirmedVisibility::Minimized => Visibility::Minimized,
+                        ConfirmedVisibility::NotMinimizedHere => Visibility::NotMinimizedHere,
+                        ConfirmedVisibility::NotMinimizedElsewhere => {
+                            Visibility::NotMinimizedElsewhere
+                        }
+                    }
+            {
+                return Err(ResultError::UnconfirmedSuccess);
+            }
+            detail.placement.current.destination = false;
+            detail.reason = Reason::None;
+            Status::Success
+        } else {
+            detail.placement.current = PlacementConfirmation::default();
+            if moved {
+                Status::Partial
+            } else {
+                Status::Failed
+            }
+        };
+        OperationResult::extension(Command::Send, status, detail)
     }
 
     /// Select the exact accepted partition, then use the unchanged validator.
@@ -370,6 +449,9 @@ impl PlacementProgress {
     ) -> Result<OperationResult, ResultError> {
         detail.placement = self.proof;
         detail.progress.host_mutation_dispatched |= self.desktop_dispatched;
+        if self.selected {
+            return self.send_result(detail, confirmed);
+        }
         let success = Detail {
             reason: Reason::None,
             ..detail
@@ -401,17 +483,16 @@ impl ActiveOperation {
     /// Derive Recover's Here partition from its immutable owner deadline,
     /// rather than retaining a second admission timestamp.
     pub fn here_cutoff(&self) -> Option<Instant> {
-        match self.request.command {
-            Command::BringHere => Some(self.deadline),
+        match self.command {
+            Command::BringHere | Command::Send => Some(self.deadline),
             Command::Recover => self.deadline.checked_sub(Duration::from_millis(3500)),
             _ => None,
         }
     }
 
     fn owns_here(&self) -> bool {
-        self.request.command == Command::BringHere
-            || (self.request.command == Command::Recover
-                && self.recover_phase == RecoverPhase::Here)
+        matches!(self.command, Command::BringHere | Command::Send)
+            || (self.command == Command::Recover && self.recover_phase == RecoverPhase::Here)
     }
 
     pub fn here_mutation_eligible(&self, now: Instant) -> bool {
@@ -492,7 +573,7 @@ impl ActiveOperation {
     }
 
     pub fn here_shutdown(&mut self, reason: Reason) -> Result<OperationResult, ResultError> {
-        if self.request.command == Command::Recover {
+        if self.command == Command::Recover {
             return self.recover_shutdown(reason);
         }
         self.placement.invalidate_here(reason);
@@ -512,7 +593,7 @@ impl ActiveOperation {
         layout: Result<DestinationIdentity, Reason>,
         observation: HereObservation,
     ) -> HereDecision {
-        if self.request.command != Command::Recover || self.recover_phase != RecoverPhase::Here {
+        if self.command != Command::Recover || self.recover_phase != RecoverPhase::Here {
             return HereDecision::Invalid(Reason::Unverifiable);
         }
         self.record_recover_restoration(observation);
@@ -574,7 +655,7 @@ impl ActiveOperation {
         mut detail: Detail,
         confirmed: Confirmation,
     ) -> bool {
-        if self.request.command != Command::Recover
+        if self.command != Command::Recover
             || self.recover_phase != RecoverPhase::Here
             || !self.here_mutation_eligible(now)
             || self.placement.layout.is_none()
@@ -629,7 +710,7 @@ impl ActiveOperation {
         layout: Result<DestinationIdentity, Reason>,
         observation: HereObservation,
     ) -> HereDecision {
-        if self.request.command != Command::Recover || self.recover_phase != RecoverPhase::Top {
+        if self.command != Command::Recover || self.recover_phase != RecoverPhase::Top {
             return HereDecision::Invalid(Reason::Unverifiable);
         }
         self.record_recover_restoration(observation);
@@ -701,7 +782,7 @@ impl ActiveOperation {
         size: Size,
         input_ready: bool,
     ) -> bool {
-        if self.request.command != Command::Recover || self.recover_phase != RecoverPhase::Top {
+        if self.command != Command::Recover || self.recover_phase != RecoverPhase::Top {
             return false;
         }
         let p = &mut self.placement;
@@ -725,7 +806,7 @@ impl ActiveOperation {
     }
 
     pub fn recover_visibility_mutation_eligible(&self, now: Instant) -> bool {
-        self.request.command == Command::Recover
+        self.command == Command::Recover
             && self.recover_phase == RecoverPhase::Top
             && self.placement.invalidated.is_none()
             && !self.placement.observe
@@ -775,7 +856,7 @@ impl ActiveOperation {
     }
 
     pub fn recover_layer_cutoff(&self) -> Option<Instant> {
-        (self.request.command == Command::Recover && self.recover_phase == RecoverPhase::Top)
+        (self.command == Command::Recover && self.recover_phase == RecoverPhase::Top)
             .then_some(self.bring_top.layer_admitted)
             .flatten()
             .map(|admitted| (admitted + Duration::from_millis(1000)).min(self.deadline))
@@ -798,7 +879,7 @@ impl ActiveOperation {
         reason: Reason,
         stage: Stage,
     ) -> Result<OperationResult, ResultError> {
-        if self.request.command != Command::Recover {
+        if self.command != Command::Recover {
             return Err(ResultError::InconsistentStatus);
         }
         let mut detail = self.detail;
@@ -847,7 +928,7 @@ impl ActiveOperation {
     }
 
     pub fn recover_shutdown(&mut self, reason: Reason) -> Result<OperationResult, ResultError> {
-        if self.request.command != Command::Recover {
+        if self.command != Command::Recover {
             return Err(ResultError::InconsistentStatus);
         }
         self.placement.invalidate_here(reason);
@@ -984,7 +1065,7 @@ pub fn admit(
         );
     }
     if let Some(current) = active {
-        if current.request == request
+        if current.origin == Origin::Ipc(request)
             && current.placement.destination_desktop == destination_desktop
         {
             return Admission::Duplicate;
@@ -1002,34 +1083,71 @@ pub fn admit(
     if active.is_some() || local_layer_busy {
         return Admission::Reply(Status::Busy, Reason::Busy, Stage::Preflight);
     }
-    *active = Some(ActiveOperation {
-        request,
-        stage: Stage::Preflight,
-        deadline: now + request.command.owner_budget(),
-        placement: PlacementProgress::new(destination_desktop),
-        recover_phase: RecoverPhase::Here,
-        detail: preflight_detail(Reason::Unsupported, Stage::Preflight),
-        show: ShowProgress {
-            observe: true,
-            ..ShowProgress::default()
-        },
-        hide: HideProgress {
-            observe: true,
-            ..HideProgress::default()
-        },
-        bring_top: BringTopProgress {
-            visibility_cutoff: now + std::time::Duration::from_millis(2500),
-            minimized_at_start: false,
-            restoration_confirmed: false,
-            layer_admitted: None,
-            layer_observe: false,
-            layer_attempted: false,
-            layer_dispatched: false,
-            layer_checked: false,
-            layer_finished: false,
-        },
-    });
+    *active = Some(ActiveOperation::begin(
+        Origin::Ipc(request),
+        request.command,
+        destination_desktop,
+        now,
+    ));
     Admission::Admitted
+}
+impl ActiveOperation {
+    pub fn layer_success(&self) -> Result<OperationResult, ResultError> {
+        if self.command.layer().is_none() || self.show.baseline.is_none() {
+            return Err(ResultError::UnconfirmedSuccess);
+        }
+        OperationResult::extension(self.command, Status::Success, self.detail)
+    }
+    pub fn layer_failure(&self, reason: Reason, stage: Stage) -> OperationResult {
+        let detail = Detail {
+            reason,
+            stage,
+            ..self.detail
+        };
+        OperationResult::extension(self.command, Status::Failed, detail)
+            .expect("layer failure retains only diagnostics and dispatch")
+    }
+    pub fn start(&mut self) {
+        self.stage = self.command.initial_stage();
+        if self.command.layer().is_some() {
+            self.bring_top.layer_admitted = Some(self.deadline - self.command.owner_budget());
+            self.bring_top.layer_observe = true;
+        }
+        self.detail = preflight_detail(Reason::None, self.stage);
+    }
+    pub fn begin(origin: Origin, command: Command, destination_desktop: u32, now: Instant) -> Self {
+        let mut placement = PlacementProgress::new(destination_desktop);
+        placement.selected = command == Command::Send;
+        Self {
+            origin,
+            command,
+            layer_count: None,
+            stage: Stage::Preflight,
+            deadline: now + command.owner_budget(),
+            placement,
+            recover_phase: RecoverPhase::Here,
+            detail: preflight_detail(Reason::Unsupported, Stage::Preflight),
+            show: ShowProgress {
+                observe: true,
+                ..ShowProgress::default()
+            },
+            hide: HideProgress {
+                observe: true,
+                ..HideProgress::default()
+            },
+            bring_top: BringTopProgress {
+                visibility_cutoff: now + std::time::Duration::from_millis(2500),
+                minimized_at_start: false,
+                restoration_confirmed: false,
+                layer_admitted: None,
+                layer_observe: false,
+                layer_attempted: false,
+                layer_dispatched: false,
+                layer_checked: false,
+                layer_finished: false,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1156,13 +1274,27 @@ pub struct OperationResult {
     detail: Detail,
 }
 impl OperationResult {
+    pub fn send_busy() -> Self {
+        Self::extension(
+            Command::Send,
+            Status::Busy,
+            preflight_detail(Reason::Busy, Stage::Preflight),
+        )
+        .expect("Busy carries no placement evidence")
+    }
+    fn extension(command: Command, status: Status, detail: Detail) -> Result<Self, ResultError> {
+        detail
+            .validate_extension(command, status)
+            .map_err(|_| ResultError::InconsistentConfirmation)?;
+        Ok(Self { status, detail })
+    }
     pub fn new(
         command: Command,
         status: Status,
         detail: Detail,
         confirmed: Confirmation,
     ) -> Result<Self, ResultError> {
-        if matches!(command, Command::BringHere | Command::Recover) {
+        if command.capability() != 0 || matches!(command, Command::BringHere | Command::Recover) {
             // Placement results require the command-specific evidence constructor.
             return Err(ResultError::InconsistentConfirmation);
         }
@@ -1410,7 +1542,12 @@ impl OperationResult {
                             )
                     }
                     Command::BringTop => not_minimized && confirmed.above,
-                    Command::BringHere | Command::Recover => unreachable!("separate proof rules"),
+                    Command::BringHere
+                    | Command::Recover
+                    | Command::Send
+                    | Command::LayerNormal
+                    | Command::LayerBelow
+                    | Command::LayerAbove => unreachable!("separate proof rules"),
                 })
         {
             return Err(ResultError::UnconfirmedSuccess);

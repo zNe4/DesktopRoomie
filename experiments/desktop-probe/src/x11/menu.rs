@@ -47,6 +47,25 @@ pub struct MenuPopup {
     painted_state: InteractionState,
 }
 
+fn popup_items(semantic: [Option<MenuItem>; 2], daily: Option<bool>) -> Vec<MenuItem> {
+    MenuItem::ALL[..3]
+        .iter()
+        .copied()
+        .chain(daily.into_iter().flat_map(|paused| {
+            [
+                MenuItem::Character,
+                if paused {
+                    MenuItem::Resume
+                } else {
+                    MenuItem::Pause
+                },
+                MenuItem::Hide,
+            ]
+        }))
+        .chain(semantic.into_iter().flatten())
+        .chain(MenuItem::ALL[3..].iter().copied())
+        .collect()
+}
 impl MenuPopup {
     /// A placement failure is recoverable; X11 and cleanup failures are fatal.
     pub fn create(
@@ -56,13 +75,9 @@ impl MenuPopup {
         anchor: Point,
         generation: u64,
         semantic: [Option<MenuItem>; 2],
+        daily: Option<bool>,
     ) -> Result<Option<Self>, HostError> {
-        let mut items: Vec<_> = MenuItem::ALL[..3]
-            .iter()
-            .copied()
-            .chain(semantic.into_iter().flatten())
-            .chain(MenuItem::ALL[3..].iter().copied())
-            .collect();
+        let mut items = popup_items(semantic, daily);
         let font = conn.generate_id()?;
         conn.open_font(font, b"fixed")?.check()?;
         let font_resource = OwnedResource::default();
@@ -439,6 +454,37 @@ impl MenuPopup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daily_full_popup_keeps_base_and_semantic_hits() {
+        for paused in [true, false] {
+            let items = popup_items([Some(MenuItem::Pet), Some(MenuItem::Sit)], Some(paused));
+            assert_eq!(items.len(), 10);
+            assert!(items.contains(if paused {
+                &MenuItem::Resume
+            } else {
+                &MenuItem::Pause
+            }));
+            let layout = MenuLayout::new(120, 28, items.len()).unwrap();
+            assert!(place_menu(
+                Rect::new(0, 0, 380, 380),
+                layout.size,
+                Point::new(50, 50),
+                4
+            )
+            .is_ok());
+            assert!(place_menu(
+                Rect::new(0, 0, 180, 155),
+                layout.size,
+                Point::new(50, 50),
+                4
+            )
+            .is_err());
+            for item in items {
+                assert_eq!(MenuItem::from_hit(item.hit()), Some(item))
+            }
+        }
+    }
 
     #[test]
     fn semantic_rows_translate_to_distinct_outcomes_without_reusing_legacy_indices() {

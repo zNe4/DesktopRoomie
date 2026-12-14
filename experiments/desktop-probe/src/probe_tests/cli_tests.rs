@@ -164,3 +164,21 @@ fn invalid_missing_overflowing_and_unknown_arguments_are_meaningful() {
     assert!(error.0.contains("Unknown option: '--unknown'"));
     assert_eq!(error.exit_code() as i32, 2);
 }
+#[test]
+fn daily_control_arguments_are_absolute_and_exclusive() {
+    assert_eq!(
+        parse_args(["--send-to-workspace", "3"]),
+        Ok(CliMode::Send(2))
+    );
+    for v in ["-1", "0", "1.2", "4294967296", "+1"] {
+        assert!(parse_args(["--send-to-workspace", v]).is_err())
+    }
+    for (s, cmd) in [
+        ("above", control::Command::LayerAbove),
+        ("normal", control::Command::LayerNormal),
+        ("below", control::Command::LayerBelow),
+    ] {
+        assert_eq!(parse_args(["--layer", s]), Ok(CliMode::Control(cmd)));
+        assert!(parse_args(["--layer", s, "--show"]).is_err());
+    }
+}
