@@ -77,9 +77,10 @@ fn elapsed(now: u32, then: u32) -> Option<u32> {
 pub(super) struct PetStroke {
     edge: f64,
     episode: Option<Episode>,
-    observed: Option<Sample>,
+    observed: Option<Point>,
+    last_motion: Option<Sample>,
     last_event: Option<u32>,
-    left_at: Option<u32>,
+    outside: bool,
     recognized: bool,
     rejected_at: Option<Instant>,
 }
@@ -90,8 +91,9 @@ impl PetStroke {
             edge: f64::from(edge),
             episode: None,
             observed: None,
+            last_motion: None,
             last_event: None,
-            left_at: None,
+            outside: false,
             recognized: false,
             rejected_at: None,
         }
@@ -100,8 +102,9 @@ impl PetStroke {
     pub(super) fn reset(&mut self) {
         self.episode = None;
         self.observed = None;
+        self.last_motion = None;
         self.last_event = None;
-        self.left_at = None;
+        self.outside = false;
         self.recognized = false;
     }
 
@@ -119,20 +122,20 @@ impl PetStroke {
 
     pub(super) fn leave(&mut self, time: u32) {
         if self.ordered(time) {
-            self.left_at.get_or_insert(time);
+            self.outside = true;
         }
     }
 
     fn reenter(&mut self, sample: Sample) {
-        if let Some(left) = self.left_at.take() {
-            let nearby = self.observed.is_some_and(|last| {
+        if std::mem::take(&mut self.outside)
+            && self.last_motion.is_none_or(|last| {
                 let (dx, dy) = offset(last.root, sample.root);
-                dx.hypot(dy) <= self.edge * 0.75
-            });
-            if !nearby || elapsed(sample.time, left).is_none_or(|ms| ms > MAX_GAP_MS) {
-                self.episode = None;
-                self.recognized = false;
-            }
+                dx.hypot(dy) > self.edge * 0.75
+                    || elapsed(sample.time, last.time).is_none_or(|ms| ms > MAX_GAP_MS)
+            })
+        {
+            self.episode = None;
+            self.recognized = false;
         }
     }
 
@@ -140,7 +143,7 @@ impl PetStroke {
         if self.ordered(time) {
             let sample = Sample { root, time };
             self.reenter(sample);
-            self.observed = Some(sample);
+            self.observed = Some(root);
         }
     }
 
@@ -156,7 +159,12 @@ impl PetStroke {
         }
         let sample = Sample { root, time };
         self.reenter(sample);
-        let previous = self.observed.replace(sample);
+        self.observed = Some(root);
+        let previous = self.last_motion.replace(sample);
+        if previous.is_some_and(|last| elapsed(time, last.time).is_none_or(|ms| ms > MAX_GAP_MS)) {
+            self.episode = None;
+            self.recognized = false;
+        }
         if self.recognized {
             return false;
         }
@@ -168,10 +176,10 @@ impl PetStroke {
             self.episode = None;
             return false;
         }
-        if previous.is_some_and(|last| elapsed(time, last.time).is_none_or(|ms| ms > MAX_GAP_MS))
-            || self.episode.as_ref().is_some_and(|episode| {
-                elapsed(time, episode.started).is_none_or(|ms| ms > EPISODE_MS)
-            })
+        if self
+            .episode
+            .as_ref()
+            .is_some_and(|episode| elapsed(time, episode.started).is_none_or(|ms| ms > EPISODE_MS))
         {
             self.episode = None;
         }
@@ -187,9 +195,7 @@ impl PetStroke {
     }
 
     pub(super) fn fresh_root(&self) -> Option<Point> {
-        self.observed
-            .filter(|_| self.recognized && self.left_at.is_none())
-            .map(|s| s.root)
+        self.observed.filter(|_| self.recognized && !self.outside)
     }
 
     pub(super) fn rejected(&mut self, now: Instant) {
@@ -285,6 +291,33 @@ mod tests {
         }
         assert!(!stroke.motion(p(0), 1700, now, None));
         assert!(!stroke.motion(p(40), 1800, now, None));
+    }
+
+    #[test]
+    fn crossings_never_refresh_the_last_motion_gap() {
+        let now = Instant::now();
+        let mut stroke = PetStroke::new(380);
+        let p = |x| Point::new(x, 0);
+        assert_eq!(samples(&mut stroke, &[p(0), p(40)], 100, now), 0);
+        stroke.leave(360);
+        stroke.enter(p(40), 600);
+        assert_eq!(samples(&mut stroke, &[p(0), p(40)], 610, now), 0);
+        assert_eq!(samples(&mut stroke, &[p(0), p(40)], 650, now), 1);
+
+        for extra in [0, 1] {
+            let mut stroke = PetStroke::new(380);
+            let last = u32::MAX - 100;
+            assert_eq!(samples(&mut stroke, &[p(0), p(40)], last - 20, now), 0);
+            stroke.leave(last.wrapping_add(50));
+            stroke.enter(p(40), last.wrapping_add(100));
+            stroke.leave(last.wrapping_add(150));
+            stroke.enter(p(40), last.wrapping_add(200));
+            assert!(!stroke.motion(p(0), last.wrapping_add(250 + extra), now, None));
+            assert_eq!(
+                stroke.motion(p(40), last.wrapping_add(270 + extra), now, None),
+                extra == 0
+            );
+        }
     }
 
     #[test]

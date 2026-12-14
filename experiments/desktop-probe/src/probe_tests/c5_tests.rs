@@ -718,3 +718,118 @@ fn walk_refusal_inhibition_uses_genuine_bounds_changes_or_confirmed_placement() 
     assert!(!inhibited(&runtime));
     assert_eq!(runtime.routine.as_ref().unwrap().anchor(), Some(settled));
 }
+
+// Reduced from the independent I1 review's due-decision probe.
+#[test]
+fn due_routine_actions_complete_and_rearm_through_owner_service() {
+    let start = Instant::now();
+    for (seed, first_pose) in [(3, direct::Pose::Walk), (0, direct::Pose::SitDown)] {
+        let (mut runtime, mut window) = semantic(start);
+        runtime.routine = Some(autonomy::QuietRoutine::new(seed));
+        let mut now = runtime
+            .routine_turn(&window, BOUNDS, 0, false, start)
+            .unwrap()
+            .1
+            .unwrap();
+        let mut pose_time = PERIOD;
+        let origin = window.confirmed_origin();
+        let transitions = if first_pose == direct::Pose::Walk {
+            1
+        } else {
+            2
+        };
+        for index in 0..transitions {
+            assert_eq!(
+                runtime
+                    .routine_turn(&window, BOUNDS, 0, false, now)
+                    .unwrap(),
+                (true, None)
+            );
+            let pose = if index == 0 {
+                first_pose
+            } else {
+                direct::Pose::StandUp
+            };
+            assert_eq!(return_selection(&mut runtime, pose_time, now), pose);
+            let walk_id = runtime
+                .intent
+                .as_ref()
+                .unwrap()
+                .routine_walk_step()
+                .map(|(id, _)| id);
+            if pose == direct::Pose::Walk {
+                assert_eq!(walk_id, Some(1));
+            }
+            let settled_pose = if pose == direct::Pose::SitDown {
+                direct::Pose::Sitting
+            } else {
+                direct::Pose::Idle
+            };
+            let mut returned = false;
+            for _ in 0..40 {
+                now += PERIOD;
+                runtime.intent.as_mut().unwrap().settle_arrival().unwrap();
+                if runtime
+                    .service_directed_step_with(&mut window, || now, record_request)
+                    .unwrap()
+                {
+                    let target = window.requested_origin();
+                    assert_eq!(
+                        runtime
+                            .intent
+                            .as_ref()
+                            .unwrap()
+                            .routine_walk_step()
+                            .map(|(id, _)| id),
+                        walk_id
+                    );
+                    assert_eq!(notify(&mut runtime, &mut window, target, now), None);
+                } else {
+                    pose_time += PERIOD;
+                    if return_selection(&mut runtime, pose_time, now) == settled_pose {
+                        returned = true;
+                        break;
+                    }
+                }
+                assert_eq!(
+                    runtime
+                        .routine_turn(&window, BOUNDS, 0, false, now)
+                        .unwrap(),
+                    (false, None)
+                );
+            }
+            assert!(returned);
+            assert!(
+                !runtime.intent.as_ref().unwrap().routine_ready(),
+                "terminal awaits consumption"
+            );
+            let (accepted, next) = runtime
+                .routine_turn(&window, BOUNDS, 0, false, now)
+                .unwrap();
+            assert!(!accepted);
+            assert!(runtime.intent.as_ref().unwrap().routine_ready());
+            assert_eq!(
+                runtime.intent.as_ref().unwrap().routine_choices(),
+                (settled_pose == direct::Pose::Idle, true)
+            );
+            let delay = if settled_pose == direct::Pose::Sitting {
+                45
+            } else {
+                25
+            };
+            assert!(next.unwrap() >= now + Duration::from_secs(delay));
+            assert_eq!(
+                runtime
+                    .routine_turn(&window, BOUNDS, 0, false, now)
+                    .unwrap(),
+                (false, next)
+            );
+            now = next.unwrap();
+            pose_time += PERIOD;
+        }
+        if first_pose == direct::Pose::Walk {
+            assert_ne!(window.confirmed_origin(), origin);
+            assert_eq!(runtime.routine.as_ref().unwrap().anchor(), Some(origin));
+        }
+    }
+}
