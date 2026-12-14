@@ -67,6 +67,20 @@ pub struct ManagedProbeWindow {
     pub height: u16,
 }
 
+fn body_event_mask(semantic_motion: bool) -> EventMask {
+    let mut mask = EventMask::EXPOSURE
+        | EventMask::PROPERTY_CHANGE
+        | EventMask::STRUCTURE_NOTIFY
+        | EventMask::ENTER_WINDOW
+        | EventMask::LEAVE_WINDOW
+        | EventMask::BUTTON_PRESS
+        | EventMask::BUTTON_RELEASE;
+    if semantic_motion {
+        mask |= EventMask::POINTER_MOTION;
+    }
+    mask
+}
+
 impl ManagedProbeWindow {
     /// Returns the owned body and full checked MapWindow sequence for post-map input sync.
     pub fn create(
@@ -76,7 +90,8 @@ impl ManagedProbeWindow {
         initial_origin: Point,
         initial_extent: ClientExtent,
     ) -> Result<(Self, u64), Box<dyn std::error::Error>> {
-        let body = Self::create_unmapped(conn, root, visual_id, initial_origin, initial_extent)?;
+        let body =
+            Self::create_unmapped(conn, root, visual_id, initial_origin, initial_extent, false)?;
         match body.map(conn) {
             Ok(sequence) => Ok((body, sequence)),
             Err(error) => {
@@ -95,6 +110,7 @@ impl ManagedProbeWindow {
         visual_id: Visualid,
         initial_origin: Point,
         initial_extent: ClientExtent,
+        semantic_motion: bool,
     ) -> Result<Self, crate::HostError> {
         let wire_x =
             i16::try_from(initial_origin.x).map_err(|_| "Unsupported X11 startup x coordinate")?;
@@ -117,15 +133,7 @@ impl ManagedProbeWindow {
             .background_pixel(0)
             .border_pixel(0)
             .colormap(colormap)
-            .event_mask(
-                EventMask::EXPOSURE
-                    | EventMask::PROPERTY_CHANGE
-                    | EventMask::STRUCTURE_NOTIFY
-                    | EventMask::ENTER_WINDOW
-                    | EventMask::LEAVE_WINDOW
-                    | EventMask::BUTTON_PRESS
-                    | EventMask::BUTTON_RELEASE,
-            );
+            .event_mask(body_event_mask(semantic_motion));
 
         let creation: Result<(), Box<dyn std::error::Error>> = (|| {
             conn.create_window(
@@ -768,6 +776,13 @@ impl ManagedProbeWindow {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn passive_motion_is_selected_only_for_the_semantic_route() {
+        let passive = body_event_mask(false);
+        assert_eq!(passive & EventMask::POINTER_MOTION, EventMask::NO_EVENT);
+        assert_eq!(body_event_mask(true), passive | EventMask::POINTER_MOTION);
+    }
+
     use super::*;
     use crate::geometry::Size;
     use std::cell::RefCell;

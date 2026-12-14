@@ -4,7 +4,18 @@
 //! Native grab ownership and uncertain-reply cleanup stay in the pointer tracker.
 
 use super::*;
-use x11rb::protocol::xproto::ButtonPressEvent;
+use crate::intentional::{ActionOrigin, AdmitOutcome, Command};
+use x11rb::protocol::xproto::{ButtonPressEvent, EnterNotifyEvent, MotionNotifyEvent, NotifyMode};
+
+fn stroke_event(
+    response_type: u8,
+    same_screen: bool,
+    event_root: u32,
+    root: u32,
+    buttons: u16,
+) -> bool {
+    response_type & 0x80 == 0 && same_screen && event_root == root && buttons == 0
+}
 
 enum NewBodyPress {
     Left,
@@ -62,10 +73,12 @@ impl ProbeRuntime {
         let Some(press) = self.new_body_press(event, root, right_cancelled) else {
             return Ok(());
         };
+        self.invalidate_routine();
+        self.reset_pet_stroke();
         if self
             .intent
             .as_ref()
-            .is_some_and(intentional::Intentional::walking)
+            .is_some_and(intentional::Intentional::press_interrupts)
         {
             self.interrupt_intent("body press")?;
         }
@@ -107,6 +120,196 @@ impl ProbeRuntime {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn admit_popup_action(
+        &mut self,
+        window: &ManagedProbeWindow,
+        bounds: geometry::ValidOriginBounds,
+        owner_busy: bool,
+        item: interaction::MenuItem,
+    ) -> Result<Option<AdmitOutcome>, HostError> {
+        let command = match item {
+            interaction::MenuItem::Pet => Command::Pet,
+            interaction::MenuItem::Sit => Command::Sit,
+            interaction::MenuItem::Stand => Command::Stand,
+            _ => return Err("Invalid semantic menu item".into()),
+        };
+        let host = self.settled_semantic_admission(window, bounds, owner_busy);
+        self.intent
+            .as_mut()
+            .map(|intent| intent.admit(command, ActionOrigin::Popup, host))
+            .transpose()
+    }
+
+    pub(super) fn reset_pet_stroke(&mut self) {
+        self.pending_pet = None;
+        if let Some(stroke) = &mut self.pet_stroke {
+            stroke.reset();
+        }
+    }
+
+    fn stroke_input_ready(&self) -> bool {
+        self.interaction.is_idle()
+            && !self.pointer.is_grabbed()
+            && self.accepts_input()
+            && !self.display.reconciling()
+            && self
+                .intent
+                .as_ref()
+                .is_some_and(|intent| !intent.pet_active())
+    }
+
+    pub(super) fn stroke_crossing(&mut self, ev: &EnterNotifyEvent, root: u32, entered: bool) {
+        if self.pet_stroke.is_none() {
+            return;
+        }
+        // Enter/LeaveNotify packs same-screen in bit 1 and focus in bit 0.
+        if ev.mode != NotifyMode::NORMAL
+            || !stroke_event(
+                ev.response_type,
+                ev.same_screen_focus & 0b10 != 0,
+                ev.root,
+                root,
+                held_buttons(ev.state),
+            )
+            || !self.stroke_input_ready()
+        {
+            self.reset_pet_stroke();
+            return;
+        }
+        let inside = entered && self.body_hit(Point::new(ev.event_x.into(), ev.event_y.into()));
+        let stroke = self.pet_stroke.as_mut().expect("stroke enabled");
+        if inside {
+            stroke.enter(Point::new(ev.root_x.into(), ev.root_y.into()), ev.time);
+        } else {
+            stroke.leave(ev.time);
+        }
+    }
+
+    pub(super) fn stroke_motion(
+        &mut self,
+        window: &ManagedProbeWindow,
+        bounds: geometry::ValidOriginBounds,
+        owner_busy: bool,
+        event: &MotionNotifyEvent,
+        root: u32,
+        now: Instant,
+    ) -> Result<(), HostError> {
+        if self.pet_stroke.is_none() {
+            return Ok(());
+        }
+        if !stroke_event(
+            event.response_type,
+            event.same_screen,
+            event.root,
+            root,
+            held_buttons(event.state),
+        ) || !self.stroke_input_ready()
+        {
+            self.reset_pet_stroke();
+            return Ok(());
+        }
+        let inside = self.body_hit(Point::new(event.event_x.into(), event.event_y.into()));
+        let intent = self.intent.as_ref().expect("stroke input ready");
+        let stroke = self.pet_stroke.as_mut().expect("stroke enabled");
+        if !inside {
+            stroke.leave(event.time);
+            return Ok(());
+        }
+        if !stroke.motion(
+            Point::new(event.root_x.into(), event.root_y.into()),
+            event.time,
+            now,
+            intent.pet_terminal(),
+        ) {
+            return Ok(());
+        }
+        let directed_pending = self.movement_owner == runtime_movement::MovementOwner::Directed;
+        let host = self.semantic_admission(window, bounds, owner_busy);
+        if directed_pending {
+            if let Some(step) = intent.routine_walk_step().filter(|_| {
+                self.confirmation_deadline.is_some()
+                    && intent
+                        .validate(Command::Pet, ActionOrigin::Stroke, host)
+                        .is_ok()
+            }) {
+                self.pending_pet = Some(step);
+                return Ok(());
+            }
+        }
+        self.admit_stroke(window, bounds, owner_busy, now)?;
+        Ok(())
+    }
+
+    fn admit_stroke(
+        &mut self,
+        window: &ManagedProbeWindow,
+        bounds: geometry::ValidOriginBounds,
+        owner_busy: bool,
+        now: Instant,
+    ) -> Result<bool, HostError> {
+        let host = self.settled_semantic_admission(window, bounds, owner_busy);
+        let outcome = self.intent.as_mut().expect("stroke enabled").admit(
+            Command::Pet,
+            ActionOrigin::Stroke,
+            host,
+        )?;
+        if matches!(outcome, AdmitOutcome::Accepted(_)) {
+            self.reset_pet_stroke();
+            self.invalidate_routine();
+            Ok(true)
+        } else {
+            self.pet_stroke
+                .as_mut()
+                .expect("stroke enabled")
+                .rejected(now);
+            Ok(false)
+        }
+    }
+
+    pub(super) fn service_pending_pet(
+        &mut self,
+        window: &ManagedProbeWindow,
+        bounds: geometry::ValidOriginBounds,
+        owner_busy: bool,
+        now: Instant,
+    ) -> Result<bool, HostError> {
+        let Some(step) = self.pending_pet else {
+            return Ok(false);
+        };
+        let same_walk = self
+            .intent
+            .as_ref()
+            .and_then(intentional::Intentional::routine_walk_step)
+            == Some(step);
+        if same_walk
+            && self.movement_owner == runtime_movement::MovementOwner::Directed
+            && self.confirmation_deadline.is_some()
+        {
+            return Ok(false);
+        }
+        self.pending_pet = None;
+        let inside = self
+            .pet_stroke
+            .as_ref()
+            .and_then(pet_gesture::PetStroke::fresh_root)
+            .is_some_and(|root| {
+                let origin = window.confirmed_origin();
+                self.body_hit(Point::new(
+                    root.x.saturating_sub(origin.x),
+                    root.y.saturating_sub(origin.y),
+                ))
+            });
+        if same_walk && inside && self.stroke_input_ready() {
+            self.admit_stroke(window, bounds, owner_busy, now)
+        } else {
+            self.pet_stroke
+                .as_mut()
+                .expect("stroke enabled")
+                .rejected(now);
+            Ok(false)
+        }
     }
 
     pub(super) fn apply_safety(&mut self, now: Instant, next_sequence: Option<u64>) -> bool {

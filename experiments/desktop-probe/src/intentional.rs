@@ -147,6 +147,40 @@ pub(crate) enum Terminal {
     Failed(&'static str),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActionOrigin {
+    Popup,
+    Stroke,
+    Developer,
+    Routine,
+}
+
+impl ActionOrigin {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Popup => "menu",
+            Self::Stroke => "stroke",
+            Self::Developer => "stdin",
+            Self::Routine => "routine",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AdmitOutcome {
+    Accepted(u64),
+    NoOp(u64),
+    Rejected(Rejection),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ActionOutcome {
+    pub id: u64,
+    pub origin: ActionOrigin,
+    pub command: Command,
+    pub terminal: Terminal,
+}
+
 #[derive(Debug)]
 struct Walk {
     start: Point,
@@ -261,7 +295,8 @@ impl Posture {
 
 struct Active {
     id: u64,
-    source: &'static str,
+    origin: ActionOrigin,
+    command: Command,
     action: Action,
 }
 
@@ -269,6 +304,9 @@ pub(crate) struct Intentional {
     speed: f64,
     capabilities: Capabilities,
     posture: Posture,
+    seated_by_routine: bool,
+    routine_terminal: Option<ActionOutcome>,
+    pet_terminal: Option<Instant>,
     period: Duration,
     action_id: u64,
     active: Option<Active>,
@@ -286,6 +324,9 @@ impl Intentional {
             speed,
             capabilities,
             posture: Posture::Standing,
+            seated_by_routine: false,
+            routine_terminal: None,
+            pet_terminal: None,
             period,
             action_id: 0,
             active: None,
@@ -335,30 +376,36 @@ impl Intentional {
         Ok(self.action_id)
     }
 
-    fn noop(&mut self, command: Command, source: &'static str) -> Result<(), HostError> {
+    fn noop(&mut self, command: Command, origin: ActionOrigin) -> Result<AdmitOutcome, HostError> {
         let id = self.next_action_id()?;
+        let source = origin.label();
         diagnostic(format_args!("source={source} id={id} Accepted {command:?}"));
         diagnostic(format_args!("source={source} id={id} Completed"));
-        Ok(())
+        Ok(AdmitOutcome::NoOp(id))
     }
 
-    fn accept(
-        &mut self,
-        command: Command,
-        source: &'static str,
-        action: Action,
-    ) -> Result<(), HostError> {
-        let id = self.next_action_id()?;
-        diagnostic(format_args!("source={source} id={id} Accepted {command:?}"));
-        self.active = Some(Active { id, source, action });
-        Ok(())
-    }
-
-    fn finish(&mut self, terminal: Terminal) {
+    fn finish(&mut self, terminal: Terminal, now: Instant) {
         if let Some(active) = self.active.take() {
+            let outcome = ActionOutcome {
+                id: active.id,
+                origin: active.origin,
+                command: active.command,
+                terminal,
+            };
+            if outcome.origin == ActionOrigin::Routine {
+                assert!(
+                    self.routine_terminal.is_none(),
+                    "unconsumed routine terminal"
+                );
+                self.routine_terminal = Some(outcome);
+            }
+            if outcome.command == Command::Pet {
+                self.pet_terminal = Some(now);
+            }
             diagnostic(format_args!(
                 "source={} id={} {terminal:?}",
-                active.source, active.id
+                active.origin.label(),
+                active.id
             ));
             if let Action::Walk(walk) = active.action {
                 diagnostic(format_args!(
@@ -385,12 +432,28 @@ impl Intentional {
         ]
     }
 
-    pub(crate) fn validate(&self, command: Command, host: Admission) -> Result<(), Rejection> {
-        if !host.ready || self.restoring || (host.paused && matches!(command, Command::Walk(_))) {
+    pub(crate) fn validate(
+        &self,
+        command: Command,
+        origin: ActionOrigin,
+        host: Admission,
+    ) -> Result<(), Rejection> {
+        let popup_can_restore = origin == ActionOrigin::Popup
+            && matches!(command, Command::Pet | Command::Sit | Command::Stand)
+            && self.active.is_none()
+            && self.planned.pose == self.posture.pose();
+        if !host.ready
+            || (self.restoring && !popup_can_restore)
+            || (host.paused && matches!(command, Command::Walk(_)))
+            || (origin == ActionOrigin::Routine && !self.routine_ready())
+        {
             return Err(Rejection::Busy);
         }
         let busy = match self.current_action() {
             None => false,
+            Some(Action::Walk(_)) if origin == ActionOrigin::Stroke => {
+                self.routine_walk_step().is_none() || self.walk_prerequisite()
+            }
             Some(Action::Walk(_)) => self.walk_prerequisite() && command != Command::Stop,
             Some(Action::Stop) => true,
             Some(_) => command != Command::Stop,
@@ -424,12 +487,13 @@ impl Intentional {
     pub(crate) fn admit(
         &mut self,
         command: Command,
-        source: &'static str,
+        origin: ActionOrigin,
         host: Admission,
-    ) -> Result<(), HostError> {
-        if let Err(reason) = self.validate(command, host) {
+    ) -> Result<AdmitOutcome, HostError> {
+        let source = origin.label();
+        if let Err(reason) = self.validate(command, origin, host) {
             reject(source, reason);
-            return Ok(());
+            return Ok(AdmitOutcome::Rejected(reason));
         }
         let walking = self.walking();
         let facing = self.planned.facing;
@@ -497,7 +561,7 @@ impl Intentional {
                 Action::Stand,
             ),
             Command::Pet => (Pose::Pet, facing, View::Front, Duration::ZERO, Action::Pet),
-            _ => return self.noop(command, source),
+            _ => return self.noop(command, origin),
         };
         let unchanged_walk = pose == Pose::Walk
             && self.planned.id == self.submitted.id
@@ -506,15 +570,70 @@ impl Intentional {
                 self.submitted.facing,
                 self.submitted.view,
             ) == (pose, facing, view);
+        let id = self.next_action_id()?;
         if !unchanged_walk {
             self.select(pose, facing, view, phase)?;
         }
-        self.finish(Terminal::Cancelled("superseded"));
-        self.accept(command, source, action)
+        self.finish(Terminal::Cancelled("superseded"), Instant::now());
+        self.restoring = false;
+        diagnostic(format_args!("source={source} id={id} Accepted {command:?}"));
+        self.active = Some(Active {
+            id,
+            origin,
+            command,
+            action,
+        });
+        Ok(AdmitOutcome::Accepted(id))
     }
 
     pub(crate) fn walking(&self) -> bool {
         matches!(self.current_action(), Some(Action::Walk(_)))
+    }
+
+    pub(crate) fn press_interrupts(&self) -> bool {
+        self.walking()
+            || self
+                .active
+                .as_ref()
+                .is_some_and(|a| a.origin == ActionOrigin::Routine)
+    }
+
+    pub(crate) fn routine_walk_step(&self) -> Option<(u64, u64)> {
+        let active = self.active.as_ref()?;
+        match &active.action {
+            Action::Walk(walk) if active.origin == ActionOrigin::Routine => {
+                Some((active.id, walk.requests))
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn routine_ready(&self) -> bool {
+        self.active.is_none() && !self.restoring && self.routine_terminal.is_none()
+    }
+
+    pub(crate) fn routine_choices(&self) -> (bool, bool) {
+        let posture_supported = self.capabilities.posture.is_some();
+        (
+            self.posture == Posture::Standing,
+            posture_supported && (self.posture == Posture::Standing || self.seated_by_routine),
+        )
+    }
+
+    pub(crate) fn walk_speed(&self) -> f64 {
+        self.speed
+    }
+
+    pub(crate) fn pet_active(&self) -> bool {
+        matches!(self.current_action(), Some(Action::Pet))
+    }
+
+    pub(crate) fn pet_terminal(&self) -> Option<Instant> {
+        self.pet_terminal
+    }
+
+    pub(crate) fn take_routine_terminal(&mut self) -> Option<ActionOutcome> {
+        self.routine_terminal.take()
     }
 
     fn walk(&mut self) -> Option<&mut Walk> {
@@ -551,7 +670,7 @@ impl Intentional {
     pub(crate) fn interrupt(&mut self, reason: &'static str) -> Result<(), HostError> {
         self.reject_deferred(reason);
         if self.active.is_some() {
-            self.finish(Terminal::Cancelled(reason));
+            self.finish(Terminal::Cancelled(reason), Instant::now());
             self.restore(self.posture)?;
         }
         Ok(())
@@ -560,7 +679,7 @@ impl Intentional {
     pub(crate) fn fail_walk(&mut self, reason: &'static str) -> Result<(), HostError> {
         self.reject_deferred(reason);
         if self.walking() {
-            self.finish(Terminal::Failed(reason));
+            self.finish(Terminal::Failed(reason), Instant::now());
             self.restore(self.posture)?;
         }
         Ok(())
@@ -568,7 +687,7 @@ impl Intentional {
 
     pub(crate) fn reset_standing(&mut self, reason: &'static str) -> Result<(), HostError> {
         self.reject_deferred(reason);
-        self.finish(Terminal::Cancelled(reason));
+        self.finish(Terminal::Cancelled(reason), Instant::now());
         self.restore(Posture::Standing)
     }
 
@@ -591,11 +710,14 @@ impl Intentional {
 
     pub(crate) fn close(&mut self, fatal: bool) {
         self.reject_deferred("owner closing");
-        self.finish(if fatal {
-            Terminal::Failed("owner error")
-        } else {
-            Terminal::Cancelled("owner closing")
-        });
+        self.finish(
+            if fatal {
+                Terminal::Failed("owner error")
+            } else {
+                Terminal::Cancelled("owner closing")
+            },
+            Instant::now(),
+        );
     }
 
     pub(crate) fn sample(
@@ -656,6 +778,13 @@ impl Intentional {
                 } else {
                     Posture::Sitting
                 };
+                if self.posture == Posture::Standing {
+                    self.seated_by_routine = false;
+                } else if let Some(active) =
+                    self.active.as_ref().filter(|a| a.command == Command::Sit)
+                {
+                    self.seated_by_routine = active.origin == ActionOrigin::Routine;
+                }
                 self.restoring = false;
                 if let Some((facing, view)) = self
                     .walk()
@@ -664,7 +793,7 @@ impl Intentional {
                 {
                     self.select(Pose::Walk, facing, view, Duration::ZERO)?;
                 } else {
-                    self.finish(Terminal::Completed);
+                    self.finish(Terminal::Completed, now);
                 }
             }
         }
@@ -744,7 +873,9 @@ mod tests {
     }
 
     fn sit(intent: &mut Intentional, host: Admission) {
-        intent.admit(Command::Sit, "test", host).unwrap();
+        intent
+            .admit(Command::Sit, ActionOrigin::Developer, host)
+            .unwrap();
         assert_eq!(returned(intent, PERIOD).pose, Pose::SitDown);
         let endpoint = returned(intent, PERIOD + FINITE);
         assert_eq!((endpoint.pose, endpoint.phase), (Pose::SitDown, FINITE));
@@ -755,40 +886,141 @@ mod tests {
     }
 
     #[test]
+    fn popup_noop_and_rejection_leave_restoration_and_routine_terminal_intact() {
+        let host = host(Point::new(0, 0));
+        let mut intent = Intentional::new(100.0, PERIOD, CAPS);
+        let AdmitOutcome::Accepted(id) = intent
+            .admit(Command::Sit, ActionOrigin::Routine, host)
+            .unwrap()
+        else {
+            panic!("routine Sit should start")
+        };
+        returned(&mut intent, PERIOD);
+        intent.interrupt("press").unwrap();
+        assert!(matches!(
+            intent
+                .admit(Command::Stand, ActionOrigin::Popup, host)
+                .unwrap(),
+            AdmitOutcome::NoOp(_)
+        ));
+        assert!(intent.restoring);
+        assert_eq!(
+            intent
+                .admit(Command::Sit, ActionOrigin::Routine, host)
+                .unwrap(),
+            AdmitOutcome::Rejected(Rejection::Busy)
+        );
+        assert!(matches!(
+            intent
+                .admit(Command::Pet, ActionOrigin::Popup, host)
+                .unwrap(),
+            AdmitOutcome::Accepted(_)
+        ));
+        assert!(!intent.restoring);
+        assert_eq!(intent.take_routine_terminal().unwrap().id, id);
+        assert!(intent.take_routine_terminal().is_none());
+        assert!(!intent.seated_by_routine);
+        assert_eq!(intent.pet_terminal(), None);
+        intent.interrupt("hide").unwrap();
+        let cancelled = intent.pet_terminal().unwrap();
+        intent.interrupt("hide").unwrap();
+        assert_eq!(intent.pet_terminal(), Some(cancelled));
+    }
+
+    #[test]
+    fn routine_sitting_survives_unreturned_stand_and_unsafe_physical_reset_stays_busy() {
+        let host = host(Point::new(0, 0));
+        let mut intent = Intentional::new(100.0, PERIOD, CAPS);
+        intent
+            .admit(Command::Sit, ActionOrigin::Routine, host)
+            .unwrap();
+        returned(&mut intent, PERIOD);
+        returned(&mut intent, PERIOD + FINITE);
+        assert!(!intent.seated_by_routine);
+        returned(&mut intent, PERIOD * 2 + FINITE);
+        assert!(intent.seated_by_routine);
+        assert_eq!(
+            intent.take_routine_terminal().unwrap().terminal,
+            Terminal::Completed
+        );
+        intent
+            .admit(Command::Stand, ActionOrigin::Routine, host)
+            .unwrap();
+        intent.interrupt("press").unwrap();
+        assert_eq!(
+            intent
+                .admit(Command::Pet, ActionOrigin::Popup, host)
+                .unwrap(),
+            AdmitOutcome::Rejected(Rejection::Unsupported)
+        );
+        assert!(intent.restoring);
+        assert_eq!(
+            returned(&mut intent, PERIOD * 3 + FINITE).pose,
+            Pose::Sitting
+        );
+        assert!(intent.seated_by_routine);
+        intent.reset_standing("drag").unwrap();
+        assert_eq!(
+            intent
+                .admit(Command::Stand, ActionOrigin::Popup, host)
+                .unwrap(),
+            AdmitOutcome::Rejected(Rejection::Busy)
+        );
+        assert!(intent.seated_by_routine);
+        assert_eq!(returned(&mut intent, PERIOD * 4 + FINITE).pose, Pose::Idle);
+        assert!(!intent.seated_by_routine);
+    }
+
+    #[test]
     fn failed_prerequisite_or_interrupted_endpoint_preserves_committed_posture() {
         let host = host(Point::new(0, 0));
         let mut intent = Intentional::new(100.0, PERIOD, CAPS);
-        intent.admit(Command::Sit, "test", host).unwrap();
+        intent
+            .admit(Command::Sit, ActionOrigin::Developer, host)
+            .unwrap();
         returned(&mut intent, PERIOD);
         returned(&mut intent, FINITE + PERIOD);
         assert_eq!(intent.planned.pose, Pose::Sitting);
-        assert_eq!(intent.validate(Command::Pet, host), Err(Rejection::Busy));
+        assert_eq!(
+            intent.validate(Command::Pet, ActionOrigin::Developer, host),
+            Err(Rejection::Busy)
+        );
         let id = intent.active.as_ref().unwrap().id;
         // Stop is a genuine no-op and must leave the transition active.
-        intent.admit(Command::Stop, "test", host).unwrap();
+        intent
+            .admit(Command::Stop, ActionOrigin::Developer, host)
+            .unwrap();
         assert_eq!(intent.active.as_ref().unwrap().id, id);
         intent.interrupt("layout").unwrap();
-        assert_eq!(intent.validate(Command::Stop, host), Err(Rejection::Busy));
+        assert_eq!(
+            intent.validate(Command::Stop, ActionOrigin::Developer, host),
+            Err(Rejection::Busy)
+        );
         assert_eq!(returned(&mut intent, FINITE + PERIOD * 2).pose, Pose::Idle);
         assert_eq!(intent.posture, Posture::Standing);
 
         let mut intent = Intentional::new(100.0, PERIOD, CAPS);
         sit(&mut intent, host);
         let walk = Command::Walk(Point::new(15, -40));
-        intent.admit(walk, "test", host).unwrap();
+        intent.admit(walk, ActionOrigin::Developer, host).unwrap();
         assert_eq!(
             returned(&mut intent, FINITE + PERIOD * 3).pose,
             Pose::StandUp
         );
         assert!(intent.deadline().is_none());
         assert_eq!(
-            intent.validate(Command::Turn(Facing::Left), host),
+            intent.validate(Command::Turn(Facing::Left), ActionOrigin::Developer, host),
             Err(Rejection::Busy)
         );
         returned(&mut intent, FINITE * 2 + PERIOD * 3);
         assert_eq!(intent.posture, Posture::Sitting);
-        intent.admit(Command::Stop, "test", host).unwrap();
-        assert_eq!(intent.validate(Command::Stop, host), Err(Rejection::Busy));
+        intent
+            .admit(Command::Stop, ActionOrigin::Developer, host)
+            .unwrap();
+        assert_eq!(
+            intent.validate(Command::Stop, ActionOrigin::Developer, host),
+            Err(Rejection::Busy)
+        );
         assert_eq!(
             returned(&mut intent, FINITE * 2 + PERIOD * 4).pose,
             Pose::Sitting
@@ -803,14 +1035,18 @@ mod tests {
         let mut intent = Intentional::new(100.0, PERIOD, CAPS);
         sit(&mut intent, host);
         let zero = Command::Walk(host.origin);
-        intent.admit(zero, "test", host).unwrap();
+        intent.admit(zero, ActionOrigin::Developer, host).unwrap();
         assert_eq!(intent.posture, Posture::Sitting);
         assert_eq!(
-            intent.validate(Command::Pet, host),
+            intent.validate(Command::Pet, ActionOrigin::Developer, host),
             Err(Rejection::Unsupported)
         );
         intent
-            .admit(Command::Walk(Point::new(20, -45)), "test", host)
+            .admit(
+                Command::Walk(Point::new(20, -45)),
+                ActionOrigin::Developer,
+                host,
+            )
             .unwrap();
         returned(&mut intent, FINITE + PERIOD * 3);
         returned(&mut intent, FINITE * 2 + PERIOD * 3);
@@ -834,7 +1070,9 @@ mod tests {
     fn retained_sample_and_retry_leave_reaction_pending_until_endpoint_and_idle_return() {
         let host = host(Point::new(0, 0));
         let mut intent = Intentional::new(100.0, PERIOD, CAPS);
-        intent.admit(Command::Pet, "test", host).unwrap();
+        intent
+            .admit(Command::Pet, ActionOrigin::Developer, host)
+            .unwrap();
         assert_eq!(
             intent.sample(PERIOD, Duration::ZERO).unwrap(),
             Selection::default()
@@ -843,8 +1081,14 @@ mod tests {
         // No returned receipt for a retry.
         assert_eq!(intent.sample(PERIOD * 2, PERIOD).unwrap(), attempted);
         assert_eq!(returned(&mut intent, PERIOD * 2), attempted);
-        assert_eq!(intent.validate(Command::Pet, host), Err(Rejection::Busy));
-        assert_eq!(intent.validate(Command::Poke, host), Err(Rejection::Busy));
+        assert_eq!(
+            intent.validate(Command::Pet, ActionOrigin::Developer, host),
+            Err(Rejection::Busy)
+        );
+        assert_eq!(
+            intent.validate(Command::Poke, ActionOrigin::Developer, host),
+            Err(Rejection::Busy)
+        );
         assert_eq!(returned(&mut intent, PERIOD * 2 + FINITE).phase, FINITE);
         assert!(intent.active.is_some());
         assert_eq!(
@@ -857,7 +1101,7 @@ mod tests {
         assert_eq!(returned(&mut intent, PERIOD * 3 + FINITE).pose, Pose::Idle);
         assert!(intent.active.is_none());
         assert_eq!(
-            intent.validate(Command::Poke, host),
+            intent.validate(Command::Poke, ActionOrigin::Developer, host),
             Err(Rejection::Unsupported)
         );
     }
@@ -870,12 +1114,16 @@ mod tests {
         intent.reset_standing("ground fall").unwrap();
         intent.interrupt("hidden").unwrap();
         assert_eq!(intent.posture, Posture::Sitting);
-        assert_eq!(intent.validate(Command::Stop, host), Err(Rejection::Busy));
+        assert_eq!(
+            intent.validate(Command::Stop, ActionOrigin::Developer, host),
+            Err(Rejection::Busy)
+        );
         assert_eq!(returned(&mut intent, FINITE + PERIOD * 4).pose, Pose::Idle);
         assert_eq!(intent.posture, Posture::Standing);
         assert_eq!(
             intent.validate(
                 Command::Stop,
+                ActionOrigin::Developer,
                 Admission {
                     ready: false,
                     ..host
@@ -883,7 +1131,9 @@ mod tests {
             ),
             Err(Rejection::Busy)
         );
-        assert!(intent.validate(Command::Pet, host).is_ok());
+        assert!(intent
+            .validate(Command::Pet, ActionOrigin::Developer, host)
+            .is_ok());
     }
 
     #[test]
@@ -891,18 +1141,30 @@ mod tests {
         let start = host(Point::new(0, 0));
         let mut intent = Intentional::new(100.0, PERIOD, CAPS);
         intent
-            .admit(Command::Walk(Point::new(60, -1)), "test", start)
+            .admit(
+                Command::Walk(Point::new(60, -1)),
+                ActionOrigin::Developer,
+                start,
+            )
             .unwrap();
         returned(&mut intent, PERIOD);
         let gait = returned(&mut intent, PERIOD * 2);
         let original_id = intent.active.as_ref().unwrap().id;
         intent
-            .admit(Command::Walk(Point::new(101, 0)), "test", start)
+            .admit(
+                Command::Walk(Point::new(101, 0)),
+                ActionOrigin::Developer,
+                start,
+            )
             .unwrap();
         assert_eq!(intent.active.as_ref().unwrap().id, original_id);
         let settled = host(Point::new(10, 0));
         intent
-            .admit(Command::Walk(Point::new(10, -60)), "test", settled)
+            .admit(
+                Command::Walk(Point::new(10, -60)),
+                ActionOrigin::Developer,
+                settled,
+            )
             .unwrap();
         assert_ne!(intent.active.as_ref().unwrap().id, original_id);
         assert_eq!(intent.sample(PERIOD * 2, Duration::ZERO).unwrap(), gait);
@@ -914,10 +1176,17 @@ mod tests {
         );
         assert_eq!(intent.walk().unwrap().start, settled.origin);
         intent
-            .admit(Command::Turn(Facing::Right), "test", settled)
+            .admit(
+                Command::Turn(Facing::Right),
+                ActionOrigin::Developer,
+                settled,
+            )
             .unwrap();
         assert!(!intent.walking());
-        assert_eq!(intent.validate(Command::Sit, settled), Err(Rejection::Busy));
+        assert_eq!(
+            intent.validate(Command::Sit, ActionOrigin::Developer, settled),
+            Err(Rejection::Busy)
+        );
         assert_eq!(returned(&mut intent, PERIOD * 4).pose, Pose::Idle);
         assert!(intent.active.is_none());
     }
@@ -1023,9 +1292,15 @@ mod tests {
             bounds: ValidOriginBounds::new(10, 10, 10, 10),
             ..host(origin)
         };
-        assert!(intent.validate(Command::Walk(origin), exact).is_ok());
+        assert!(intent
+            .validate(Command::Walk(origin), ActionOrigin::Developer, exact)
+            .is_ok());
         assert_eq!(
-            intent.validate(Command::Walk(Point::new(10, 9)), exact),
+            intent.validate(
+                Command::Walk(Point::new(10, 9)),
+                ActionOrigin::Developer,
+                exact
+            ),
             Err(Rejection::InvalidTarget)
         );
     }

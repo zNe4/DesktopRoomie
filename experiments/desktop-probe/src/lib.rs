@@ -724,7 +724,7 @@ fn start_body(
     }
 
     // Save each successful resource immediately so all later failures reach ordered cleanup.
-    if direct.is_some() {
+    if let Some(launch) = direct.as_ref() {
         direct::validate_extent(extent)?;
         *body_resource = Some(ManagedProbeWindow::create_unmapped(
             conn,
@@ -732,6 +732,7 @@ fn start_body(
             alpha_vis.visual_id,
             requested_origin,
             extent,
+            launch.intent.semantics,
         )?);
     } else {
         let (body, map_sequence) = ManagedProbeWindow::create(
@@ -774,6 +775,15 @@ fn start_body(
         runtime.direct = Some(state);
         runtime.ground = launch.movement.ground();
         runtime.intent_options = launch.intent;
+        if launch.intent.semantics {
+            runtime.pet_stroke = Some(pet_gesture::PetStroke::new(body_size.width));
+        }
+        if autonomy_enabled(launch.intent, runtime.preferences.as_ref()) {
+            let seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(u64::from(probe_window.window), |t| t.as_nanos() as u64);
+            runtime.routine = Some(autonomy::QuietRoutine::new(seed));
+        }
         runtime.movement_period = launch.movement.period();
         runtime.developer_input = launch.controller.take();
     } else {
@@ -1082,6 +1092,15 @@ impl Startup {
     }
 }
 
+fn autonomy_enabled(
+    intent: direct::IntentOptions,
+    preferences: Option<&settings::Preferences>,
+) -> bool {
+    intent.semantics
+        && !intent.stdin
+        && preferences.is_some_and(settings::Preferences::autonomy_enabled)
+}
+
 struct ProbeRuntime {
     preferences: Option<settings::Preferences>,
     startup: Option<Startup>,
@@ -1093,6 +1112,9 @@ struct ProbeRuntime {
     ground: Option<movement::GroundMovement>,
     movement_owner: runtime_movement::MovementOwner,
     intent: Option<intentional::Intentional>,
+    pet_stroke: Option<pet_gesture::PetStroke>,
+    pending_pet: Option<(u64, u64)>, // Active routine Walk ID and its outstanding step number.
+    routine: Option<autonomy::QuietRoutine>,
     intent_options: direct::IntentOptions,
     movement_period: Duration,
     developer_input: Option<developer_input::Controller>,
@@ -1234,8 +1256,10 @@ macro_rules! frame_host_state {
     };
 }
 
+mod autonomy;
 mod developer_input;
 mod intentional;
+mod pet_gesture;
 mod runtime_input;
 mod runtime_presentation;
 
@@ -1257,6 +1281,9 @@ impl ProbeRuntime {
             ground: None,
             movement_owner: runtime_movement::MovementOwner::None,
             intent: None,
+            pet_stroke: None,
+            pending_pet: None,
+            routine: None,
             intent_options: direct::IntentOptions::default(),
             movement_period: movement::MovementSettings::default().period(),
             developer_input: None,
@@ -1482,6 +1509,8 @@ impl ProbeRuntime {
         window: &mut ManagedProbeWindow,
         release: impl FnOnce(&mut PointerCaptureTracker) -> Result<(), HostError>,
     ) -> Result<(), HostError> {
+        self.reset_pet_stroke();
+        self.invalidate_routine();
         let interruption = if self.movement_owner == runtime_movement::MovementOwner::Directed {
             self.interrupt_intent("movement retired")
         } else {
@@ -5034,6 +5063,8 @@ impl<C: Connection> BringHereHost for NativeHere<'_, '_, C> {
             .as_ref()
             .expect("Fresh accepted Here layout gates enable");
         let h = &mut self.visibility;
+        h.runtime
+            .observe_routine_bounds(*h.bounds, layout.valid_origins);
         *h.bounds = layout.valid_origins;
         *h.area = layout.usable_area;
         let input = InputPlacement {
@@ -5378,6 +5409,7 @@ impl<C: Connection> VisibilityHost for NativeVisibility<'_, C> {
         if self.runtime.direct.is_some() {
             self.runtime.display.observe_workarea(&layout);
         }
+        self.runtime.observe_routine_bounds(*self.bounds, bounds);
         *self.bounds = bounds;
         *self.area = layout.usable_area;
         Ok(ShowPlacement {
@@ -5449,6 +5481,8 @@ impl<C: Connection> VisibilityHost for NativeVisibility<'_, C> {
         if layout.body_size != self.runtime.committed_size()? {
             return Err("Recover placement lost its committed body extent".into());
         }
+        self.runtime
+            .observe_routine_bounds(*self.bounds, layout.valid_origins);
         *self.bounds = layout.valid_origins;
         *self.area = layout.usable_area;
         self.window.query_actual_root_geometry(self.conn, self.root)
@@ -5834,7 +5868,12 @@ fn route_owner_request<C: Connection>(
             )
         },
         |owner, host| {
-            if owner.active().is_some() {
+            if let Some(op) = owner.active() {
+                if user_placement(op) {
+                    if let Some(routine) = &mut host.runtime.routine {
+                        routine.placement(None);
+                    }
+                }
                 // Admission and terminal completion can both happen in this
                 // call, so the next event boundary alone cannot see the pause.
                 host.runtime.interrupt_frame_eligibility(Instant::now())?;
@@ -5905,6 +5944,14 @@ fn interrupted_control(
         Command::Show => show_result(op, control::Status::Failed, reason, None),
         Command::Hide => unreachable!("Hide remains admitted"),
     }
+}
+
+fn user_placement(op: &control::ActiveOperation) -> bool {
+    matches!(op.origin, control::Origin::Ipc(_) | control::Origin::Popup)
+        && matches!(
+            op.command,
+            control::Command::Send | control::Command::BringHere | control::Command::Recover
+        )
 }
 
 impl ProbeRuntime {
@@ -5983,6 +6030,14 @@ impl ProbeRuntime {
         op: &control::ActiveOperation,
         status: control::Status,
     ) -> Result<(), HostError> {
+        if user_placement(op) {
+            if let Some(routine) = &mut self.routine {
+                routine.placement(
+                    (status == control::Status::Success)
+                        .then_some(op.placement.destination_desktop),
+                );
+            }
+        }
         if status == control::Status::Success {
             if let Some(p) = &mut self.preferences {
                 p.confirmed(
@@ -7068,6 +7123,9 @@ fn run_probe(
             if runtime.rejects_body_event(&event, window.window, sequence) {
                 continue;
             }
+            if matches!(event, Event::ButtonPress(_) | Event::ButtonRelease(_)) {
+                runtime.reset_pet_stroke();
+            }
             // Preserve the original fatal diagnostic even if release/cleanup also fails.
             if let Event::Error(error) = &event {
                 return Err(format!("Asynchronous X11 error: {error:?}").into());
@@ -7268,23 +7326,12 @@ fn run_probe(
                                 continue;
                             }
                             if let MenuOutcome::Semantic(item) = outcome {
-                                let command = match item {
-                                    interaction::MenuItem::Pet => intentional::Command::Pet,
-                                    interaction::MenuItem::Sit => intentional::Command::Sit,
-                                    interaction::MenuItem::Stand => intentional::Command::Stand,
-                                    _ => return Err("Invalid semantic menu item".into()),
-                                };
-                                let host = runtime.semantic_admission(
+                                runtime.admit_popup_action(
                                     window,
                                     bounds,
-                                    owner.active().is_some()
-                                        || owner.is_starting()
-                                        || runtime.movement_owner
-                                            == runtime_movement::MovementOwner::Directed,
-                                );
-                                if let Some(intent) = &mut runtime.intent {
-                                    intent.admit(command, "menu", host)?;
-                                }
+                                    owner.active().is_some() || owner.is_starting(),
+                                    item,
+                                )?;
                             }
                         }
                     }
@@ -7321,7 +7368,9 @@ fn run_probe(
                         };
                     usable_area = layout.usable_area;
                     current_desktop = layout.current_desktop;
-                    bounds = checked_probe_bounds(usable_area, runtime.committed_size()?)?;
+                    let next_bounds = checked_probe_bounds(usable_area, runtime.committed_size()?)?;
+                    runtime.observe_routine_bounds(bounds, next_bounds);
+                    bounds = next_bounds;
                     if direct.is_some() {
                         runtime.display.observe_workarea(&layout);
                     }
@@ -7402,7 +7451,24 @@ fn run_probe(
                         }
                     }
                 }
-                Event::MotionNotify(ev) if ev.event == window.window && runtime.accepts_input() => {
+                Event::EnterNotify(ev) if ev.event == window.window => {
+                    runtime.stroke_crossing(&ev, root, true)
+                }
+                Event::LeaveNotify(ev) if ev.event == window.window => {
+                    runtime.stroke_crossing(&ev, root, false)
+                }
+                Event::MotionNotify(ev) if ev.event == window.window => {
+                    runtime.stroke_motion(
+                        window,
+                        bounds,
+                        owner.active().is_some() || owner.is_starting(),
+                        &ev,
+                        root,
+                        Instant::now(),
+                    )?;
+                    if !runtime.accepts_input() {
+                        continue;
+                    }
                     let was_dragging = runtime.interaction.is_dragging();
                     if let HostAction::MoveWindow { target } = runtime.interaction.handle_motion(
                         Point::new(ev.root_x.into(), ev.root_y.into()),
@@ -7411,6 +7477,9 @@ fn run_probe(
                     ) {
                         if !was_dragging {
                             runtime.reset_intent_standing("drag started")?;
+                            if let Some(routine) = &mut runtime.routine {
+                                routine.placement(None);
+                            }
                             println!("[INPUT] Drag started; target origin {target}");
                         }
                         runtime.pending_move = Some(target);
@@ -7713,6 +7782,7 @@ fn run_probe(
             .min();
         let mut direct_deadline = None;
         let mut movement_deadline = None;
+        let mut routine_deadline = None;
         let owner_busy = owner.active().is_some();
         let display_can_service =
             !owner_busy && runtime.layers.pending().is_none() && runtime.correction.is_none();
@@ -7875,6 +7945,37 @@ fn run_probe(
                         continue;
                     }
                 }
+                if !owner.is_starting()
+                    && (runtime.pending_pet.is_some() || runtime.routine.is_some())
+                {
+                    // Ground/developer work may have consumed time or buffered input.
+                    if let Some(event) = conn.poll_for_event_with_sequence()? {
+                        buffered_event = Some(event);
+                        continue;
+                    }
+                    let now = Instant::now();
+                    if probe_deadline(runtime, duration_deadline)
+                        .into_iter()
+                        .chain(remote_deadline(owner))
+                        .any(|at| now >= at)
+                    {
+                        continue;
+                    }
+                    if runtime.service_pending_pet(window, bounds, owner.active().is_some(), now)? {
+                        continue;
+                    }
+                    let (accepted, deadline) = runtime.routine_turn(
+                        window,
+                        bounds,
+                        current_desktop,
+                        owner.active().is_some(),
+                        now,
+                    )?;
+                    if accepted {
+                        continue;
+                    }
+                    routine_deadline = deadline;
+                }
                 if movement_ready && movement_deadline.is_none() {
                     if let Some(intent) = &mut runtime.intent {
                         intent.settle_arrival()?;
@@ -7970,6 +8071,7 @@ fn run_probe(
             .into_iter()
             .chain(presentation_deadline)
             .chain(movement_deadline)
+            .chain(routine_deadline)
             .chain(direct_startup_deadline)
             // Control and correction deadlines are already in host_deadline.
             .chain(

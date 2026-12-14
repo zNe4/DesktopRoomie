@@ -4,6 +4,10 @@ The opt-in direct semantic path uses [intentional state](../experiments/desktop-
 the [direct presenter interface](../experiments/desktop-probe/src/direct.rs) and
 [developer stdin](../experiments/desktop-probe/src/developer_input.rs). Native
 steps still use [ordinary movement settlement](../experiments/desktop-probe/src/runtime_movement.rs).
+The [stroke detector](../experiments/desktop-probe/src/pet_gesture.rs) and
+[quiet routine](../experiments/desktop-probe/src/autonomy.rs) use the same action
+boundary. [C5 host tests](../experiments/desktop-probe/src/probe_tests/c5_tests.rs)
+exercise popup replacement, stroke admission and step settlement.
 
 Use these entry points to find the implementation and its existing checks. The
 [architecture](ARCHITECTURE.md), [invariants](INVARIANTS.md) and [mission records](INDEX.md)
@@ -22,5 +26,7 @@ From the public root, run the probe test suites with the checked-in lockfile.
 
 ```sh
 cargo test --locked --manifest-path experiments/desktop-probe/Cargo.toml
-cargo test --locked --manifest-path experiments/desktop-probe/Cargo.toml --features managed-supervisor-fixture
+cargo build --locked --manifest-path experiments/gpu-worker/Cargo.toml -p roomie-worker-supervisor --bin fake-worker
+DESKTOPROOMIE_MANAGED_FIXTURE="$PWD/experiments/gpu-worker/target/debug/fake-worker" \
+  cargo test --locked --manifest-path experiments/desktop-probe/Cargo.toml --features managed-supervisor-fixture
 ```

@@ -832,6 +832,7 @@ impl<C: Connection> NativeVisibility<'_, C> {
             // Keep the invalidation even if visibility still needs settling.
             self.runtime.display.redrawn = false;
         }
+        self.runtime.observe_routine_bounds(*self.bounds, bounds);
         *self.bounds = bounds;
         *self.area = layout.usable_area;
         *turn.desktop = layout.current_desktop;

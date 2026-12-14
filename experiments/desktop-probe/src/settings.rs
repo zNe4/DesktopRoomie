@@ -161,8 +161,10 @@ fn parse(bytes: &[u8]) -> Option<BTreeMap<String, String>> {
         }
         let (k, v) = line.split_once('=')?;
         let k = k.trim();
-        if !matches!(k, "version" | "workspace" | "layer_policy" | "origin")
-            && !KEYS.iter().any(|(key, _)| *key == k)
+        if !matches!(
+            k,
+            "version" | "workspace" | "layer_policy" | "origin" | "autonomy"
+        ) && !KEYS.iter().any(|(key, _)| *key == k)
         {
             return None;
         }
@@ -177,6 +179,8 @@ pub struct Preferences {
     path: PathBuf,
     expected: Option<Vec<u8>>,
     pub(crate) writable: bool,
+    canonical_daily: bool,
+    valid: bool,
     values: BTreeMap<String, String>,
     pub(crate) forced: Option<Command>,
     pub(crate) workspace: Option<u32>,
@@ -184,11 +188,13 @@ pub struct Preferences {
     dirty: bool,
 }
 impl Preferences {
-    pub fn load(path: PathBuf, writable: bool) -> Self {
+    pub fn load(path: PathBuf, canonical_daily: bool) -> Self {
         let mut prefs = Self {
             path,
             expected: None,
-            writable,
+            writable: canonical_daily,
+            canonical_daily,
+            valid: true,
             values: BTreeMap::new(),
             forced: Some(Command::LayerAbove),
             workspace: None,
@@ -209,6 +215,13 @@ impl Preferences {
                 prefs.invalid(&e.to_string());
                 return prefs;
             }
+        }
+        if prefs
+            .values
+            .get("autonomy")
+            .is_some_and(|v| v != "on" && v != "off")
+        {
+            prefs.invalid("autonomy");
         }
         match prefs.values.get("layer_policy").map(String::as_str) {
             None | Some("force-above") => (),
@@ -237,7 +250,15 @@ impl Preferences {
     pub fn is_writable(&self) -> bool {
         self.writable
     }
+    pub(crate) fn autonomy_enabled(&self) -> bool {
+        self.valid
+            && self
+                .values
+                .get("autonomy")
+                .map_or(self.canonical_daily, |v| v == "on")
+    }
     fn invalid(&mut self, key: &str) {
+        self.valid = false;
         eprintln!("[SETTINGS] Invalid {key}, using defaults for affected values. Read-only for this launch.");
         self.writable = false;
     }
@@ -316,6 +337,11 @@ impl Preferences {
             if let Some(v) = self.value(k) {
                 buf.push_str(&format!("{k}={v}\n"))
             }
+        }
+        match self.values.get("autonomy").map(String::as_str) {
+            Some("off") => buf.push_str("autonomy=off\n"),
+            Some("on") if !self.canonical_daily => buf.push_str("autonomy=on\n"),
+            _ => {}
         }
         let policy = match self.forced {
             None => "character",
@@ -483,6 +509,80 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), edited);
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
+    #[test]
+    fn autonomy_activation_and_encoding_preserve_canonical_default_and_explicit_values() {
+        let path = fixture("autonomy");
+        fs::create_dir(path.parent().unwrap()).unwrap();
+        let enabled = |prefs: Option<&Preferences>, semantics, stdin| {
+            crate::autonomy_enabled(
+                crate::direct::IntentOptions {
+                    semantics,
+                    stdin,
+                    ..Default::default()
+                },
+                prefs,
+            )
+        };
+        let missing = Preferences::load(path.clone(), true);
+        assert!(enabled(Some(&missing), true, false));
+        assert!(!enabled(
+            Some(&Preferences::load(path.clone(), false)),
+            true,
+            false
+        ));
+        assert!(!enabled(None, true, false));
+        assert!(!enabled(Some(&missing), true, true));
+        assert!(!enabled(Some(&missing), false, false));
+        for (value, daily, expected, encoded) in [
+            ("", true, true, None),
+            ("autonomy=on\n", true, true, None),
+            ("autonomy=off\n", true, false, Some("off")),
+            ("", false, false, None),
+            ("autonomy=on\n", false, true, Some("on")),
+            ("autonomy=off\n", false, false, Some("off")),
+        ] {
+            fs::write(&path, format!("version=1\n{value}")).unwrap();
+            let mut prefs = Preferences::load(path.clone(), daily);
+            assert_eq!(enabled(Some(&prefs), true, false), expected);
+            assert!(!enabled(Some(&prefs), true, true));
+            let bytes = prefs.encode();
+            let encoded_map = parse(&bytes).unwrap();
+            assert_eq!(encoded_map.get("autonomy").map(String::as_str), encoded);
+            fs::write(&path, bytes).unwrap();
+            assert_eq!(
+                Preferences::load(path.clone(), daily).autonomy_enabled(),
+                expected
+            );
+            prefs.read_only();
+            assert_eq!(prefs.autonomy_enabled(), expected);
+        }
+        for invalid in [
+            "version=1\nautonomy=maybe\n",
+            "version=1\nunknown=key\n",
+            "version=2",
+        ] {
+            fs::write(&path, invalid).unwrap();
+            let mut prefs = Preferences::load(path.clone(), true);
+            assert!(!prefs.autonomy_enabled());
+            assert!(!prefs.is_writable());
+            prefs.character();
+            prefs.save();
+            assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+        }
+        fs::write(&path, "version=1\ncanvas_size=broken\n").unwrap();
+        let mut prefs = Preferences::load(path.clone(), true);
+        // The direct launcher validates these existing keys and reports its fallback.
+        prefs.fallback(&["canvas_size"]);
+        assert!(!prefs.autonomy_enabled());
+        assert_eq!(prefs.value("canvas_size").as_deref(), Some("380"));
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let prefs = Preferences::load(path.clone(), true);
+        assert!(!prefs.autonomy_enabled());
+        assert!(!prefs.is_writable());
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
     #[test]
     fn daily_bounded_invalid_alternate_and_canonical() {
         let path = fixture("parse");

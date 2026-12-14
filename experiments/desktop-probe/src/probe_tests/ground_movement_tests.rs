@@ -1026,7 +1026,11 @@ fn failed_directed_step_rejects_deferred_line_and_requires_matching_idle_restore
         let host = runtime.semantic_admission(&window, BOUNDS, false);
         let intent = runtime.intent.as_ref().unwrap();
         assert_eq!(
-            intent.validate(intentional::Command::Stop, host),
+            intent.validate(
+                intentional::Command::Stop,
+                intentional::ActionOrigin::Developer,
+                host
+            ),
             Err(intentional::Rejection::Busy)
         );
         assert_eq!(
@@ -1046,7 +1050,11 @@ fn failed_directed_step_rejects_deferred_line_and_requires_matching_idle_restore
             .intent
             .as_ref()
             .unwrap()
-            .validate(intentional::Command::Stop, host)
+            .validate(
+                intentional::Command::Stop,
+                intentional::ActionOrigin::Developer,
+                host
+            )
             .is_ok());
     }
 }
@@ -1066,7 +1074,11 @@ fn only_deliberate_drag_can_rearm_refused_ground_after_directed_confirmation() {
         .intent
         .as_mut()
         .unwrap()
-        .admit(intentional::Command::Walk(target), "test", host)
+        .admit(
+            intentional::Command::Walk(target),
+            intentional::ActionOrigin::Developer,
+            host,
+        )
         .unwrap();
     return_selection(&mut runtime, PERIOD, now);
     runtime
@@ -1140,7 +1152,11 @@ fn unexpected_live_origin_between_directed_requests_retires_the_old_path() {
         .intent
         .as_mut()
         .unwrap()
-        .admit(intentional::Command::Walk(target), "test", host)
+        .admit(
+            intentional::Command::Walk(target),
+            intentional::ActionOrigin::Developer,
+            host,
+        )
         .unwrap();
     return_selection(&mut runtime, PERIOD, now);
     assert!(runtime
@@ -1221,7 +1237,11 @@ fn semantic_redundant_layout_retention_requires_a_walk_and_settled_obligations()
         .intent
         .as_mut()
         .unwrap()
-        .admit(intentional::Command::Pet, "test", host)
+        .admit(
+            intentional::Command::Pet,
+            intentional::ActionOrigin::Developer,
+            host,
+        )
         .unwrap();
     assert_eq!(
         return_selection(&mut runtime, PERIOD, now),
@@ -1237,7 +1257,7 @@ fn semantic_redundant_layout_retention_requires_a_walk_and_settled_obligations()
         .intent
         .as_mut()
         .unwrap()
-        .admit(walk, "test", host)
+        .admit(walk, intentional::ActionOrigin::Developer, host)
         .unwrap();
     assert_eq!(
         return_selection(&mut runtime, PERIOD, now),
@@ -1295,10 +1315,18 @@ fn daily_pause_retires_late_step_preserves_drag_allows_pet_and_resumes_fresh() {
         },
     );
     assert!(intent
-        .validate(intentional::Command::Pet, admission)
+        .validate(
+            intentional::Command::Pet,
+            intentional::ActionOrigin::Developer,
+            admission
+        )
         .is_ok());
     assert!(intent
-        .validate(intentional::Command::Walk(manual), admission)
+        .validate(
+            intentional::Command::Walk(manual),
+            intentional::ActionOrigin::Developer,
+            admission
+        )
         .is_err());
     r.pause_movement(&mut w, false).unwrap();
     assert!(snapshot(&mut r, &mut w, BOUNDS, Some(manual), later));
@@ -1405,3 +1433,6 @@ fn daily_developer_forced_busy_character_and_paused_walk() {
         .service_directed_step_with(&mut w, || t + Duration::from_secs(1), record_request)
         .unwrap());
 }
+
+#[path = "c5_tests.rs"]
+mod c5_tests;

@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::geometry::{Rect, ValidOriginBounds};
+use crate::intentional::{ActionOrigin, AdmitOutcome};
 use crate::movement::GroundMovement;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -107,6 +108,7 @@ impl ProbeRuntime {
         next_bounds: ValidOriginBounds,
         current_desktop: u32,
     ) -> bool {
+        self.observe_routine_bounds(*placement.bounds, next_bounds);
         let changed = placement.update(next_bounds, current_desktop);
         if changed {
             self.interrupt_ground(window);
@@ -162,8 +164,13 @@ impl ProbeRuntime {
         self.confirmation_deadline = None;
         match std::mem::take(&mut self.movement_owner) {
             MovementOwner::Drag if target.is_some() => {
-                if self.preferences.is_some() && target == Some(origin) {
-                    self.drag_save = Some(origin)
+                if target == Some(origin) {
+                    if self.preferences.is_some() {
+                        self.drag_save = Some(origin);
+                    }
+                    if let Some(routine) = &mut self.routine {
+                        routine.placed(origin);
+                    }
                 }
                 if let Some(ground) = &mut self.ground {
                     ground.drag_completed();
@@ -207,6 +214,7 @@ impl ProbeRuntime {
         target_was_pending: bool,
         reason: &'static str,
     ) -> Result<(), HostError> {
+        self.reset_pet_stroke();
         if target_was_pending {
             if let Some(ground) = &mut self.ground {
                 ground.refuse();
@@ -378,12 +386,16 @@ impl ProbeRuntime {
     }
 
     pub(super) fn interrupt_intent(&mut self, reason: &'static str) -> Result<(), HostError> {
+        self.reset_pet_stroke();
+        self.invalidate_routine();
         self.intent
             .as_mut()
             .map_or(Ok(()), |intent| intent.interrupt(reason))
     }
 
     pub(super) fn reset_intent_standing(&mut self, reason: &'static str) -> Result<(), HostError> {
+        self.reset_pet_stroke();
+        self.invalidate_routine();
         self.intent
             .as_mut()
             .map_or(Ok(()), |intent| intent.reset_standing(reason))
@@ -472,11 +484,99 @@ impl ProbeRuntime {
         }
     }
 
+    pub(super) fn settled_semantic_admission(
+        &self,
+        window: &ManagedProbeWindow,
+        bounds: ValidOriginBounds,
+        owner_busy: bool,
+    ) -> intentional::Admission {
+        let mut host = self.semantic_admission(
+            window,
+            bounds,
+            owner_busy || self.movement_owner == MovementOwner::Directed,
+        );
+        host.origin = window.confirmed_origin();
+        host.ready &= !self.display.reconciling();
+        host
+    }
+
+    pub(super) fn invalidate_routine(&mut self) {
+        if let Some(routine) = &mut self.routine {
+            routine.invalidate();
+        }
+    }
+
+    pub(super) fn observe_routine_bounds(
+        &mut self,
+        before: ValidOriginBounds,
+        after: ValidOriginBounds,
+    ) {
+        if before != after {
+            if let Some(routine) = &mut self.routine {
+                routine.bounds_changed();
+            }
+        }
+    }
+
+    pub(super) fn routine_turn(
+        &mut self,
+        window: &ManagedProbeWindow,
+        bounds: ValidOriginBounds,
+        desktop: u32,
+        owner_busy: bool,
+        now: Instant,
+    ) -> Result<(bool, Option<Instant>), HostError> {
+        let host = self.settled_semantic_admission(window, bounds, owner_busy);
+        let placement_ready = host.ready && self.interaction.is_idle();
+        let ground_settled = self
+            .ground
+            .as_ref()
+            .is_none_or(|g| !g.needs_evaluation() && !g.falling());
+        let (Some(routine), Some(intent)) = (&mut self.routine, &mut self.intent) else {
+            return Ok((false, None));
+        };
+        if let Some(outcome) = intent.take_routine_terminal() {
+            routine.terminal(outcome);
+        }
+        if placement_ready && (host.paused || ground_settled) {
+            routine.settled(desktop, host.origin);
+        }
+        let (standing, can_change_posture) = intent.routine_choices();
+        let facts = (placement_ready && !host.paused && ground_settled && intent.routine_ready())
+            .then(|| autonomy::RoutineFacts {
+                origin: host.origin,
+                bounds,
+                edge: self.frames.initial_extent().size().width,
+                ground: host.ground,
+                standing,
+                can_change_posture,
+                speed: intent.walk_speed(),
+            });
+        let deadline = routine.deadline(facts.as_ref(), now);
+        if let Some(facts) = facts
+            .as_ref()
+            .filter(|_| deadline.is_some_and(|at| now >= at))
+        {
+            if let Some(command) = routine.decide(facts, now) {
+                if let AdmitOutcome::Accepted(id) =
+                    intent.admit(command, ActionOrigin::Routine, host)?
+                {
+                    routine.accepted(id);
+                    return Ok((true, None));
+                }
+            }
+            return Ok((false, routine.deadline(Some(facts), now)));
+        }
+        Ok((false, deadline))
+    }
+
     pub(super) fn pause_movement(
         &mut self,
         window: &mut ManagedProbeWindow,
         paused: bool,
     ) -> Result<(), HostError> {
+        self.reset_pet_stroke();
+        self.invalidate_routine();
         if self
             .intent
             .as_ref()
@@ -517,7 +617,7 @@ impl ProbeRuntime {
         if intent.has_deferred() {
             if !directed_pending {
                 if let Some(command) = intent.take_deferred() {
-                    intent.admit(command, "stdin", host)?;
+                    intent.admit(command, ActionOrigin::Developer, host)?;
                 }
                 return Ok(true);
             }
@@ -541,11 +641,15 @@ impl ProbeRuntime {
                 }
             }
             developer_input::Line::Complete(line) => match intentional::Command::parse(&line) {
-                Some(command) if directed_pending => match intent.validate(command, host) {
-                    Ok(()) => intent.defer(command),
-                    Err(reason) => intentional::reject("stdin", reason),
-                },
-                Some(command) => intent.admit(command, "stdin", host)?,
+                Some(command) if directed_pending => {
+                    match intent.validate(command, ActionOrigin::Developer, host) {
+                        Ok(()) => intent.defer(command),
+                        Err(reason) => intentional::reject("stdin", reason),
+                    }
+                }
+                Some(command) => {
+                    intent.admit(command, ActionOrigin::Developer, host)?;
+                }
                 None => intentional::reject("stdin", "invalid command"),
             },
             developer_input::Line::Unavailable => intentional::reject("stdin", "busy"),

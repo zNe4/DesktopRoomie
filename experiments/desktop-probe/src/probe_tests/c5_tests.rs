@@ -1,0 +1,720 @@
+use super::*;
+use crate::intentional::{ActionOrigin, AdmitOutcome, Command, Rejection, Terminal};
+use crate::interaction::MenuItem;
+use x11rb::protocol::xproto::{EnterNotifyEvent, MotionNotifyEvent, NotifyMode};
+
+fn semantic(now: Instant) -> (ProbeRuntime, ManagedProbeWindow) {
+    let (mut runtime, window) = setup(now);
+    runtime.ground = None;
+    runtime.pet_stroke = Some(pet_gesture::PetStroke::new(380));
+    runtime.intent = Some(intentional::Intentional::new(
+        100.0,
+        PERIOD,
+        direct::Capabilities {
+            walk_edges_per_second: 0.5,
+            posture: Some(direct::PostureDurations {
+                sit_down: PERIOD,
+                stand_up: PERIOD,
+            }),
+            pet: Some(PERIOD),
+        },
+    ));
+    (runtime, window)
+}
+
+fn admit(
+    runtime: &mut ProbeRuntime,
+    window: &ManagedProbeWindow,
+    command: Command,
+    source: ActionOrigin,
+) -> u64 {
+    let host = runtime.settled_semantic_admission(window, BOUNDS, false);
+    let AdmitOutcome::Accepted(id) = runtime
+        .intent
+        .as_mut()
+        .unwrap()
+        .admit(command, source, host)
+        .unwrap()
+    else {
+        panic!("expected action admission")
+    };
+    if let Some(routine) = &mut runtime.routine {
+        if source == ActionOrigin::Routine {
+            routine.accepted(id);
+        }
+    }
+    id
+}
+
+fn select(
+    runtime: &mut ProbeRuntime,
+    window: &mut ManagedProbeWindow,
+    item: MenuItem,
+    now: Instant,
+) -> MenuOutcome {
+    runtime
+        .body_press_with(
+            window,
+            &press(window.window, 3),
+            1,
+            false,
+            || now,
+            |_, _| panic!("right press must not query origin"),
+            |_, _| panic!("right opening uses automatic capture"),
+        )
+        .unwrap();
+    let root = Point::new(115, 117);
+    assert_eq!(
+        runtime
+            .interaction
+            .handle_opening_release(3, 200, 0, root, true),
+        HostAction::OpeningFinished {
+            time: 200,
+            anchor: Some(root)
+        }
+    );
+    runtime.pointer.automatic_right_finished().unwrap();
+    runtime
+        .pointer
+        .acquire_with(
+            CaptureOwner::Menu {
+                window: 10,
+                generation: 1,
+            },
+            || Ok((GrabStatus::SUCCESS, 2)),
+        )
+        .unwrap();
+    runtime.interaction.menu_acquired(MenuHit::Outside);
+    runtime.menu = Some(MenuPopup::test_popup(10, 1));
+    let hit = item.hit();
+    runtime.interaction.menu_press(1, hit, 201, 0);
+    let HostAction::CloseMenu { outcome, .. } = runtime.interaction.menu_release(1, hit, 202, 0)
+    else {
+        panic!("menu selection must close")
+    };
+    assert!(!runtime
+        .complete_menu_with(
+            window,
+            outcome,
+            |pointer| pointer.release_with(|| Ok(())).map(|_| ()),
+            |_| Ok(()),
+            |_, _| panic!("no layer action"),
+        )
+        .unwrap());
+    assert!(runtime.input_obligations_settled());
+    outcome
+}
+
+#[test]
+fn popup_selection_interrupts_routine_walk_sit_and_stand_and_developer_walk_without_a_frame() {
+    for (source, command, row) in [
+        (
+            ActionOrigin::Routine,
+            Command::Walk(Point::new(160, 100)),
+            MenuItem::Pet,
+        ),
+        (ActionOrigin::Routine, Command::Sit, MenuItem::Sit),
+        (ActionOrigin::Routine, Command::Stand, MenuItem::Stand),
+        (
+            ActionOrigin::Developer,
+            Command::Walk(Point::new(160, 100)),
+            MenuItem::Pet,
+        ),
+    ] {
+        let now = Instant::now();
+        let (mut runtime, mut window) = semantic(now);
+        let mut pose_time = PERIOD;
+        if command == Command::Stand {
+            let sitting_id = admit(&mut runtime, &window, Command::Sit, ActionOrigin::Routine);
+            for pose in [
+                direct::Pose::SitDown,
+                direct::Pose::SitDown,
+                direct::Pose::Sitting,
+            ] {
+                assert_eq!(return_selection(&mut runtime, pose_time, now), pose);
+                pose_time += PERIOD;
+            }
+            let outcome = runtime
+                .intent
+                .as_mut()
+                .unwrap()
+                .take_routine_terminal()
+                .unwrap();
+            assert_eq!(
+                (outcome.id, outcome.terminal),
+                (sitting_id, Terminal::Completed)
+            );
+        }
+        let id = admit(&mut runtime, &window, command, source);
+        return_selection(&mut runtime, pose_time, now);
+        if matches!(command, Command::Walk(_)) {
+            assert!(runtime
+                .service_directed_step_with(&mut window, || now + PERIOD, record_request)
+                .unwrap());
+        }
+        assert!(runtime
+            .intent
+            .as_ref()
+            .unwrap()
+            .menu_items()
+            .contains(&Some(row)));
+        assert_eq!(
+            select(&mut runtime, &mut window, row, now + PERIOD * 2),
+            MenuOutcome::Semantic(row)
+        );
+        assert!(!runtime.ordinary_target_pending(&window));
+        assert_eq!(
+            runtime
+                .admit_popup_action(&window, BOUNDS, true, row)
+                .unwrap(),
+            Some(AdmitOutcome::Rejected(Rejection::Busy))
+        );
+        assert!(
+            matches!(runtime.admit_popup_action(&window, BOUNDS, false, row).unwrap(),
+            Some(AdmitOutcome::Accepted(next)) if next > id)
+        );
+        let terminal = runtime.intent.as_mut().unwrap().take_routine_terminal();
+        if source == ActionOrigin::Routine {
+            let outcome = terminal.unwrap();
+            assert_eq!(
+                (outcome.id, outcome.command, outcome.terminal),
+                (id, command, Terminal::Cancelled("body press"))
+            );
+        } else {
+            assert!(terminal.is_none());
+        }
+        assert!(runtime
+            .intent
+            .as_mut()
+            .unwrap()
+            .take_routine_terminal()
+            .is_none());
+        assert!(!runtime.intent.as_ref().unwrap().walking());
+    }
+}
+
+#[test]
+fn dismissal_returns_committed_pose_and_arms_new_grace() {
+    let now = Instant::now();
+    let (mut runtime, mut window) = semantic(now);
+    runtime.routine = Some(autonomy::QuietRoutine::new(3));
+    admit(&mut runtime, &window, Command::Sit, ActionOrigin::Routine);
+    return_selection(&mut runtime, PERIOD, now);
+    assert_eq!(
+        select(&mut runtime, &mut window, MenuItem::Dismiss, now),
+        MenuOutcome::Dismiss
+    );
+    assert_eq!(
+        runtime
+            .routine_turn(&window, BOUNDS, 0, false, now)
+            .unwrap(),
+        (false, None)
+    );
+    assert_eq!(
+        return_selection(&mut runtime, PERIOD * 2, now),
+        direct::Pose::Idle
+    );
+    let (_, rearm) = runtime
+        .routine_turn(&window, BOUNDS, 0, false, now)
+        .unwrap();
+    assert!(rearm.unwrap() > now);
+}
+
+fn stroke(runtime: &mut ProbeRuntime, window: &ManagedProbeWindow, start: u32, now: Instant) {
+    let origin = window.confirmed_origin();
+    for (index, x) in [35, 78, 35, 78].into_iter().enumerate() {
+        runtime
+            .stroke_motion(
+                window,
+                BOUNDS,
+                false,
+                &MotionNotifyEvent {
+                    response_type: 6,
+                    event: window.window,
+                    root: 1,
+                    same_screen: true,
+                    time: start + index as u32 * 30,
+                    event_x: x,
+                    event_y: 60,
+                    root_x: origin.x as i16 + x,
+                    root_y: origin.y as i16 + 60,
+                    ..Default::default()
+                },
+                1,
+                now,
+            )
+            .unwrap();
+    }
+}
+
+#[test]
+fn pending_pet_services_the_first_confirmed_step_including_arrival() {
+    for distance in [10, 60] {
+        let now = Instant::now();
+        let (mut runtime, mut window) = semantic(now);
+        let target = Point::new(100 + distance, 100);
+        let id = admit(
+            &mut runtime,
+            &window,
+            Command::Walk(target),
+            ActionOrigin::Routine,
+        );
+        assert_eq!(
+            return_selection(&mut runtime, PERIOD, now),
+            direct::Pose::Walk
+        );
+        assert!(runtime
+            .service_directed_step_with(&mut window, || now + PERIOD, record_request)
+            .unwrap());
+        stroke(&mut runtime, &window, 100, now + PERIOD);
+        assert_eq!(runtime.pending_pet, Some((id, 1)));
+        assert!(!runtime
+            .service_pending_pet(&window, BOUNDS, false, now + PERIOD)
+            .unwrap());
+        let requested = window.requested_origin();
+        assert_eq!(
+            notify(&mut runtime, &mut window, requested, now + PERIOD),
+            None
+        );
+        assert!(runtime
+            .service_pending_pet(&window, BOUNDS, false, now + PERIOD)
+            .unwrap());
+        assert!(runtime.pending_pet.is_none());
+        assert!(!runtime
+            .service_directed_step_with(
+                &mut window,
+                || now + PERIOD * 2,
+                |_, _| panic!("no next step after Pet")
+            )
+            .unwrap());
+        assert!(runtime.intent.as_ref().unwrap().pet_active());
+        assert_eq!(
+            runtime
+                .intent
+                .as_mut()
+                .unwrap()
+                .take_routine_terminal()
+                .unwrap()
+                .terminal,
+            Terminal::Cancelled("superseded")
+        );
+    }
+}
+
+#[test]
+fn pending_pet_drops_on_invalidated_provenance_step_failure_or_new_step_identity() {
+    for invalidation in [
+        "leave",
+        "grab-crossing",
+        "late-entry",
+        "failure",
+        "pause",
+        "press",
+        "wrong-step",
+        "busy",
+    ] {
+        let now = Instant::now();
+        let (mut runtime, mut window) = semantic(now);
+        admit(
+            &mut runtime,
+            &window,
+            Command::Walk(Point::new(160, 100)),
+            ActionOrigin::Routine,
+        );
+        return_selection(&mut runtime, PERIOD, now);
+        runtime
+            .service_directed_step_with(&mut window, || now + PERIOD, record_request)
+            .unwrap();
+        stroke(&mut runtime, &window, 100, now);
+        assert!(runtime.pending_pet.is_some(), "{invalidation}");
+        let mut crossing = EnterNotifyEvent {
+            root: 1,
+            event: window.window,
+            time: 200,
+            same_screen_focus: 2,
+            event_x: 78,
+            event_y: 60,
+            root_x: 178,
+            root_y: 160,
+            ..Default::default()
+        };
+        let requested = window.requested_origin();
+        match invalidation {
+            "leave" => runtime.stroke_crossing(&crossing, 1, false),
+            "grab-crossing" => {
+                crossing.mode = NotifyMode::GRAB;
+                runtime.stroke_crossing(&crossing, 1, false);
+            }
+            "late-entry" => {
+                runtime.stroke_crossing(&crossing, 1, false);
+                crossing.time = 600;
+                runtime.stroke_crossing(&crossing, 1, true);
+            }
+            "failure" => {
+                assert_eq!(
+                    notify(&mut runtime, &mut window, Point::new(112, 100), now),
+                    Some("WM movement mismatch")
+                );
+                runtime.cancel_with(&mut window, |_| Ok(())).unwrap();
+            }
+            "pause" => runtime.pause_movement(&mut window, true).unwrap(),
+            "press" => {
+                select(
+                    &mut runtime,
+                    &mut window,
+                    MenuItem::Dismiss,
+                    now + PERIOD * 2,
+                );
+            }
+            "wrong-step" => runtime.pending_pet.as_mut().unwrap().1 += 1,
+            "busy" => {}
+            _ => unreachable!(),
+        }
+        if runtime.ordinary_target_pending(&window) {
+            assert_eq!(notify(&mut runtime, &mut window, requested, now), None);
+        }
+        assert!(
+            !runtime
+                .service_pending_pet(&window, BOUNDS, invalidation == "busy", now)
+                .unwrap(),
+            "{invalidation}"
+        );
+        assert!(!runtime
+            .service_pending_pet(&window, BOUNDS, false, now + PERIOD * 20)
+            .unwrap());
+        assert!(!runtime.intent.as_ref().unwrap().pet_active());
+    }
+}
+
+#[test]
+fn paused_stroke_uses_committed_coverage_and_real_events_and_respects_manual_busy() {
+    let now = Instant::now();
+    let (mut runtime, mut window) = semantic(now);
+    runtime.pause_movement(&mut window, true).unwrap();
+    for (n, x) in [35, 78, 35, 78].into_iter().enumerate() {
+        // Keep the same root point while the event-local body position changes.
+        runtime
+            .stroke_motion(
+                &window,
+                BOUNDS,
+                false,
+                &MotionNotifyEvent {
+                    response_type: 6,
+                    event: window.window,
+                    root: 1,
+                    same_screen: true,
+                    time: 100 + n as u32 * 30,
+                    event_x: x,
+                    event_y: 60,
+                    root_x: 150,
+                    root_y: 160,
+                    ..Default::default()
+                },
+                1,
+                now,
+            )
+            .unwrap();
+    }
+    assert!(!runtime.intent.as_ref().unwrap().pet_active());
+    runtime.reset_pet_stroke();
+    stroke(&mut runtime, &window, 300, now);
+    assert!(runtime.intent.as_ref().unwrap().pet_active());
+    assert_eq!(
+        select(&mut runtime, &mut window, MenuItem::Sit, now),
+        MenuOutcome::Semantic(MenuItem::Sit)
+    );
+    assert_eq!(
+        runtime
+            .admit_popup_action(&window, BOUNDS, false, MenuItem::Sit)
+            .unwrap(),
+        Some(AdmitOutcome::Rejected(Rejection::Busy))
+    );
+    for (n, pose) in [direct::Pose::Pet, direct::Pose::Pet, direct::Pose::Idle]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(
+            return_selection(&mut runtime, PERIOD * (n as u32 + 1), now),
+            pose
+        );
+    }
+    stroke(&mut runtime, &window, 500, now);
+    assert!(
+        !runtime.intent.as_ref().unwrap().pet_active(),
+        "actual return starts cooldown within the batch"
+    );
+    stroke(&mut runtime, &window, 800, now + Duration::from_secs(2));
+    assert!(runtime.intent.as_ref().unwrap().pet_active());
+}
+
+#[test]
+fn strokes_never_supersede_a_developer_walk() {
+    let now = Instant::now();
+    let (mut runtime, window) = semantic(now);
+    admit(
+        &mut runtime,
+        &window,
+        Command::Walk(Point::new(160, 100)),
+        ActionOrigin::Developer,
+    );
+    stroke(&mut runtime, &window, 100, now);
+    assert!(runtime.pending_pet.is_none());
+    assert!(runtime.intent.as_ref().unwrap().walking());
+}
+
+#[test]
+fn routine_has_no_deadline_for_gravity_manual_sitting_or_control_debt_and_rearms_when_ready() {
+    let now = Instant::now();
+    let (mut runtime, mut window) = semantic(now);
+    runtime.routine = Some(autonomy::QuietRoutine::new(2));
+    runtime.ground = MovementSettings::new(MovementMode::Ground, None, Some(10))
+        .unwrap()
+        .ground();
+    runtime.ground_evaluation_needed();
+    assert!(snapshot(
+        &mut runtime,
+        &mut window,
+        BOUNDS,
+        Some(Point::new(100, 100)),
+        now
+    ));
+    assert!(state(&runtime).falling());
+    assert_eq!(
+        runtime
+            .routine_turn(&window, BOUNDS, 0, false, now)
+            .unwrap(),
+        (false, None)
+    );
+    runtime.ground = None;
+    assert_eq!(
+        return_selection(&mut runtime, PERIOD, now),
+        direct::Pose::Idle
+    );
+    let due = runtime
+        .routine_turn(&window, BOUNDS, 0, false, now)
+        .unwrap()
+        .1
+        .unwrap();
+    assert_eq!(
+        runtime.routine_turn(&window, BOUNDS, 0, true, due).unwrap(),
+        (false, None)
+    );
+    let later = due + Duration::from_secs(5);
+    let fresh = runtime
+        .routine_turn(&window, BOUNDS, 0, false, later)
+        .unwrap()
+        .1
+        .unwrap();
+    assert!(fresh > later);
+    admit(&mut runtime, &window, Command::Sit, ActionOrigin::Popup);
+    for n in 2..=4 {
+        return_selection(&mut runtime, PERIOD * n, later);
+    }
+    assert_eq!(
+        runtime
+            .routine_turn(&window, BOUNDS, 0, false, fresh)
+            .unwrap(),
+        (false, None)
+    );
+}
+
+#[test]
+fn pending_pet_accepts_brief_reentry_and_rejects_lost_committed_coverage() {
+    for still_covered in [true, false] {
+        let now = Instant::now();
+        let (mut runtime, mut window) = semantic(now);
+        admit(
+            &mut runtime,
+            &window,
+            Command::Walk(Point::new(160, 100)),
+            ActionOrigin::Routine,
+        );
+        return_selection(&mut runtime, PERIOD, now);
+        runtime
+            .service_directed_step_with(&mut window, || now + PERIOD, record_request)
+            .unwrap();
+        stroke(&mut runtime, &window, 100, now);
+        let mut crossing = EnterNotifyEvent {
+            root: 1,
+            event: window.window,
+            time: 200,
+            same_screen_focus: 2,
+            event_x: 78,
+            event_y: 60,
+            root_x: 178,
+            root_y: 160,
+            ..Default::default()
+        };
+        runtime.stroke_crossing(&crossing, 1, false);
+        crossing.time += 30;
+        runtime.stroke_crossing(&crossing, 1, true);
+        let requested = window.requested_origin();
+        assert_eq!(notify(&mut runtime, &mut window, requested, now), None);
+        if !still_covered {
+            direct::install_test_coverage(&mut runtime, window.window, now, true);
+        }
+        assert_eq!(
+            runtime
+                .service_pending_pet(&window, BOUNDS, false, now)
+                .unwrap(),
+            still_covered
+        );
+    }
+}
+
+#[test]
+fn stroke_motion_checks_native_provenance_and_committed_hit_region() {
+    for invalid in [
+        "synthetic",
+        "wrong-root",
+        "other-screen",
+        "held-button",
+        "outside",
+    ] {
+        let now = Instant::now();
+        let (mut runtime, window) = semantic(now);
+        for (n, x) in [35, 78, 35, 78].into_iter().enumerate() {
+            let mut ev = MotionNotifyEvent {
+                response_type: 6,
+                event: window.window,
+                root: 1,
+                same_screen: true,
+                time: 100 + n as u32 * 30,
+                event_x: x,
+                event_y: 60,
+                root_x: 100 + x,
+                root_y: 160,
+                ..Default::default()
+            };
+            if n == 3 {
+                match invalid {
+                    "synthetic" => ev.response_type |= 0x80,
+                    "wrong-root" => ev.root = 2,
+                    "other-screen" => ev.same_screen = false,
+                    "held-button" => ev.state = KeyButMask::BUTTON1,
+                    "outside" => ev.event_x = -1,
+                    _ => unreachable!(),
+                }
+            }
+            runtime
+                .stroke_motion(&window, BOUNDS, false, &ev, 1, now)
+                .unwrap();
+        }
+        assert!(!runtime.intent.as_ref().unwrap().pet_active(), "{invalid}");
+        assert!(runtime.pending_pet.is_none());
+    }
+}
+
+#[test]
+fn confirmed_owner_placement_and_drag_reanchor_once_without_workspace_drift() {
+    let now = Instant::now();
+    let (mut runtime, mut window) = semantic(now);
+    runtime.routine = Some(autonomy::QuietRoutine::new(2));
+    let home = window.confirmed_origin();
+    let at = |runtime: &mut ProbeRuntime, window: &ManagedProbeWindow, desktop| {
+        runtime
+            .routine_turn(window, BOUNDS, desktop, false, now)
+            .unwrap();
+        runtime.routine.as_ref().unwrap().anchor()
+    };
+    assert_eq!(at(&mut runtime, &window, 0), Some(home));
+    let target = Point::new(140, 100);
+    window.confirmed_origin = target;
+    window.requested_origin = target;
+    assert_eq!(at(&mut runtime, &window, 1), Some(home));
+    runtime.body = BodyAvailability::Unavailable;
+    assert_eq!(at(&mut runtime, &window, 2), Some(home));
+    runtime.body = BodyAvailability::Ready;
+    assert_eq!(at(&mut runtime, &window, 0), Some(home));
+
+    let send = |target: u32| {
+        control::ActiveOperation::begin(
+            control::Origin::Ipc(control::Request {
+                command: control::Command::Send,
+                request_id: u64::from(target),
+                reply_xid: 3,
+                epoch: 4,
+            }),
+            control::Command::Send,
+            target,
+            now,
+        )
+    };
+    runtime
+        .record_completion(&send(2), control::Status::Success)
+        .unwrap();
+    assert_eq!(at(&mut runtime, &window, 0), Some(home));
+    runtime
+        .record_completion(&send(3), control::Status::Failed)
+        .unwrap();
+    assert_eq!(at(&mut runtime, &window, 2), Some(home));
+    runtime
+        .record_completion(&send(2), control::Status::Success)
+        .unwrap();
+    assert_eq!(at(&mut runtime, &window, 2), Some(target));
+    let later = Point::new(150, 100);
+    window.confirmed_origin = later;
+    window.requested_origin = later;
+    assert_eq!(at(&mut runtime, &window, 2), Some(target));
+    runtime.finish_drag_placement(&window, later, now);
+    assert_eq!(at(&mut runtime, &window, 2), Some(later));
+}
+
+#[test]
+fn walk_refusal_inhibition_uses_genuine_bounds_changes_or_confirmed_placement() {
+    let now = Instant::now();
+    let (mut runtime, mut window) = semantic(now);
+    runtime.routine = Some(autonomy::QuietRoutine::new(2));
+    let inhibited = |runtime: &ProbeRuntime| runtime.routine.as_ref().unwrap().walk_inhibited();
+    let home = window.confirmed_origin();
+    runtime
+        .routine_turn(&window, BOUNDS, 0, false, now)
+        .unwrap();
+    let fail_walk = |runtime: &mut ProbeRuntime, window: &mut ManagedProbeWindow, at: Instant| {
+        admit(
+            runtime,
+            window,
+            Command::Walk(Point::new(160, 100)),
+            ActionOrigin::Routine,
+        );
+        return_selection(runtime, PERIOD, at);
+        runtime
+            .service_directed_step_with(window, || at + PERIOD, record_request)
+            .unwrap();
+        assert_eq!(
+            notify(runtime, window, Point::new(112, 100), at + PERIOD),
+            Some("WM movement mismatch")
+        );
+        runtime.cancel_with(window, |_| Ok(())).unwrap();
+        return_selection(runtime, PERIOD * 2, at + PERIOD);
+        runtime
+            .routine_turn(window, BOUNDS, 0, false, at + PERIOD)
+            .unwrap();
+        assert!(inhibited(runtime));
+    };
+    fail_walk(&mut runtime, &mut window, now);
+    let mut area = Rect::new(0, 0, 360, 360);
+    let mut bounds = BOUNDS;
+    let mut desktop = 0;
+    let mut placement = LayoutPlacement {
+        area: &mut area,
+        bounds: &mut bounds,
+        current_desktop: &mut desktop,
+        ground_motion: false,
+    };
+    runtime.apply_layout_bounds(&mut window, &mut placement, BOUNDS, 1);
+    assert!(inhibited(&runtime));
+    runtime.apply_layout_bounds(
+        &mut window,
+        &mut placement,
+        ValidOriginBounds::new(0, 190, 0, 190),
+        1,
+    );
+    assert!(!inhibited(&runtime));
+    assert_eq!(runtime.routine.as_ref().unwrap().anchor(), Some(home));
+    fail_walk(&mut runtime, &mut window, now + PERIOD * 3);
+    let settled = window.confirmed_origin();
+    runtime.finish_drag_placement(&window, settled, now + PERIOD * 4);
+    assert!(!inhibited(&runtime));
+    assert_eq!(runtime.routine.as_ref().unwrap().anchor(), Some(settled));
+}
