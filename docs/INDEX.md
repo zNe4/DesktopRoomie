@@ -81,6 +81,8 @@ For source and verification entry points, see the [code map](CODEMAP.md). Source
 
 ## Acceptance and historical explanation
 
+- [A01-C5 qualified owner acceptance](A01-C5-ACCEPTANCE.md) for stroke Pet, quiet autonomy and daily selection.
+
 | Checkpoint | Evidence and explanation |
 | --- | --- |
 | A01-C4 daily controls and preferences | [Qualified C4 acceptance](A01-C4-ACCEPTANCE.md) · [Daily Openbox controls](host/DAILY.md) |
