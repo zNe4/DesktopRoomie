@@ -2,6 +2,8 @@
 
 ## Accepted foundation and Git identity
 
+**A01-C3 / W1 — LOCAL CLOSEOUT, 2026-12-13.** The owner accepted W1-C and the interim character profile after the reduced native qualification. C3 persistence acceptance and earlier engineering qualifications carry forward. The reviewed content verification policy is installed locally for eligible content in the qualified envelope. [C3/W1 acceptance and remaining gates](A01-C3-ACCEPTANCE.md)
+
 **A01-C2-RF — OWNER ACCEPTED, 2026-12-10.** The exact paired maintenance candidates passed independent implementation review, the exercised native regression and canonical installation. Public product `f27f61abebe2a389d406d6cfbbb92d35f07c437c` was published on `a01` with matching CI. The paired private renderer was published to its designated ref. [C2-RF acceptance](A01-C2-RF-ACCEPTANCE.md)
 
 **A01-C2 — OWNER ACCEPTED, 2026-12-10.** Default plane and opt-in vertical gravity passed the exercised native scope. The independently reviewed product is `4160c731b81def363995c6e3fed831565eaa9183` on `a01`, tree `f9ab18ca949254b209a1e146fe2d6a4ca0c6b87e`. The 1024 px exact-fit geometry passed and the owner deferred adjustment of the visible floor gap. Native layout-change and WM-refusal limits remain. [C2 acceptance](A01-C2-ACCEPTANCE.md)
@@ -20,7 +22,7 @@
 
 ## Active work and next gate
 
-C2-RF is complete. C3 is the next capability boundary and requires a separate assignment. [A01 delivery sequence](DesktopRoomie-A00-A01-plan-v0.1.md#5-suggested-delivery-sequence)
+C3 and W1 have reached their local closeout checkpoint within the recorded acceptance scope. Publication remains a separate gate. Subsequent engineering and art work each require their own scoped assignments. [C3/W1 closeout](A01-C3-ACCEPTANCE.md)
 
 **DR-W03 — OWNER RATIFIED AND ACTIVE since 2026-11-29 17:20:26 UTC.**
 Installation commit `6339bd489997a981d3bccbdade5c844383f3d38b` on `a01`
