@@ -1043,8 +1043,23 @@ fn native_loop_routes_expose_and_buffered_events_before_frame_wait() {
                 .unwrap()
     );
     assert!(
-        service.find("state.apply_sample(").unwrap()
+        service.find("self.apply_direct_sample_with(").unwrap()
             < service.find("presenter.poll_alpha()").unwrap()
+    );
+    assert!(service.contains("x11::shape::restore_direct_input_shape(conn, body, region)"));
+    assert!(service.contains("|runtime| runtime.fence_visibility_input(conn, window)"));
+    let sample = presentation
+        .split_once("fn apply_direct_sample_with(")
+        .unwrap()
+        .1
+        .split_once("fn direct_interaction_admitted(")
+        .unwrap()
+        .0;
+    assert!(
+        sample.find("direct.apply_sample(").unwrap()
+            < sample
+                .find("self.invalidate_frame_and_fence_with(fence)")
+                .unwrap()
     );
     let scheduled = after_present.split_once("FrameKind::Scheduled").unwrap().1;
     assert!(scheduled.contains("conn.poll_for_event_with_sequence()?"));

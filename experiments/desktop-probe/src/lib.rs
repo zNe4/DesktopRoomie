@@ -1733,15 +1733,21 @@ impl ProbeRuntime {
             || direct.retiring()
             || owner_busy
             || self.layers.pending().is_some()
-            || !self.input_obligations_settled()
-            || !window.in_flight_moves.is_empty()
         {
             return None;
         }
         if self.body == BodyAvailability::AwaitingMap && direct.startup_sample_deadline.is_some() {
-            return Some(direct.poll_at(now).unwrap_or(now));
+            return (self.input_obligations_settled() && window.in_flight_moves.is_empty())
+                .then(|| direct.poll_at(now).unwrap_or(now));
         }
-        if !frame_host_state!(self).permits_frame(owner_busy, true) || !self.body_input_ready() {
+        // Due capture safety and movement confirmation retain owner-deadline
+        // precedence, including when there is already an alpha sample to apply.
+        if !self.direct_interaction_admitted(window, owner_busy, false)
+            || [self.safety.deadline, self.confirmation_deadline]
+                .into_iter()
+                .flatten()
+                .any(|deadline| now >= deadline)
+        {
             return None;
         }
         direct

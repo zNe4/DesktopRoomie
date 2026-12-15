@@ -1295,13 +1295,54 @@ fn daily_pause_retires_late_step_preserves_drag_allows_pet_and_resumes_fresh() {
         .service_directed_step_with(&mut w, || later, record_request)
         .unwrap());
     let manual = Point::new(110, 130);
+    let event = press(w.window, 1);
+    r.body_press_with(
+        &mut w,
+        &event,
+        1,
+        false,
+        || later,
+        |_, window| Ok(window.confirmed_origin()),
+        |_, _| Ok((GrabStatus::SUCCESS, 1)),
+    )
+    .unwrap();
+    let origin = w.confirmed_origin();
+    let pointer = Point::new(
+        i32::from(event.root_x) + manual.x - origin.x,
+        i32::from(event.root_y) + manual.y - origin.y,
+    );
+    assert_eq!(
+        r.interaction.handle_motion(pointer, 101, &BOUNDS),
+        HostAction::MoveWindow { target: manual }
+    );
     record_request(&mut w, manual).unwrap();
+    r.confirmation_deadline = Some(later + CONFIRMATION_TIMEOUT);
+    r.direct.as_mut().unwrap().request_redraw(later);
+    assert!(r.frame_eligible(&w, false));
+    assert_eq!(r.direct_service_at(&w, false, later), Some(later));
+    assert!(!r.ground_eligible(&w, true, false));
+    assert!(!r.settled_movement_ready(&w, true, false));
+    assert_eq!(r.drag_save, None);
+    assert_eq!(
+        r.interaction
+            .handle_left_release_on_body(pointer, false, 102, &BOUNDS),
+        HostAction::ReleaseGrabAndMoveWindow {
+            time: 102,
+            target: manual
+        }
+    );
+    r.pointer.release_with(|| Ok(())).unwrap();
+    r.safety.clear();
     r.finish_drag_placement(&w, manual, later);
+    assert!(!r.frame_eligible(&w, false));
+    assert_eq!(r.direct_service_at(&w, false, later), None);
     r.pause_movement(&mut w, true).unwrap();
     assert!(r.confirmation_deadline.is_some());
     assert_eq!(r.drag_save, None);
     assert_eq!(notify(&mut r, &mut w, manual, later), None);
     assert_eq!(r.drag_save.take(), Some(manual));
+    assert!(r.frame_eligible(&w, false));
+    assert_eq!(r.direct_service_at(&w, false, later), Some(later));
     notify(&mut r, &mut w, manual, later);
     assert_eq!(r.drag_save, None);
     let admission = r.semantic_admission(&w, BOUNDS, false);

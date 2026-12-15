@@ -91,7 +91,9 @@ impl ProbeRuntime {
                     .interaction
                     .handle_left_press_on_body(pointer, true, event.time, origin)
                 {
-                    self.interrupt_frame_eligibility(now())?;
+                    if self.direct.is_none() {
+                        self.interrupt_frame_eligibility(now())?;
+                    }
                     let (status, _) = self
                         .pointer
                         .acquire_with(CaptureOwner::BodyLeft, || grab(window, time))?;
@@ -112,7 +114,9 @@ impl ProbeRuntime {
                     .handle_right_press_on_body(event.time, true)
                     == HostAction::TrackOpening
                 {
-                    self.interrupt_frame_eligibility(now())?;
+                    if self.direct.is_none() {
+                        self.interrupt_frame_eligibility(now())?;
+                    }
                     self.pointer.track_automatic_right()?;
                     self.safety.acquired(now());
                     println!("[INPUT] Right opening gesture pending");

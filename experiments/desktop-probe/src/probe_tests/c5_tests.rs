@@ -46,12 +46,7 @@ fn admit(
     id
 }
 
-fn select(
-    runtime: &mut ProbeRuntime,
-    window: &mut ManagedProbeWindow,
-    item: MenuItem,
-    now: Instant,
-) -> MenuOutcome {
+fn open_popup(runtime: &mut ProbeRuntime, window: &mut ManagedProbeWindow, now: Instant) {
     runtime
         .body_press_with(
             window,
@@ -74,18 +69,31 @@ fn select(
         }
     );
     runtime.pointer.automatic_right_finished().unwrap();
-    runtime
-        .pointer
-        .acquire_with(
-            CaptureOwner::Menu {
-                window: 10,
-                generation: 1,
-            },
-            || Ok((GrabStatus::SUCCESS, 2)),
-        )
-        .unwrap();
-    runtime.interaction.menu_acquired(MenuHit::Outside);
-    runtime.menu = Some(MenuPopup::test_popup(10, 1));
+    runtime.menu_generation += 1;
+    let popup = MenuPopup::test_popup(10, runtime.menu_generation);
+    assert_eq!(
+        runtime
+            .acquire_menu_with(popup, root, || Ok((GrabStatus::SUCCESS, 2)))
+            .unwrap(),
+        GrabStatus::SUCCESS
+    );
+}
+
+fn select(
+    runtime: &mut ProbeRuntime,
+    window: &mut ManagedProbeWindow,
+    item: MenuItem,
+    now: Instant,
+) -> MenuOutcome {
+    open_popup(runtime, window, now);
+    select_open_popup(runtime, window, item)
+}
+
+fn select_open_popup(
+    runtime: &mut ProbeRuntime,
+    window: &mut ManagedProbeWindow,
+    item: MenuItem,
+) -> MenuOutcome {
     let hit = item.hit();
     runtime.interaction.menu_press(1, hit, 201, 0);
     let HostAction::CloseMenu { outcome, .. } = runtime.interaction.menu_release(1, hit, 202, 0)
@@ -103,6 +111,89 @@ fn select(
         .unwrap());
     assert!(runtime.input_obligations_settled());
     outcome
+}
+
+#[test]
+fn admitted_manual_finite_actions_return_during_capture_and_stale_popup_row_is_revalidated() {
+    use direct::Pose;
+
+    let now = Instant::now();
+    let (mut runtime, mut window) = semantic(now);
+    let mut pose_time = Duration::ZERO;
+    for (command, finite, terminal, popup) in [
+        (Command::Pet, Pose::Pet, Pose::Idle, false),
+        (Command::Sit, Pose::SitDown, Pose::Sitting, true),
+        (Command::Stand, Pose::StandUp, Pose::Idle, false),
+    ] {
+        admit(&mut runtime, &window, command, ActionOrigin::Popup);
+        if popup {
+            assert!(runtime
+                .intent
+                .as_ref()
+                .unwrap()
+                .menu_items()
+                .contains(&Some(MenuItem::Sit)));
+            open_popup(&mut runtime, &mut window, now);
+        } else {
+            let event = press(window.window, 1);
+            runtime
+                .body_press_with(
+                    &mut window,
+                    &event,
+                    1,
+                    false,
+                    || now,
+                    |_, window| Ok(window.confirmed_origin()),
+                    |_, _| Ok((GrabStatus::SUCCESS, 1)),
+                )
+                .unwrap();
+        }
+        assert!(runtime.frame_eligible(&window, false));
+        assert!(!runtime.settled_movement_ready(&window, true, false));
+        assert!(!runtime.intent.as_ref().unwrap().routine_ready());
+        for expected in [finite, finite] {
+            pose_time += PERIOD;
+            assert_eq!(return_selection(&mut runtime, pose_time, now), expected);
+        }
+        pose_time += PERIOD;
+        let intent = runtime.intent.as_mut().unwrap();
+        let selection = intent.sample(pose_time, PERIOD).unwrap();
+        assert_eq!(selection.pose, terminal);
+        assert!(!intent.routine_ready());
+        intent.returned(selection, pose_time, now).unwrap();
+        assert!(intent.routine_ready());
+        assert!(runtime.frame_eligible(&window, false));
+        if popup {
+            assert_eq!(
+                select_open_popup(&mut runtime, &mut window, MenuItem::Sit),
+                MenuOutcome::Semantic(MenuItem::Sit)
+            );
+            assert!(matches!(
+                runtime
+                    .admit_popup_action(&window, BOUNDS, false, MenuItem::Sit)
+                    .unwrap(),
+                Some(AdmitOutcome::NoOp(_))
+            ));
+            assert!(runtime
+                .intent
+                .as_ref()
+                .unwrap()
+                .menu_items()
+                .contains(&Some(MenuItem::Stand)));
+        } else {
+            assert!(matches!(
+                runtime.interaction.handle_left_release_on_body(
+                    Point::new(115, 117),
+                    true,
+                    101,
+                    &BOUNDS
+                ),
+                HostAction::ReleaseGrabAndToggleColor { .. }
+            ));
+            runtime.pointer.release_with(|| Ok(())).unwrap();
+            runtime.safety.clear();
+        }
+    }
 }
 
 #[test]
@@ -218,6 +309,40 @@ fn dismissal_returns_committed_pose_and_arms_new_grace() {
         .routine_turn(&window, BOUNDS, 0, false, now)
         .unwrap();
     assert!(rearm.unwrap() > now);
+}
+
+#[test]
+fn popup_admits_return_of_the_committed_pose_without_admitting_the_routine() {
+    let now = Instant::now();
+    let (mut runtime, mut window) = semantic(now);
+    runtime.routine = Some(autonomy::QuietRoutine::new(3));
+    let id = admit(&mut runtime, &window, Command::Sit, ActionOrigin::Routine);
+    assert_eq!(
+        return_selection(&mut runtime, PERIOD, now),
+        direct::Pose::SitDown
+    );
+    open_popup(&mut runtime, &mut window, now);
+    assert!(runtime.frame_eligible(&window, false));
+    assert_eq!(
+        return_selection(&mut runtime, PERIOD * 2, now),
+        direct::Pose::Idle
+    );
+    let terminal = runtime
+        .intent
+        .as_mut()
+        .unwrap()
+        .take_routine_terminal()
+        .unwrap();
+    assert_eq!(
+        (terminal.id, terminal.terminal),
+        (id, Terminal::Cancelled("body press"))
+    );
+    assert_eq!(
+        runtime
+            .routine_turn(&window, BOUNDS, 0, false, now)
+            .unwrap(),
+        (false, None)
+    );
 }
 
 fn stroke(runtime: &mut ProbeRuntime, window: &ManagedProbeWindow, start: u32, now: Instant) {

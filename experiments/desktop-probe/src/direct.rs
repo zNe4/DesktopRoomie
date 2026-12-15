@@ -1512,6 +1512,446 @@ mod tests {
         assert_eq!(runtime.direct_service_at(&window, false, now), None);
     }
 
+    fn interactive_body(now: Instant) -> (ProbeRuntime, crate::ManagedProbeWindow) {
+        let window = test_window();
+        let mut runtime = ProbeRuntime::with_presentation(extent(), crate::FrameTiming::new(None));
+        runtime.direct = Some(running_body(window.window, [255; 4], now));
+        runtime.body = BodyAvailability::Ready;
+        runtime.input_fence.enabled_after = Some(10);
+        (runtime, window)
+    }
+
+    fn press_body(
+        runtime: &mut ProbeRuntime,
+        window: &mut crate::ManagedProbeWindow,
+        now: Instant,
+        button: u8,
+    ) {
+        use x11rb::protocol::xproto::{ButtonPressEvent, GrabStatus, BUTTON_PRESS_EVENT};
+
+        let origin = window.confirmed_origin();
+        let hit = runtime.body_region().unwrap().spans()[0];
+        let press = ButtonPressEvent {
+            response_type: BUTTON_PRESS_EVENT,
+            detail: button,
+            root: 1,
+            event: window.window,
+            root_x: origin.x.try_into().unwrap(),
+            root_y: origin.y.try_into().unwrap(),
+            event_x: hit.start_x.try_into().unwrap(),
+            event_y: hit.y.try_into().unwrap(),
+            same_screen: true,
+            time: 40,
+            ..Default::default()
+        };
+        runtime
+            .body_press_with(
+                window,
+                &press,
+                1,
+                false,
+                || now,
+                |_, _| Ok(origin),
+                |_, _| Ok((GrabStatus::SUCCESS, 11)),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn both_presses_keep_the_direct_clock_and_pause_the_cpu_clock() {
+        let start = Instant::now();
+        let period = Duration::from_millis(20);
+        for button in [1, 3] {
+            for direct in [true, false] {
+                let (mut runtime, mut window) = if direct {
+                    interactive_body(start)
+                } else {
+                    let mut runtime = ProbeRuntime::test_input_enabled();
+                    runtime.body = BodyAvailability::Ready;
+                    (runtime, test_window())
+                };
+                runtime.frame_timing.rearm_direct(start, period).unwrap();
+                runtime
+                    .refresh_frame_eligibility(start, &window, false)
+                    .unwrap();
+                let due = start + period;
+                assert_eq!(runtime.frame_timing.deadline(), Some(due));
+                press_body(&mut runtime, &mut window, due, button);
+                assert!(runtime.pointer.is_grabbed());
+                assert_eq!(runtime.frame_timing.deadline(), direct.then_some(due));
+                assert_eq!(runtime.frame_eligible(&window, false), direct);
+            }
+        }
+    }
+
+    #[test]
+    fn direct_capture_admission_requires_live_matching_host_facts() {
+        use crate::geometry::Point;
+        use crate::layer::{Layer, ObservedLayer};
+        use crate::runtime_movement::MovementOwner;
+        use crate::x11::menu::MenuPopup;
+        use crate::x11::pointer::CaptureOwner;
+        use x11rb::protocol::xproto::GrabStatus;
+
+        let now = Instant::now();
+        let (mut runtime, mut window) = interactive_body(now);
+        runtime.direct.as_mut().unwrap().request_redraw(now);
+        let admitted = |runtime: &ProbeRuntime, window: &crate::ManagedProbeWindow, expected| {
+            assert_eq!(runtime.frame_eligible(window, false), expected);
+            assert_eq!(
+                runtime.direct_service_at(window, false, now),
+                expected.then_some(now)
+            );
+        };
+        admitted(&runtime, &window, true);
+        assert!(runtime
+            .pointer
+            .acquire_with(CaptureOwner::BodyLeft, || Err(
+                "lost acquisition reply".into()
+            ))
+            .is_err());
+        admitted(&runtime, &window, false);
+        runtime.pointer.release_with(|| Ok(())).unwrap();
+
+        press_body(&mut runtime, &mut window, now, 3);
+        admitted(&runtime, &window, true);
+        let deadline = runtime.safety.deadline.unwrap();
+        assert_eq!(runtime.direct_service_at(&window, false, deadline), None);
+        assert!(!runtime.input_obligations_settled());
+        assert!(runtime.safety.deadline.unwrap() > now);
+        assert!(!runtime.frame_eligible(&window, true));
+        assert_eq!(runtime.direct_service_at(&window, true, now), None);
+
+        let origin = window.confirmed_origin();
+        runtime.pending_move = Some(origin);
+        admitted(&runtime, &window, false);
+        runtime.pending_move = None;
+        window.in_flight_moves.push_back(origin);
+        admitted(&runtime, &window, false);
+        window.in_flight_moves.clear();
+        runtime.confirmation_deadline = Some(deadline);
+        admitted(&runtime, &window, false);
+        runtime.confirmation_deadline = None;
+        runtime.final_target = Some(origin);
+        admitted(&runtime, &window, false);
+        runtime.final_target = None;
+        for owner in [
+            MovementOwner::Drag,
+            MovementOwner::Gravity,
+            MovementOwner::Directed,
+        ] {
+            runtime.movement_owner = owner;
+            admitted(&runtime, &window, false);
+        }
+        runtime.movement_owner = MovementOwner::None;
+        runtime.correction = Some((origin, now));
+        admitted(&runtime, &window, false);
+        runtime.correction = None;
+        runtime
+            .layers
+            .begin(Layer::Above, ObservedLayer::Normal, now);
+        admitted(&runtime, &window, false);
+        runtime.layers.abort();
+        runtime.display.simulate_absence(true);
+        admitted(&runtime, &window, false);
+        runtime.display.simulate_absence(false);
+        runtime.display.layout = true;
+        admitted(&runtime, &window, false);
+        runtime.display.layout = false;
+        runtime.input_fence.blocked = true;
+        admitted(&runtime, &window, false);
+        runtime.input_fence.blocked = false;
+        runtime.body = BodyAvailability::Unavailable;
+        admitted(&runtime, &window, false);
+        runtime.body = BodyAvailability::Ready;
+        let coverage = runtime.direct.as_mut().unwrap().coverage.take();
+        admitted(&runtime, &window, false);
+        runtime.direct.as_mut().unwrap().coverage = coverage;
+
+        runtime
+            .interaction
+            .handle_opening_release(3, 41, 0, origin, true);
+        runtime.pointer.automatic_right_finished().unwrap();
+        runtime.menu_generation = 2;
+        runtime
+            .acquire_menu_with(MenuPopup::test_popup(99, 2), Point::new(0, 0), || {
+                Ok((GrabStatus::SUCCESS, 12))
+            })
+            .unwrap();
+        admitted(&runtime, &window, true);
+        for (window_id, generation) in [(98, 2), (99, 1)] {
+            runtime.pointer.release_with(|| Ok(())).unwrap();
+            runtime
+                .pointer
+                .acquire_with(
+                    CaptureOwner::Menu {
+                        window: window_id,
+                        generation,
+                    },
+                    || Ok((GrabStatus::SUCCESS, 13)),
+                )
+                .unwrap();
+            admitted(&runtime, &window, false);
+        }
+        runtime.pointer.release_with(|| Ok(())).unwrap();
+        runtime
+            .pointer
+            .acquire_with(
+                CaptureOwner::Menu {
+                    window: 99,
+                    generation: 2,
+                },
+                || Ok((GrabStatus::SUCCESS, 14)),
+            )
+            .unwrap();
+        runtime.menu_generation += 1;
+        admitted(&runtime, &window, false);
+        runtime.menu_generation -= 1;
+        runtime.pointer.require_transition_release();
+        admitted(&runtime, &window, false);
+        assert!(runtime
+            .cancel_menu_with(
+                &mut window,
+                |pointer| pointer.release_with(|| Ok(())).map(|_| ()),
+                |_| Err("lost popup destruction reply".into()),
+            )
+            .is_err());
+        assert_eq!(runtime.interaction.state(), crate::InteractionState::Idle);
+        assert!(runtime.menu.is_some());
+        admitted(&runtime, &window, false);
+    }
+
+    #[test]
+    fn direct_drag_preserves_due_slot_until_transient_obligations_and_return_settle() {
+        use crate::availability::{Decision, Return};
+        use crate::{HostAction, Point};
+
+        let start = Instant::now();
+        let period = Duration::from_millis(20);
+        let (mut runtime, mut window) = interactive_body(start);
+        runtime.frame_timing.rearm_direct(start, period).unwrap();
+        runtime
+            .refresh_frame_eligibility(start, &window, false)
+            .unwrap();
+        let due = start + period;
+        let before = start + period / 2;
+        press_body(&mut runtime, &mut window, before, 1);
+        runtime
+            .refresh_frame_eligibility(before, &window, false)
+            .unwrap();
+        assert!(runtime.frame_eligible(&window, false));
+        assert_eq!(runtime.direct_service_at(&window, false, before), Some(due));
+        assert!(!runtime.input_obligations_settled());
+
+        let origin = window.confirmed_origin();
+        let bounds = geometry::ValidOriginBounds::new(-32768, 32767, -32768, 32767);
+        let pointer = Point::new(origin.x + 20, origin.y);
+        let HostAction::MoveWindow { target } =
+            runtime.interaction.handle_motion(pointer, 41, &bounds)
+        else {
+            panic!("expected a root-space drag");
+        };
+        runtime.pending_move = Some(target);
+        runtime
+            .refresh_frame_eligibility(due, &window, false)
+            .unwrap();
+        assert_eq!(runtime.frame_timing.deadline(), Some(due));
+        assert_eq!(runtime.direct_service_at(&window, false, due), None);
+
+        // Model the existing flush leaving one position request in flight.
+        window
+            .in_flight_moves
+            .push_back(runtime.pending_move.take().unwrap());
+        runtime.confirmation_deadline = Some(due + period * 4);
+        runtime.safety.observed(true, 12);
+        runtime
+            .refresh_frame_eligibility(due, &window, false)
+            .unwrap();
+        assert_eq!(runtime.frame_timing.deadline(), Some(due));
+        assert_eq!(runtime.direct_service_at(&window, false, due), None);
+        assert!(!runtime.apply_safety(due, Some(11)));
+        assert_eq!(runtime.direct_service_at(&window, false, due), None);
+        assert!(!runtime.apply_safety(due, Some(12)));
+        assert_eq!(runtime.direct_service_at(&window, false, due), Some(due));
+        assert!(!runtime.settled_movement_ready(&window, true, false));
+        assert_eq!(
+            runtime.frame_timing.direct_times(due).unwrap(),
+            (period, period, period)
+        );
+
+        let returned = due + period / 2;
+        runtime.display.pending = Some(Return {
+            began: due,
+            returned,
+            opportunity: Some(Some(period)),
+            stop: None,
+            decision: Decision::Complete,
+        });
+        runtime.pending_move = Some(target);
+        runtime.safety.observed(true, 13);
+        runtime
+            .refresh_frame_eligibility(returned, &window, false)
+            .unwrap();
+        assert_eq!(runtime.display.pending.as_ref().unwrap().stop, None);
+        assert_eq!(runtime.frame_timing.deadline(), Some(due));
+        runtime.settle_return(false).unwrap();
+        assert_eq!(runtime.frame_timing.deadline(), Some(due + period));
+        assert_eq!(
+            runtime.frame_timing.direct_times(due + period).unwrap().1,
+            period
+        );
+
+        // An actual display loss still records the stop and settles the admitted return.
+        let began = due + period;
+        let stopped = began + period / 2;
+        runtime.display.pending = Some(Return {
+            began,
+            returned: stopped,
+            opportunity: Some(Some(period * 2)),
+            stop: None,
+            decision: Decision::Complete,
+        });
+        runtime.display.simulate_absence(true);
+        runtime
+            .refresh_frame_eligibility(stopped, &window, false)
+            .unwrap();
+        assert_eq!(
+            runtime.display.pending.as_ref().unwrap().stop,
+            Some(stopped)
+        );
+        runtime.settle_return(false).unwrap();
+        assert_eq!(runtime.frame_timing.deadline(), None);
+        assert_eq!(
+            runtime.frame_timing.elapsed_at(stopped + period).unwrap(),
+            stopped - start
+        );
+    }
+
+    #[test]
+    fn direct_startup_and_first_present_keep_separate_dispatch_and_clock_admission() {
+        let now = Instant::now();
+        let (mut runtime, window) = interactive_body(now);
+        runtime.body = BodyAvailability::AwaitingMap;
+        let mut body = new_body(window.window, now);
+        let capture = body.initial_capture();
+        body.prepared(capture, now);
+        body.note_poll(Some(sample_for(capture, [0; 4])), now)
+            .unwrap();
+        runtime.direct = Some(body);
+        assert!(!runtime.frame_eligible(&window, false));
+        assert_eq!(runtime.direct_service_at(&window, false, now), Some(now));
+        runtime.pointer.require_transition_release();
+        assert_eq!(runtime.direct_service_at(&window, false, now), None);
+        runtime.pointer.release_with(|| Ok(())).unwrap();
+        runtime
+            .apply_direct_sample_with(
+                || now,
+                |_| panic!("startup coverage waits for map reconciliation"),
+                |_| panic!("valid startup coverage"),
+            )
+            .unwrap();
+
+        let body = runtime.direct.as_mut().unwrap();
+        body.startup_sample_deadline = None;
+        body.request_redraw(now);
+        runtime.body = BodyAvailability::Ready;
+        assert!(runtime.body_input_ready());
+        assert!(!runtime.frame_eligible(&window, false));
+        assert!(!runtime.direct_startup_ready(&window));
+        assert_eq!(runtime.direct_service_at(&window, false, now), Some(now));
+        let body = runtime.direct.as_mut().unwrap();
+        body.finish_present(Present::Returned(None), None, now, now)
+            .unwrap();
+        assert!(runtime.frame_eligible(&window, false));
+        assert!(runtime.direct_startup_ready(&window));
+
+        let body = runtime.direct.as_mut().unwrap();
+        let period = Duration::from_millis(20);
+        schedule(body, now, period, period);
+        body.retire_on_wake();
+        assert!(!runtime.frame_eligible(&window, false));
+        assert_eq!(runtime.direct_service_at(&window, false, now), None);
+    }
+
+    #[test]
+    fn captured_alpha_installs_changed_and_empty_input_without_a_new_fence() {
+        use crate::geometry::Point;
+        use crate::InteractionState;
+
+        let start = Instant::now();
+        let (mut runtime, mut window) = interactive_body(start);
+        press_body(&mut runtime, &mut window, start, 3);
+        let period = Duration::from_millis(20);
+        let point = Point::new(0, 0);
+        assert!(runtime.body_region().unwrap().contains(point));
+        for (index, bytes) in [[0, 255, 255, 255], [0; 4], [0; 4], [255; 4]]
+            .into_iter()
+            .enumerate()
+        {
+            let elapsed = period * (index as u32 + 1);
+            let now = start + elapsed;
+            let body = runtime.direct.as_mut().unwrap();
+            let step = schedule(body, now, elapsed, period);
+            body.note_poll(Some(sample_for(step.pose, bytes)), now)
+                .unwrap();
+            assert_eq!(runtime.direct_service_at(&window, false, now), Some(now));
+            assert_eq!(runtime.input_fence.enabled_after, Some(10));
+            if index < 3 {
+                let mut sets = 0;
+                runtime
+                    .apply_direct_sample_with(
+                        || now,
+                        |region| {
+                            sets += 1;
+                            assert!(!region.contains(point));
+                            assert_eq!(region.spans().is_empty(), index == 1);
+                            Ok(20)
+                        },
+                        |_| panic!("valid sample must not fence input"),
+                    )
+                    .unwrap();
+                assert_eq!(sets, usize::from(index < 2));
+                assert_eq!(runtime.input_fence.enabled_after, Some(10));
+                assert!(runtime.frame_eligible(&window, false));
+                assert_eq!(runtime.body_region().unwrap().spans().is_empty(), index > 0);
+                assert!(!runtime.body_hit(point));
+                assert!(matches!(
+                    runtime.interaction.state(),
+                    InteractionState::RightPressed { .. }
+                ));
+                continue;
+            }
+            let error = runtime
+                .apply_direct_sample_with(
+                    || now,
+                    |region| {
+                        assert!(region.contains(point));
+                        Err("checked shape failed".into())
+                    },
+                    |runtime| {
+                        assert!(runtime.body_region().is_none());
+                        runtime.fence_visibility_input_with(
+                            &mut window,
+                            || Err("empty shape failed".into()),
+                            |_, _| Err("checked ungrab failed".into()),
+                            |_| panic!("no popup resources"),
+                        )
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(error.to_string(), "checked shape failed");
+            assert!(runtime.pointer.has_transition_release_debt());
+            assert_eq!(
+                runtime.pointer.owner(),
+                Some(crate::CaptureOwner::OpeningRight)
+            );
+            assert!(!runtime.input_fence.empty_confirmed);
+            assert_eq!(runtime.input_fence.enabled_after, Some(10));
+            assert!(!runtime.frame_eligible(&window, false));
+            assert_eq!(runtime.direct_service_at(&window, false, now), None);
+        }
+    }
+
     #[test]
     fn missing_or_uncertain_coverage_cannot_enable_visibility_or_start_gpu_service() {
         let now = Instant::now();

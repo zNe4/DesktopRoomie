@@ -7,18 +7,22 @@ use x11rb::protocol::Event;
 use roomie_worker_supervisor::machine::Failure;
 
 use super::availability::{Decision, Return};
+use super::runtime_movement::MovementOwner;
 #[cfg(feature = "managed-supervisor-fixture")]
 use super::{look_ahead, CpuFallback, FinalFrameAdmission, Kind};
-use super::{AnimatedCoverage, ControlWindow, FrameHostState, HostError, InputFence, ProbeRuntime};
+use super::{
+    AnimatedCoverage, ControlWindow, FrameHostState, HostError, InputFence, InteractionState,
+    ProbeRuntime,
+};
 use crate::body_presentation::{BodyPresentation, BodyProducer, FrameKind};
 use crate::direct;
 use crate::geometry::ValidOriginBounds;
-use crate::presentation::{FrameProducer, FrameRequest, PreparedFrame};
+use crate::presentation::{FrameProducer, FrameRequest, HitRegion, PreparedFrame};
 use crate::x11;
 #[cfg(feature = "managed-supervisor-fixture")]
 use crate::x11::events::drain_events_bounded;
 use crate::x11::monitors::query_desktop_layout;
-use crate::x11::pointer::PointerCaptureTracker;
+use crate::x11::pointer::{CaptureOwner, PointerCaptureTracker};
 use crate::x11::render::{CoverageCutover, FrameGeometry, Renderer};
 use crate::x11::window::ManagedProbeWindow;
 
@@ -111,17 +115,12 @@ impl ProbeRuntime {
             state.prepared(capture, Instant::now());
             force = true;
         } else if state.has_completed_sample() {
-            let startup = state.startup_sample_deadline.is_some();
-            let applied = state.apply_sample(Instant::now, |region| {
-                if !startup {
-                    x11::shape::restore_direct_input_shape(conn, window.window, region)?;
-                }
-                Ok(())
-            });
-            if let Err(error) = applied {
-                self.invalidate_frame_and_fence(conn, window);
-                return Err(error);
-            }
+            let body = window.window;
+            self.apply_direct_sample_with(
+                Instant::now,
+                |region| x11::shape::restore_direct_input_shape(conn, body, region),
+                |runtime| runtime.fence_visibility_input(conn, window),
+            )?;
         } else if state.poll_at(now).is_some_and(|deadline| now >= deadline) {
             let began = Instant::now();
             if !gate && state.expired(began) {
@@ -293,13 +292,87 @@ impl ProbeRuntime {
     }
 
     pub(super) fn frame_eligible(&self, window: &ManagedProbeWindow, owner_busy: bool) -> bool {
+        if let Some(direct) = &self.direct {
+            return direct.presented
+                && !direct.retiring()
+                && self.direct_interaction_admitted(window, owner_busy, true);
+        }
         frame_host_state!(self).permits_frame(owner_busy, window.in_flight_moves.is_empty())
             && self.body_input_ready()
-            && self
-                .direct
-                .as_ref()
-                .is_none_or(|direct| direct.presented && !direct.retiring())
             && !self.pointer.is_grabbed()
+    }
+
+    pub(super) fn apply_direct_sample_with(
+        &mut self,
+        now: impl Fn() -> Instant,
+        install: impl FnOnce(&HitRegion) -> Result<u64, HostError>,
+        fence: impl FnOnce(&mut Self) -> Result<(), HostError>,
+    ) -> Result<(), HostError> {
+        let direct = self.direct.as_mut().unwrap();
+        let startup = direct.startup_sample_deadline.is_some();
+        let result = direct.apply_sample(now, |region| {
+            if !startup {
+                install(region)?;
+            }
+            // Ordinary coverage changes preserve the input fence sequence.
+            Ok(())
+        });
+        if result.is_err() {
+            self.invalidate_frame_and_fence_with(fence);
+        }
+        result
+    }
+
+    pub(super) fn direct_interaction_admitted(
+        &self,
+        window: &ManagedProbeWindow,
+        owner_busy: bool,
+        keep_clock_running: bool,
+    ) -> bool {
+        if owner_busy
+            || self.layers.pending().is_some()
+            || !self.body_input_ready()
+            || self.display.reconciling()
+            || self.pointer.has_transition_release_debt()
+            || self.correction.is_some()
+            || self.final_target.is_some()
+            || self.movement_owner != MovementOwner::None
+        {
+            return false;
+        }
+        let interaction = self.interaction.state();
+        if matches!(
+            interaction,
+            InteractionState::Idle | InteractionState::SuppressedUntilRelease { .. }
+        ) {
+            return self.input_obligations_settled() && window.in_flight_moves.is_empty();
+        }
+        let dragging = matches!(interaction, InteractionState::Dragging { .. });
+        if (!keep_clock_running && self.safety.observation.is_some())
+            || (self.pending_move.is_some() && !(keep_clock_running && dragging))
+            || (!dragging && self.ordinary_target_pending(window))
+        {
+            return false;
+        }
+        match (interaction, self.pointer.owner()) {
+            (
+                InteractionState::LeftPressed { .. } | InteractionState::Dragging { .. },
+                Some(CaptureOwner::BodyLeft),
+            )
+            | (InteractionState::RightPressed { .. }, Some(CaptureOwner::OpeningRight)) => {
+                self.menu.is_none()
+            }
+            (
+                InteractionState::MenuOpen { .. },
+                Some(CaptureOwner::Menu { window, generation }),
+            ) => self.menu.as_ref().is_some_and(|popup| {
+                window == popup.window
+                    && window == popup.input.window
+                    && generation == popup.input.generation
+                    && generation == self.menu_generation
+            }),
+            _ => false,
+        }
     }
 
     pub(super) fn refresh_frame_eligibility(

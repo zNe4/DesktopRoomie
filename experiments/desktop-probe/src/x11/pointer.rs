@@ -71,6 +71,10 @@ impl PointerCaptureTracker {
         self.owner.is_some() || self.transition_release_debt
     }
 
+    pub fn has_transition_release_debt(&self) -> bool {
+        self.transition_release_debt
+    }
+
     pub fn require_transition_release(&mut self) {
         self.transition_release_debt = true;
     }
