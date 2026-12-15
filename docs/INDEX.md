@@ -36,6 +36,7 @@ For source and verification entry points, see the [code map](CODEMAP.md). Source
   for the accepted baseline, independent portability and overall review, and
   effectiveness evidence.
 - [WORKFLOW](WORKFLOW.md) for assignments, risk, verification, independent review and publication, including [operational handoff and evidence transfer](WORKFLOW.md#evidence-and-handoffs).
+- [WORKFLOW records-only publication exception](WORKFLOW.md#records-only-publication-exception) for the standing private records boundary (`zNe4/DesktopRoomie-PrivateRecords`, effective only after publication and verification of `missions/PRIVATE-RECORDS/PR1-ACTIVATION.md`).
 
 ## Context and mission contracts
 

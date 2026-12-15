@@ -30,6 +30,8 @@
 
 C5-A documentation closeout awaits publication authorization. [C5-A acceptance](A01-C5-A-ACCEPTANCE.md)
 
+**PR1 / Records-only publication — PENDING ACTIVATION RECEIPT.** The reviewed [records-only publication exception](WORKFLOW.md#records-only-publication-exception) for `zNe4/DesktopRoomie-PrivateRecords` (`main`) becomes effective only once the owner-attributed activation receipt is published and verified at `zNe4/DesktopRoomie-PrivateRecords:missions/PRIVATE-RECORDS/PR1-ACTIVATION.md`, binding owner ratification, exact installed policy commits across all three repositories, matching public CI, authorized initial records publication and verified architect/local retrieval. STATUS is a checkpoint, not authority; existing product publication, review, CI, C3/W1 and native gates remain unchanged.
+
 **DR-W03 — OWNER RATIFIED AND ACTIVE since 2026-11-29 17:20:26 UTC.**
 Installation commit `6339bd489997a981d3bccbdade5c844383f3d38b` on `a01`
 contains the independently approved tree
