@@ -2,6 +2,8 @@
 
 ## Accepted foundation and Git identity
 
+**A01-C5-A — QUALIFIED OWNER ACCEPTANCE.** Published product `52a0a3234e7048f2e7365c945056107663654657` passed independent review, matching CI and owner-native qualification. The qualified pair is selected as `a01-c5-a-i`. C5-I2 and C4 remain available for rollback. [C5-A acceptance](A01-C5-A-ACCEPTANCE.md)
+
 **A01-C5-I2 — QUALIFIED OWNER ACCEPTANCE.** Published product `f51cdf7d7804c44f550e9215d68fb27d3deebb29` passed cumulative independent review, matching CI and the exercised owner-native scope. The qualified pair is selected for daily use with C4 retained for rollback. [C5 acceptance](A01-C5-ACCEPTANCE.md)
 
 **A01-C4 — QUALIFIED OWNER ACCEPTANCE.** Public product `c84b6de66cce39633101fd549b05af000046e190` on `a01` and its paired renderer were published. Independent implementation review and matching public product CI passed. The owner accepted the exercised controls, placement and persistence within the historical PARTIAL native result. [C4 acceptance and limitations](A01-C4-ACCEPTANCE.md)
@@ -26,7 +28,7 @@
 
 ## Active work and next gate
 
-C5 acceptance documentation awaits publication disposition. C5-A requires a separate scoped assignment. [C5 acceptance](A01-C5-ACCEPTANCE.md)
+C5-A documentation closeout awaits publication authorization. [C5-A acceptance](A01-C5-A-ACCEPTANCE.md)
 
 **DR-W03 — OWNER RATIFIED AND ACTIVE since 2026-11-29 17:20:26 UTC.**
 Installation commit `6339bd489997a981d3bccbdade5c844383f3d38b` on `a01`

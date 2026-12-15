@@ -81,6 +81,7 @@ For source and verification entry points, see the [code map](CODEMAP.md). Source
 
 ## Acceptance and historical explanation
 
+- [A01-C5-A qualified owner acceptance](A01-C5-A-ACCEPTANCE.md) for direct animation and live coverage during interaction.
 - [A01-C5 qualified owner acceptance](A01-C5-ACCEPTANCE.md) for stroke Pet, quiet autonomy and daily selection.
 
 | Checkpoint | Evidence and explanation |
