@@ -17,7 +17,13 @@ fn semantic(now: Instant) -> (ProbeRuntime, ManagedProbeWindow) {
                 stand_up: PERIOD,
             }),
             pet: Some(PERIOD),
+            reactions: false,
+            idle_cue_standing: false,
+            idle_cue_sitting: false,
+            seated_pet: false,
+            standing_pet: false,
         },
+        0,
     ));
     (runtime, window)
 }
@@ -33,14 +39,14 @@ fn admit(
         .intent
         .as_mut()
         .unwrap()
-        .admit(command, source, host)
+        .admit(command, source, host, &mut crate::intentional::no_reactions)
         .unwrap()
     else {
         panic!("expected action admission")
     };
     if let Some(routine) = &mut runtime.routine {
         if source == ActionOrigin::Routine {
-            routine.accepted(id);
+            routine.accepted(id, command);
         }
     }
     id
@@ -170,7 +176,7 @@ fn admitted_manual_finite_actions_return_during_capture_and_stale_popup_row_is_r
             );
             assert!(matches!(
                 runtime
-                    .admit_popup_action(&window, BOUNDS, false, MenuItem::Sit)
+                    .admit_popup_action(&window, BOUNDS, false, MenuItem::Sit, None)
                     .unwrap(),
                 Some(AdmitOutcome::NoOp(_))
             ));
@@ -256,12 +262,12 @@ fn popup_selection_interrupts_routine_walk_sit_and_stand_and_developer_walk_with
         assert!(!runtime.ordinary_target_pending(&window));
         assert_eq!(
             runtime
-                .admit_popup_action(&window, BOUNDS, true, row)
+                .admit_popup_action(&window, BOUNDS, true, row, None)
                 .unwrap(),
             Some(AdmitOutcome::Rejected(Rejection::Busy))
         );
         assert!(
-            matches!(runtime.admit_popup_action(&window, BOUNDS, false, row).unwrap(),
+            matches!(runtime.admit_popup_action(&window, BOUNDS, false, row, None).unwrap(),
             Some(AdmitOutcome::Accepted(next)) if next > id)
         );
         let terminal = runtime.intent.as_mut().unwrap().take_routine_terminal();
@@ -297,7 +303,7 @@ fn dismissal_returns_committed_pose_and_arms_new_grace() {
     );
     assert_eq!(
         runtime
-            .routine_turn(&window, BOUNDS, 0, false, now)
+            .routine_turn(&window, BOUNDS, 0, false, now, None)
             .unwrap(),
         (false, None)
     );
@@ -306,7 +312,7 @@ fn dismissal_returns_committed_pose_and_arms_new_grace() {
         direct::Pose::Idle
     );
     let (_, rearm) = runtime
-        .routine_turn(&window, BOUNDS, 0, false, now)
+        .routine_turn(&window, BOUNDS, 0, false, now, None)
         .unwrap();
     assert!(rearm.unwrap() > now);
 }
@@ -339,7 +345,7 @@ fn popup_admits_return_of_the_committed_pose_without_admitting_the_routine() {
     );
     assert_eq!(
         runtime
-            .routine_turn(&window, BOUNDS, 0, false, now)
+            .routine_turn(&window, BOUNDS, 0, false, now, None)
             .unwrap(),
         (false, None)
     );
@@ -367,6 +373,7 @@ fn stroke(runtime: &mut ProbeRuntime, window: &ManagedProbeWindow, start: u32, n
                 },
                 1,
                 now,
+                None,
             )
             .unwrap();
     }
@@ -394,7 +401,7 @@ fn pending_pet_services_the_first_confirmed_step_including_arrival() {
         stroke(&mut runtime, &window, 100, now + PERIOD);
         assert_eq!(runtime.pending_pet, Some((id, 1)));
         assert!(!runtime
-            .service_pending_pet(&window, BOUNDS, false, now + PERIOD)
+            .service_pending_pet(&window, BOUNDS, false, now + PERIOD, None)
             .unwrap());
         let requested = window.requested_origin();
         assert_eq!(
@@ -402,7 +409,7 @@ fn pending_pet_services_the_first_confirmed_step_including_arrival() {
             None
         );
         assert!(runtime
-            .service_pending_pet(&window, BOUNDS, false, now + PERIOD)
+            .service_pending_pet(&window, BOUNDS, false, now + PERIOD, None)
             .unwrap());
         assert!(runtime.pending_pet.is_none());
         assert!(!runtime
@@ -412,7 +419,7 @@ fn pending_pet_services_the_first_confirmed_step_including_arrival() {
                 |_, _| panic!("no next step after Pet")
             )
             .unwrap());
-        assert!(runtime.intent.as_ref().unwrap().pet_active());
+        assert!(runtime.intent.as_ref().unwrap().manual_reaction_active());
         assert_eq!(
             runtime
                 .intent
@@ -500,14 +507,14 @@ fn pending_pet_drops_on_invalidated_provenance_step_failure_or_new_step_identity
         }
         assert!(
             !runtime
-                .service_pending_pet(&window, BOUNDS, invalidation == "busy", now)
+                .service_pending_pet(&window, BOUNDS, invalidation == "busy", now, None)
                 .unwrap(),
             "{invalidation}"
         );
         assert!(!runtime
-            .service_pending_pet(&window, BOUNDS, false, now + PERIOD * 20)
+            .service_pending_pet(&window, BOUNDS, false, now + PERIOD * 20, None)
             .unwrap());
-        assert!(!runtime.intent.as_ref().unwrap().pet_active());
+        assert!(!runtime.intent.as_ref().unwrap().manual_reaction_active());
     }
 }
 
@@ -537,20 +544,21 @@ fn paused_stroke_uses_committed_coverage_and_real_events_and_respects_manual_bus
                 },
                 1,
                 now,
+                None,
             )
             .unwrap();
     }
-    assert!(!runtime.intent.as_ref().unwrap().pet_active());
+    assert!(!runtime.intent.as_ref().unwrap().manual_reaction_active());
     runtime.reset_pet_stroke();
     stroke(&mut runtime, &window, 300, now);
-    assert!(runtime.intent.as_ref().unwrap().pet_active());
+    assert!(runtime.intent.as_ref().unwrap().manual_reaction_active());
     assert_eq!(
         select(&mut runtime, &mut window, MenuItem::Sit, now),
         MenuOutcome::Semantic(MenuItem::Sit)
     );
     assert_eq!(
         runtime
-            .admit_popup_action(&window, BOUNDS, false, MenuItem::Sit)
+            .admit_popup_action(&window, BOUNDS, false, MenuItem::Sit, None)
             .unwrap(),
         Some(AdmitOutcome::Rejected(Rejection::Busy))
     );
@@ -565,11 +573,11 @@ fn paused_stroke_uses_committed_coverage_and_real_events_and_respects_manual_bus
     }
     stroke(&mut runtime, &window, 500, now);
     assert!(
-        !runtime.intent.as_ref().unwrap().pet_active(),
+        !runtime.intent.as_ref().unwrap().manual_reaction_active(),
         "actual return starts cooldown within the batch"
     );
     stroke(&mut runtime, &window, 800, now + Duration::from_secs(2));
-    assert!(runtime.intent.as_ref().unwrap().pet_active());
+    assert!(runtime.intent.as_ref().unwrap().manual_reaction_active());
 }
 
 #[test]
@@ -606,7 +614,7 @@ fn routine_has_no_deadline_for_gravity_manual_sitting_or_control_debt_and_rearms
     assert!(state(&runtime).falling());
     assert_eq!(
         runtime
-            .routine_turn(&window, BOUNDS, 0, false, now)
+            .routine_turn(&window, BOUNDS, 0, false, now, None)
             .unwrap(),
         (false, None)
     );
@@ -616,17 +624,19 @@ fn routine_has_no_deadline_for_gravity_manual_sitting_or_control_debt_and_rearms
         direct::Pose::Idle
     );
     let due = runtime
-        .routine_turn(&window, BOUNDS, 0, false, now)
+        .routine_turn(&window, BOUNDS, 0, false, now, None)
         .unwrap()
         .1
         .unwrap();
     assert_eq!(
-        runtime.routine_turn(&window, BOUNDS, 0, true, due).unwrap(),
+        runtime
+            .routine_turn(&window, BOUNDS, 0, true, due, None)
+            .unwrap(),
         (false, None)
     );
     let later = due + Duration::from_secs(5);
     let fresh = runtime
-        .routine_turn(&window, BOUNDS, 0, false, later)
+        .routine_turn(&window, BOUNDS, 0, false, later, None)
         .unwrap()
         .1
         .unwrap();
@@ -637,7 +647,7 @@ fn routine_has_no_deadline_for_gravity_manual_sitting_or_control_debt_and_rearms
     }
     assert_eq!(
         runtime
-            .routine_turn(&window, BOUNDS, 0, false, fresh)
+            .routine_turn(&window, BOUNDS, 0, false, fresh, None)
             .unwrap(),
         (false, None)
     );
@@ -680,7 +690,7 @@ fn pending_pet_accepts_brief_reentry_and_rejects_lost_committed_coverage() {
         }
         assert_eq!(
             runtime
-                .service_pending_pet(&window, BOUNDS, false, now)
+                .service_pending_pet(&window, BOUNDS, false, now, None)
                 .unwrap(),
             still_covered
         );
@@ -722,10 +732,13 @@ fn stroke_motion_checks_native_provenance_and_committed_hit_region() {
                 }
             }
             runtime
-                .stroke_motion(&window, BOUNDS, false, &ev, 1, now)
+                .stroke_motion(&window, BOUNDS, false, &ev, 1, now, None)
                 .unwrap();
         }
-        assert!(!runtime.intent.as_ref().unwrap().pet_active(), "{invalid}");
+        assert!(
+            !runtime.intent.as_ref().unwrap().manual_reaction_active(),
+            "{invalid}"
+        );
         assert!(runtime.pending_pet.is_none());
     }
 }
@@ -738,7 +751,7 @@ fn confirmed_owner_placement_and_drag_reanchor_once_without_workspace_drift() {
     let home = window.confirmed_origin();
     let at = |runtime: &mut ProbeRuntime, window: &ManagedProbeWindow, desktop| {
         runtime
-            .routine_turn(window, BOUNDS, desktop, false, now)
+            .routine_turn(window, BOUNDS, desktop, false, now, None)
             .unwrap();
         runtime.routine.as_ref().unwrap().anchor()
     };
@@ -793,7 +806,7 @@ fn walk_refusal_inhibition_uses_genuine_bounds_changes_or_confirmed_placement() 
     let inhibited = |runtime: &ProbeRuntime| runtime.routine.as_ref().unwrap().walk_inhibited();
     let home = window.confirmed_origin();
     runtime
-        .routine_turn(&window, BOUNDS, 0, false, now)
+        .routine_turn(&window, BOUNDS, 0, false, now, None)
         .unwrap();
     let fail_walk = |runtime: &mut ProbeRuntime, window: &mut ManagedProbeWindow, at: Instant| {
         admit(
@@ -813,7 +826,7 @@ fn walk_refusal_inhibition_uses_genuine_bounds_changes_or_confirmed_placement() 
         runtime.cancel_with(window, |_| Ok(())).unwrap();
         return_selection(runtime, PERIOD * 2, at + PERIOD);
         runtime
-            .routine_turn(window, BOUNDS, 0, false, at + PERIOD)
+            .routine_turn(window, BOUNDS, 0, false, at + PERIOD, None)
             .unwrap();
         assert!(inhibited(runtime));
     };
@@ -852,7 +865,7 @@ fn due_routine_actions_complete_and_rearm_through_owner_service() {
         let (mut runtime, mut window) = semantic(start);
         runtime.routine = Some(autonomy::QuietRoutine::new(seed));
         let mut now = runtime
-            .routine_turn(&window, BOUNDS, 0, false, start)
+            .routine_turn(&window, BOUNDS, 0, false, start, None)
             .unwrap()
             .1
             .unwrap();
@@ -866,7 +879,7 @@ fn due_routine_actions_complete_and_rearm_through_owner_service() {
         for index in 0..transitions {
             assert_eq!(
                 runtime
-                    .routine_turn(&window, BOUNDS, 0, false, now)
+                    .routine_turn(&window, BOUNDS, 0, false, now, None)
                     .unwrap(),
                 (true, None)
             );
@@ -918,7 +931,7 @@ fn due_routine_actions_complete_and_rearm_through_owner_service() {
                 }
                 assert_eq!(
                     runtime
-                        .routine_turn(&window, BOUNDS, 0, false, now)
+                        .routine_turn(&window, BOUNDS, 0, false, now, None)
                         .unwrap(),
                     (false, None)
                 );
@@ -929,7 +942,7 @@ fn due_routine_actions_complete_and_rearm_through_owner_service() {
                 "terminal awaits consumption"
             );
             let (accepted, next) = runtime
-                .routine_turn(&window, BOUNDS, 0, false, now)
+                .routine_turn(&window, BOUNDS, 0, false, now, None)
                 .unwrap();
             assert!(!accepted);
             assert!(runtime.intent.as_ref().unwrap().routine_ready());
@@ -945,7 +958,7 @@ fn due_routine_actions_complete_and_rearm_through_owner_service() {
             assert!(next.unwrap() >= now + Duration::from_secs(delay));
             assert_eq!(
                 runtime
-                    .routine_turn(&window, BOUNDS, 0, false, now)
+                    .routine_turn(&window, BOUNDS, 0, false, now, None)
                     .unwrap(),
                 (false, next)
             );
@@ -957,4 +970,310 @@ fn due_routine_actions_complete_and_rearm_through_owner_service() {
             assert_eq!(runtime.routine.as_ref().unwrap().anchor(), Some(origin));
         }
     }
+}
+
+// --- S5-A Q1: runtime reaction wiring ----------------------------------------
+
+use crate::runtime_input::{stationary_poke, LeftClick, MAX_POKE_HOLD_MS};
+use std::cell::RefCell;
+
+/// Scripted v3 presenter: records every resolution request and answers in
+/// order; every other presenter operation is out of scope.
+struct Reactor {
+    answers: RefCell<Vec<direct::ReactionResolution>>,
+    calls: RefCell<Vec<(direct::ReactionTrigger, direct::ReactionContext)>>,
+    panic: bool,
+}
+
+impl Reactor {
+    fn new(answers: &[direct::ReactionResolution]) -> Self {
+        Self {
+            answers: RefCell::new(answers.iter().rev().copied().collect()),
+            calls: RefCell::new(Vec::new()),
+            panic: false,
+        }
+    }
+}
+
+impl direct::Presenter for Reactor {
+    fn prepare(
+        &mut self,
+        _: direct::NativeTarget<'_>,
+        _: direct::Capture,
+    ) -> Result<(), HostError> {
+        unreachable!()
+    }
+    fn poll_alpha(&mut self) -> Result<Option<direct::AlphaSample>, HostError> {
+        unreachable!()
+    }
+    fn present(&mut self, _: Option<direct::RenderStep>) -> Result<direct::Present, HostError> {
+        unreachable!()
+    }
+    fn shutdown(&mut self) -> Result<(), HostError> {
+        Ok(())
+    }
+    fn resolve_reaction(
+        &self,
+        trigger: direct::ReactionTrigger,
+        ctx: direct::ReactionContext,
+        _: u64,
+        _: &dyn Fn(direct::ReactionRuleId) -> bool,
+    ) -> Result<direct::ReactionResolution, HostError> {
+        assert!(!self.panic, "presenter fault");
+        self.calls.borrow_mut().push((trigger, ctx));
+        Ok(self
+            .answers
+            .borrow_mut()
+            .pop()
+            .expect("unexpected resolution"))
+    }
+}
+
+fn resolved(handle: u32) -> direct::ReactionResolution {
+    direct::ReactionResolution::Resolved(direct::ResolvedReaction {
+        handle: direct::ReactionHandle(handle),
+        rule_id: Some(direct::ReactionRuleId(handle)),
+        duration: PERIOD * 2,
+        cooldown: Duration::from_secs(1),
+    })
+}
+
+fn reactive(now: Instant) -> (ProbeRuntime, ManagedProbeWindow) {
+    let (mut runtime, window) = semantic(now);
+    let caps = direct::Capabilities {
+        walk_edges_per_second: 0.5,
+        posture: Some(direct::PostureDurations {
+            sit_down: PERIOD,
+            stand_up: PERIOD,
+        }),
+        pet: Some(PERIOD),
+        reactions: true,
+        idle_cue_standing: true,
+        idle_cue_sitting: true,
+        seated_pet: true,
+        standing_pet: true,
+    };
+    runtime.intent = Some(intentional::Intentional::new(100.0, PERIOD, caps, 0));
+    (runtime, window)
+}
+
+fn left_press(
+    runtime: &mut ProbeRuntime,
+    window: &mut ManagedProbeWindow,
+    time: u32,
+    now: Instant,
+) {
+    let mut event = press(window.window, 1);
+    event.time = time;
+    runtime
+        .body_press_with(
+            window,
+            &event,
+            1,
+            false,
+            || now,
+            |_, window| Ok(window.confirmed_origin()),
+            |_, _| Ok((GrabStatus::SUCCESS, 1)),
+        )
+        .unwrap();
+}
+
+/// The owner's stationary-release sequence before `release_click`.
+fn left_release(runtime: &mut ProbeRuntime, time: u32) {
+    assert_eq!(
+        runtime
+            .interaction
+            .handle_left_release_on_body(Point::new(115, 117), true, time, &BOUNDS),
+        HostAction::ReleaseGrabAndToggleColor { time }
+    );
+    runtime.pointer.release_with(|| Ok(())).unwrap();
+    runtime.safety.clear();
+}
+
+#[test]
+fn q1_a5_stationary_poke_classification_boundaries() {
+    let click = |press_time, interrupted_action| LeftClick {
+        press_time,
+        interrupted_action,
+    };
+    assert_eq!(MAX_POKE_HOLD_MS, 300);
+    assert!(stationary_poke(click(1000, false), 1000));
+    assert!(stationary_poke(click(1000, false), 1300));
+    assert!(!stationary_poke(click(1000, false), 1301));
+    // Wraparound of the X server's 32-bit millisecond clock.
+    assert!(stationary_poke(click(u32::MAX - 99, false), 200));
+    assert!(!stationary_poke(click(u32::MAX - 99, false), 201));
+    // Backwards timestamps are never a tap (delta >= 2^31).
+    assert!(!stationary_poke(click(1000, false), 999));
+    assert!(!stationary_poke(click(0, false), 1 << 31));
+    // A press that interrupted an action never pokes.
+    assert!(!stationary_poke(click(1000, true), 1000));
+}
+
+#[test]
+fn q1_n03_click_pokes_only_when_the_press_interrupted_nothing() {
+    let now = Instant::now();
+    // Interrupting press: the routine walk is cancelled, the release is consumed.
+    let (mut runtime, mut window) = reactive(now);
+    let presenter = Reactor::new(&[]);
+    admit(
+        &mut runtime,
+        &window,
+        Command::Walk(Point::new(140, 100)),
+        ActionOrigin::Routine,
+    );
+    assert!(runtime.intent.as_ref().unwrap().press_interrupts());
+    left_press(&mut runtime, &mut window, 100, now);
+    assert_eq!(
+        runtime.left_click,
+        Some(LeftClick {
+            press_time: 100,
+            interrupted_action: true
+        })
+    );
+    assert_eq!(
+        runtime
+            .release_click(&window, BOUNDS, false, 150, Some(&presenter))
+            .unwrap(),
+        None
+    );
+    assert!(presenter.calls.borrow().is_empty());
+    assert!(runtime.left_click.is_none());
+
+    // Settled press: a quick release pokes through the presenter.
+    let (mut runtime, mut window) = reactive(now);
+    let presenter = Reactor::new(&[resolved(3)]);
+    left_press(&mut runtime, &mut window, 100, now);
+    assert!(!runtime.left_click.unwrap().interrupted_action);
+    left_release(&mut runtime, 400);
+    assert!(matches!(
+        runtime
+            .release_click(&window, BOUNDS, false, 400, Some(&presenter))
+            .unwrap(),
+        Some(AdmitOutcome::Accepted(_))
+    ));
+    let (trigger, ctx) = presenter.calls.borrow()[0];
+    assert_eq!(
+        (trigger, ctx.origin, ctx.posture),
+        (
+            direct::ReactionTrigger::Poke,
+            direct::ReactionOrigin::Click,
+            direct::ReactionPosture::Standing
+        )
+    );
+    assert_eq!(
+        runtime.intent.as_ref().unwrap().planned_pose(),
+        direct::Pose::Reaction(direct::ReactionHandle(3))
+    );
+    // The state is single-use: a second release without a press does nothing.
+    assert_eq!(
+        runtime
+            .release_click(&window, BOUNDS, false, 400, Some(&presenter))
+            .unwrap(),
+        None
+    );
+
+    // A hold is not a tap; a legacy presenter rejects Poke as unsupported.
+    let (mut runtime, mut window) = reactive(now);
+    let presenter = Reactor::new(&[]);
+    left_press(&mut runtime, &mut window, 100, now);
+    left_release(&mut runtime, 401);
+    assert_eq!(
+        runtime
+            .release_click(&window, BOUNDS, false, 401, Some(&presenter))
+            .unwrap(),
+        None
+    );
+    let (mut runtime, mut window) = semantic(now);
+    left_press(&mut runtime, &mut window, 100, now);
+    left_release(&mut runtime, 101);
+    assert_eq!(
+        runtime
+            .release_click(&window, BOUNDS, false, 101, Some(&presenter))
+            .unwrap(),
+        Some(AdmitOutcome::Rejected(Rejection::Unsupported))
+    );
+    assert!(presenter.calls.borrow().is_empty());
+}
+
+#[test]
+fn q1_presenter_faults_are_host_errors_and_popup_resolves_seated_pet() {
+    let now = Instant::now();
+    let (mut runtime, mut window) = reactive(now);
+    let mut faulty = Reactor::new(&[]);
+    faulty.panic = true;
+    assert!(runtime
+        .admit_popup_action(&window, BOUNDS, false, MenuItem::Pet, Some(&faulty))
+        .is_err());
+    assert!(runtime.intent.as_ref().unwrap().routine_ready());
+
+    let presenter = Reactor::new(&[resolved(5)]);
+    let mut time = Duration::ZERO;
+    admit(&mut runtime, &window, Command::Sit, ActionOrigin::Popup);
+    for _ in 0..3 {
+        time += PERIOD;
+        return_selection(&mut runtime, time, now);
+    }
+    assert_eq!(
+        runtime.intent.as_ref().unwrap().menu_items(),
+        [Some(MenuItem::Pet), Some(MenuItem::Stand)]
+    );
+    assert_eq!(
+        select(&mut runtime, &mut window, MenuItem::Pet, now),
+        MenuOutcome::Semantic(MenuItem::Pet)
+    );
+    assert!(matches!(
+        runtime
+            .admit_popup_action(&window, BOUNDS, false, MenuItem::Pet, Some(&presenter))
+            .unwrap(),
+        Some(AdmitOutcome::Accepted(_))
+    ));
+    let (trigger, ctx) = presenter.calls.borrow()[0];
+    assert_eq!(
+        (trigger, ctx.posture, ctx.origin),
+        (
+            direct::ReactionTrigger::Pet,
+            direct::ReactionPosture::Sitting,
+            direct::ReactionOrigin::Popup
+        )
+    );
+}
+
+#[test]
+fn q1_standing_routine_emits_idle_cue_through_the_presenter_and_rearms() {
+    let start = Instant::now();
+    let mut cued = 0;
+    for seed in 0..24 {
+        let (mut runtime, window) = reactive(start);
+        runtime.routine = Some(autonomy::QuietRoutine::new(seed));
+        let presenter = Reactor::new(&[resolved(1)]);
+        let due = runtime
+            .routine_turn(&window, BOUNDS, 0, false, start, Some(&presenter))
+            .unwrap()
+            .1
+            .unwrap();
+        let (accepted, _) = runtime
+            .routine_turn(&window, BOUNDS, 0, false, due, Some(&presenter))
+            .unwrap();
+        let calls = presenter.calls.borrow();
+        if calls.is_empty() {
+            continue;
+        }
+        cued += 1;
+        assert!(accepted);
+        assert_eq!(
+            (calls[0].0, calls[0].1.origin),
+            (
+                direct::ReactionTrigger::IdleCue,
+                direct::ReactionOrigin::Routine
+            )
+        );
+        let intent = runtime.intent.as_ref().unwrap();
+        assert!(!intent.manual_reaction_active());
+        assert_eq!(
+            intent.planned_pose(),
+            direct::Pose::Reaction(direct::ReactionHandle(1))
+        );
+    }
+    assert!(cued > 0, "some seed must roll a standing IdleCue");
 }

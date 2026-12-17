@@ -1,5 +1,6 @@
 //! Intentional actions driven by confirmed geometry and returned direct poses.
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use crate::developer_input::diagnostic;
@@ -29,6 +30,89 @@ pub enum Pose {
     Sitting,
     StandUp,
     Pet,
+    /// An admitted finite reaction performance, named by its presenter handle.
+    Reaction(ReactionHandle),
+}
+
+/// The semantic trigger of a data-driven reaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReactionTrigger {
+    Pet,
+    Poke,
+    IdleCue,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReactionPosture {
+    Standing,
+    Sitting,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReactionOrigin {
+    Stroke,
+    Popup,
+    Click,
+    Developer,
+    Routine,
+}
+
+/// Host-owned context supplied to the presenter's pure reaction resolver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReactionContext {
+    pub posture: ReactionPosture,
+    pub facing: Facing,
+    pub ground: bool,
+    pub origin: ReactionOrigin,
+}
+
+/// Opaque presenter-issued handle to an admitted finite performance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ReactionHandle(pub u32);
+
+/// Opaque presenter-issued rule identifier for host-owned cooldown tracking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ReactionRuleId(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolvedReaction {
+    pub handle: ReactionHandle,
+    pub rule_id: Option<ReactionRuleId>,
+    pub duration: Duration,
+    pub cooldown: Duration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReactionResolution {
+    Resolved(ResolvedReaction),
+    OnCooldown,
+    NoMatch,
+}
+
+/// Host bounds on presenter-resolved reactions. Violations fail closed.
+pub(crate) const MAX_REACTION_DURATION: Duration = Duration::from_secs(60);
+pub(crate) const MAX_REACTION_COOLDOWN: Duration = Duration::from_secs(600);
+pub(crate) const MAX_REACTION_RULES: u32 = 64;
+
+/// The single resolver call made inside `Intentional::admit`. The owner wraps
+/// the presenter in `direct::call("reaction", ...)`.
+pub(crate) type ReactionResolver<'a> = dyn FnMut(
+        ReactionTrigger,
+        ReactionContext,
+        u64,
+        &dyn Fn(ReactionRuleId) -> bool,
+    ) -> Result<ReactionResolution, HostError>
+    + 'a;
+
+/// Resolver of paths without data-driven reactions (legacy unit tests).
+#[cfg(test)]
+pub(crate) fn no_reactions(
+    _trigger: ReactionTrigger,
+    _ctx: ReactionContext,
+    _seed: u64,
+    _is_on_cooldown: &dyn Fn(ReactionRuleId) -> bool,
+) -> Result<ReactionResolution, HostError> {
+    Ok(ReactionResolution::NoMatch)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -45,6 +129,17 @@ pub struct Capabilities {
     pub walk_edges_per_second: f64,
     pub posture: Option<PostureDurations>,
     pub pet: Option<Duration>,
+    /// The presenter implements data-driven reaction resolution (package v3).
+    pub reactions: bool,
+    /// At least one admitted `idle_cue` rule admits standing routine context.
+    pub idle_cue_standing: bool,
+    /// At least one admitted `idle_cue` rule admits seated routine context.
+    pub idle_cue_sitting: bool,
+    /// At least one admitted `pet` rule admits seated popup context.
+    pub seated_pet: bool,
+    /// Standing popup `Pet` is structurally available: zero `pet` rules (the
+    /// bound pet performance), or a `pet` rule admitting standing popup context.
+    pub standing_pet: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -63,6 +158,14 @@ impl Capabilities {
             || !self.pet.is_none_or(valid)
         {
             return Err("Invalid direct finite pose duration".into());
+        }
+        if !self.reactions
+            && (self.idle_cue_standing
+                || self.idle_cue_sitting
+                || self.seated_pet
+                || self.standing_pet)
+        {
+            return Err("Reaction capabilities require reaction resolution".into());
         }
         Ok(())
     }
@@ -98,6 +201,8 @@ pub(crate) enum Command {
     Stand,
     Pet,
     Poke,
+    /// Routine-only expressive flourish; never parsed from developer input.
+    IdleCue,
 }
 
 impl Command {
@@ -138,6 +243,8 @@ pub(crate) enum Rejection {
     Busy,
     Unsupported,
     InvalidTarget,
+    /// Every reaction rule matching the context is cooling down.
+    OnCooldown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,6 +258,7 @@ pub(crate) enum Terminal {
 pub(crate) enum ActionOrigin {
     Popup,
     Stroke,
+    Click,
     Developer,
     Routine,
 }
@@ -160,8 +268,19 @@ impl ActionOrigin {
         match self {
             Self::Popup => "menu",
             Self::Stroke => "stroke",
+            Self::Click => "click",
             Self::Developer => "stdin",
             Self::Routine => "routine",
+        }
+    }
+
+    fn reaction(self) -> ReactionOrigin {
+        match self {
+            Self::Popup => ReactionOrigin::Popup,
+            Self::Stroke => ReactionOrigin::Stroke,
+            Self::Click => ReactionOrigin::Click,
+            Self::Developer => ReactionOrigin::Developer,
+            Self::Routine => ReactionOrigin::Routine,
         }
     }
 }
@@ -273,6 +392,10 @@ enum Action {
     Sit,
     Stand,
     Pet,
+    Reaction {
+        handle: ReactionHandle,
+        duration: Duration,
+    },
     Turn,
     Stop,
     StandAfterWalk,
@@ -289,6 +412,13 @@ impl Posture {
         match self {
             Self::Standing => Pose::Idle,
             Self::Sitting => Pose::Sitting,
+        }
+    }
+
+    fn reaction(self) -> ReactionPosture {
+        match self {
+            Self::Standing => ReactionPosture::Standing,
+            Self::Sitting => ReactionPosture::Sitting,
         }
     }
 }
@@ -316,10 +446,19 @@ pub(crate) struct Intentional {
     restoring: bool,
     // Present only while the sole ordinary directed request awaits settlement.
     deferred: Option<(u64, Command)>,
+    /// Owner-supplied SplitMix64 state, advanced only after admissibility.
+    reaction_seed: u64,
+    /// Per-rule cooldown expiry, committed only with an admitted reaction.
+    cooldowns: BTreeMap<ReactionRuleId, Instant>,
 }
 
 impl Intentional {
-    pub(crate) fn new(speed: f64, period: Duration, capabilities: Capabilities) -> Self {
+    pub(crate) fn new(
+        speed: f64,
+        period: Duration,
+        capabilities: Capabilities,
+        reaction_seed: u64,
+    ) -> Self {
         Self {
             speed,
             capabilities,
@@ -335,7 +474,18 @@ impl Intentional {
             started_at: Some(Duration::ZERO),
             restoring: false,
             deferred: None,
+            reaction_seed,
+            cooldowns: BTreeMap::new(),
         }
+    }
+
+    fn next_reaction_seed(&mut self) -> u64 {
+        // SplitMix64, with a seed supplied once by the owner.
+        self.reaction_seed = self.reaction_seed.wrapping_add(0x9e3779b97f4a7c15);
+        let mut bits = self.reaction_seed;
+        bits = (bits ^ (bits >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        bits = (bits ^ (bits >> 27)).wrapping_mul(0x94d049bb133111eb);
+        bits ^ (bits >> 31)
     }
 
     fn select(
@@ -420,11 +570,17 @@ impl Intentional {
         self.walking() && self.posture == Posture::Sitting
     }
 
+    /// Structural capabilities only: never resolves, checks cooldowns or
+    /// advances the reaction seed.
     pub(crate) fn menu_items(&self) -> [Option<crate::interaction::MenuItem>; 2] {
         use crate::interaction::MenuItem;
+        let caps = self.capabilities;
+        let pet = match self.posture {
+            Posture::Standing => caps.pet.is_some() && (!caps.reactions || caps.standing_pet),
+            Posture::Sitting => caps.reactions && caps.seated_pet,
+        };
         [
-            (self.capabilities.pet.is_some() && self.posture == Posture::Standing)
-                .then_some(MenuItem::Pet),
+            pet.then_some(MenuItem::Pet),
             self.capabilities.posture.map(|_| match self.posture {
                 Posture::Standing => MenuItem::Sit,
                 Posture::Sitting => MenuItem::Stand,
@@ -456,19 +612,31 @@ impl Intentional {
             }
             Some(Action::Walk(_)) => self.walk_prerequisite() && command != Command::Stop,
             Some(Action::Stop) => true,
+            // Manual Pet/Poke supersede an active routine IdleCue.
+            Some(Action::Reaction { .. })
+                if self.routine_reaction_active()
+                    && origin != ActionOrigin::Routine
+                    && matches!(command, Command::Pet | Command::Poke) =>
+            {
+                false
+            }
             Some(_) => command != Command::Stop,
         };
         if busy {
             return Err(Rejection::Busy);
         }
+        let reactions = self.capabilities.reactions;
         match command {
             Command::Sit | Command::Stand if self.capabilities.posture.is_none() => {
                 return Err(Rejection::Unsupported);
             }
-            Command::Pet if self.capabilities.pet.is_none() || self.posture == Posture::Sitting => {
+            Command::Pet
+                if !reactions
+                    && (self.capabilities.pet.is_none() || self.posture == Posture::Sitting) =>
+            {
                 return Err(Rejection::Unsupported);
             }
-            Command::Poke => return Err(Rejection::Unsupported),
+            Command::Poke if !reactions => return Err(Rejection::Unsupported),
             _ => {}
         }
         if let Command::Walk(target) = command {
@@ -489,12 +657,73 @@ impl Intentional {
         command: Command,
         origin: ActionOrigin,
         host: Admission,
+        resolve: &mut ReactionResolver<'_>,
+    ) -> Result<AdmitOutcome, HostError> {
+        self.admit_at(command, origin, host, resolve, Instant::now())
+    }
+
+    /// Two-phase admission: admissibility, then at most one resolver call,
+    /// then atomic commitment of the action, selection and cooldown.
+    pub(crate) fn admit_at(
+        &mut self,
+        command: Command,
+        origin: ActionOrigin,
+        host: Admission,
+        resolve: &mut ReactionResolver<'_>,
+        now: Instant,
     ) -> Result<AdmitOutcome, HostError> {
         let source = origin.label();
         if let Err(reason) = self.validate(command, origin, host) {
             reject(source, reason);
             return Ok(AdmitOutcome::Rejected(reason));
         }
+        let trigger = match command {
+            Command::Pet => Some(ReactionTrigger::Pet),
+            Command::Poke => Some(ReactionTrigger::Poke),
+            Command::IdleCue => Some(ReactionTrigger::IdleCue),
+            _ => None,
+        };
+        let reaction = match trigger {
+            Some(trigger) if self.capabilities.reactions => {
+                let ctx = ReactionContext {
+                    posture: self.posture.reaction(),
+                    facing: self.planned.facing,
+                    ground: host.ground,
+                    origin: origin.reaction(),
+                };
+                let seed = self.next_reaction_seed();
+                let cooldowns = &self.cooldowns;
+                let active = |id: ReactionRuleId| cooldowns.get(&id).is_some_and(|&end| now < end);
+                let resolved = match resolve(trigger, ctx, seed, &active)? {
+                    ReactionResolution::Resolved(resolved) => resolved,
+                    unresolved => {
+                        if command == Command::IdleCue {
+                            return self.noop(command, origin);
+                        }
+                        let reason = if unresolved == ReactionResolution::OnCooldown {
+                            Rejection::OnCooldown
+                        } else {
+                            Rejection::Unsupported
+                        };
+                        reject(source, reason);
+                        return Ok(AdmitOutcome::Rejected(reason));
+                    }
+                };
+                if resolved.duration.is_zero()
+                    || resolved.duration > MAX_REACTION_DURATION
+                    || resolved.cooldown > MAX_REACTION_COOLDOWN
+                    || resolved
+                        .rule_id
+                        .is_some_and(|id| id.0 >= MAX_REACTION_RULES || active(id))
+                {
+                    return Err(format!("Invalid resolved reaction {resolved:?}").into());
+                }
+                Some(resolved)
+            }
+            // Legacy presenters: Pet keeps the bound pose; IdleCue is quiet.
+            Some(ReactionTrigger::IdleCue) => return self.noop(command, origin),
+            _ => None,
+        };
         let walking = self.walking();
         let facing = self.planned.facing;
         let stationary = self.posture.pose();
@@ -560,6 +789,19 @@ impl Intentional {
                 Duration::ZERO,
                 Action::Stand,
             ),
+            Command::Pet | Command::Poke | Command::IdleCue if reaction.is_some() => {
+                let resolved = reaction.expect("resolved reaction");
+                (
+                    Pose::Reaction(resolved.handle),
+                    facing,
+                    View::Front,
+                    Duration::ZERO,
+                    Action::Reaction {
+                        handle: resolved.handle,
+                        duration: resolved.duration,
+                    },
+                )
+            }
             Command::Pet => (Pose::Pet, facing, View::Front, Duration::ZERO, Action::Pet),
             _ => return self.noop(command, origin),
         };
@@ -570,19 +812,45 @@ impl Intentional {
                 self.submitted.facing,
                 self.submitted.view,
             ) == (pose, facing, view);
+        let cooldown_end = match reaction {
+            Some(ResolvedReaction {
+                rule_id: Some(rule),
+                cooldown,
+                ..
+            }) if !cooldown.is_zero() => Some((
+                rule,
+                now.checked_add(cooldown)
+                    .ok_or("Reaction cooldown exceeds the monotonic clock")?,
+            )),
+            _ => None,
+        };
         let id = self.next_action_id()?;
         if !unchanged_walk {
             self.select(pose, facing, view, phase)?;
         }
-        self.finish(Terminal::Cancelled("superseded"), Instant::now());
+        self.finish(Terminal::Cancelled("superseded"), now);
         self.restoring = false;
         diagnostic(format_args!("source={source} id={id} Accepted {command:?}"));
+        if let Some(resolved) = reaction {
+            diagnostic(format_args!(
+                "source={source} id={id} Reaction handle={} rule={:?} duration_ns={} cooldown_ms={}",
+                resolved.handle.0,
+                resolved.rule_id.map(|rule| rule.0),
+                resolved.duration.as_nanos(),
+                resolved.cooldown.as_millis()
+            ));
+        }
         self.active = Some(Active {
             id,
             origin,
             command,
             action,
         });
+        // Cooldowns start at admission and are never refunded.
+        if let Some((rule, end)) = cooldown_end {
+            self.cooldowns.retain(|_, &mut until| now < until);
+            self.cooldowns.insert(rule, end);
+        }
         Ok(AdmitOutcome::Accepted(id))
     }
 
@@ -624,8 +892,37 @@ impl Intentional {
         self.speed
     }
 
-    pub(crate) fn pet_active(&self) -> bool {
-        matches!(self.current_action(), Some(Action::Pet))
+    /// True for a playing manual Pet or manual reaction (suppresses stroke
+    /// recognition); false for a routine IdleCue, which a stroke supersedes.
+    pub(crate) fn manual_reaction_active(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|active| match active.action {
+                Action::Pet => true,
+                Action::Reaction { .. } => active.origin != ActionOrigin::Routine,
+                _ => false,
+            })
+    }
+
+    fn routine_reaction_active(&self) -> bool {
+        self.active.as_ref().is_some_and(|active| {
+            active.origin == ActionOrigin::Routine
+                && matches!(active.action, Action::Reaction { .. })
+        })
+    }
+
+    /// Structural routine cue availability for standing and routine-seated posture.
+    pub(crate) fn routine_cues(&self) -> (bool, bool) {
+        let caps = self.capabilities;
+        (
+            caps.reactions && caps.idle_cue_standing,
+            caps.reactions && caps.idle_cue_sitting,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn planned_pose(&self) -> Pose {
+        self.planned.pose
     }
 
     pub(crate) fn pet_terminal(&self) -> Option<Instant> {
@@ -704,6 +1001,13 @@ impl Intentional {
             Pose::SitDown => self.capabilities.posture.map(|posture| posture.sit_down),
             Pose::StandUp => self.capabilities.posture.map(|posture| posture.stand_up),
             Pose::Pet => self.capabilities.pet,
+            Pose::Reaction(handle) => match self.current_action() {
+                Some(&Action::Reaction {
+                    handle: active,
+                    duration,
+                }) if active == handle => Some(duration),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -770,6 +1074,18 @@ impl Intentional {
                         Pose::Idle
                     };
                     self.front(successor, selection.facing)?;
+                }
+            }
+            Pose::Reaction(handle) => {
+                // Only the reaction's own planned selection completes it; a
+                // lagging superseded frame never does.
+                let complete = matches!(
+                    self.current_action(),
+                    Some(&Action::Reaction { handle: active, duration })
+                        if active == handle && selection.phase == duration
+                ) && selection.id == self.planned.id;
+                if complete {
+                    self.front(self.posture.pose(), selection.facing)?;
                 }
             }
             Pose::Idle | Pose::Sitting => {
@@ -854,6 +1170,11 @@ mod tests {
             stand_up: FINITE,
         }),
         pet: Some(FINITE),
+        reactions: false,
+        idle_cue_standing: false,
+        idle_cue_sitting: false,
+        seated_pet: false,
+        standing_pet: false,
     };
 
     fn host(origin: Point) -> Admission {
@@ -874,7 +1195,12 @@ mod tests {
 
     fn sit(intent: &mut Intentional, host: Admission) {
         intent
-            .admit(Command::Sit, ActionOrigin::Developer, host)
+            .admit(
+                Command::Sit,
+                ActionOrigin::Developer,
+                host,
+                &mut no_reactions,
+            )
             .unwrap();
         assert_eq!(returned(intent, PERIOD).pose, Pose::SitDown);
         let endpoint = returned(intent, PERIOD + FINITE);
@@ -888,9 +1214,9 @@ mod tests {
     #[test]
     fn popup_noop_and_rejection_leave_restoration_and_routine_terminal_intact() {
         let host = host(Point::new(0, 0));
-        let mut intent = Intentional::new(100.0, PERIOD, CAPS);
+        let mut intent = Intentional::new(100.0, PERIOD, CAPS, 0);
         let AdmitOutcome::Accepted(id) = intent
-            .admit(Command::Sit, ActionOrigin::Routine, host)
+            .admit(Command::Sit, ActionOrigin::Routine, host, &mut no_reactions)
             .unwrap()
         else {
             panic!("routine Sit should start")
@@ -899,20 +1225,20 @@ mod tests {
         intent.interrupt("press").unwrap();
         assert!(matches!(
             intent
-                .admit(Command::Stand, ActionOrigin::Popup, host)
+                .admit(Command::Stand, ActionOrigin::Popup, host, &mut no_reactions)
                 .unwrap(),
             AdmitOutcome::NoOp(_)
         ));
         assert!(intent.restoring);
         assert_eq!(
             intent
-                .admit(Command::Sit, ActionOrigin::Routine, host)
+                .admit(Command::Sit, ActionOrigin::Routine, host, &mut no_reactions)
                 .unwrap(),
             AdmitOutcome::Rejected(Rejection::Busy)
         );
         assert!(matches!(
             intent
-                .admit(Command::Pet, ActionOrigin::Popup, host)
+                .admit(Command::Pet, ActionOrigin::Popup, host, &mut no_reactions)
                 .unwrap(),
             AdmitOutcome::Accepted(_)
         ));
@@ -930,9 +1256,9 @@ mod tests {
     #[test]
     fn routine_sitting_survives_unreturned_stand_and_unsafe_physical_reset_stays_busy() {
         let host = host(Point::new(0, 0));
-        let mut intent = Intentional::new(100.0, PERIOD, CAPS);
+        let mut intent = Intentional::new(100.0, PERIOD, CAPS, 0);
         intent
-            .admit(Command::Sit, ActionOrigin::Routine, host)
+            .admit(Command::Sit, ActionOrigin::Routine, host, &mut no_reactions)
             .unwrap();
         returned(&mut intent, PERIOD);
         returned(&mut intent, PERIOD + FINITE);
@@ -944,12 +1270,17 @@ mod tests {
             Terminal::Completed
         );
         intent
-            .admit(Command::Stand, ActionOrigin::Routine, host)
+            .admit(
+                Command::Stand,
+                ActionOrigin::Routine,
+                host,
+                &mut no_reactions,
+            )
             .unwrap();
         intent.interrupt("press").unwrap();
         assert_eq!(
             intent
-                .admit(Command::Pet, ActionOrigin::Popup, host)
+                .admit(Command::Pet, ActionOrigin::Popup, host, &mut no_reactions)
                 .unwrap(),
             AdmitOutcome::Rejected(Rejection::Unsupported)
         );
@@ -962,7 +1293,7 @@ mod tests {
         intent.reset_standing("drag").unwrap();
         assert_eq!(
             intent
-                .admit(Command::Stand, ActionOrigin::Popup, host)
+                .admit(Command::Stand, ActionOrigin::Popup, host, &mut no_reactions)
                 .unwrap(),
             AdmitOutcome::Rejected(Rejection::Busy)
         );
@@ -974,9 +1305,14 @@ mod tests {
     #[test]
     fn failed_prerequisite_or_interrupted_endpoint_preserves_committed_posture() {
         let host = host(Point::new(0, 0));
-        let mut intent = Intentional::new(100.0, PERIOD, CAPS);
+        let mut intent = Intentional::new(100.0, PERIOD, CAPS, 0);
         intent
-            .admit(Command::Sit, ActionOrigin::Developer, host)
+            .admit(
+                Command::Sit,
+                ActionOrigin::Developer,
+                host,
+                &mut no_reactions,
+            )
             .unwrap();
         returned(&mut intent, PERIOD);
         returned(&mut intent, FINITE + PERIOD);
@@ -988,7 +1324,12 @@ mod tests {
         let id = intent.active.as_ref().unwrap().id;
         // Stop is a genuine no-op and must leave the transition active.
         intent
-            .admit(Command::Stop, ActionOrigin::Developer, host)
+            .admit(
+                Command::Stop,
+                ActionOrigin::Developer,
+                host,
+                &mut no_reactions,
+            )
             .unwrap();
         assert_eq!(intent.active.as_ref().unwrap().id, id);
         intent.interrupt("layout").unwrap();
@@ -999,10 +1340,12 @@ mod tests {
         assert_eq!(returned(&mut intent, FINITE + PERIOD * 2).pose, Pose::Idle);
         assert_eq!(intent.posture, Posture::Standing);
 
-        let mut intent = Intentional::new(100.0, PERIOD, CAPS);
+        let mut intent = Intentional::new(100.0, PERIOD, CAPS, 0);
         sit(&mut intent, host);
         let walk = Command::Walk(Point::new(15, -40));
-        intent.admit(walk, ActionOrigin::Developer, host).unwrap();
+        intent
+            .admit(walk, ActionOrigin::Developer, host, &mut no_reactions)
+            .unwrap();
         assert_eq!(
             returned(&mut intent, FINITE + PERIOD * 3).pose,
             Pose::StandUp
@@ -1015,7 +1358,12 @@ mod tests {
         returned(&mut intent, FINITE * 2 + PERIOD * 3);
         assert_eq!(intent.posture, Posture::Sitting);
         intent
-            .admit(Command::Stop, ActionOrigin::Developer, host)
+            .admit(
+                Command::Stop,
+                ActionOrigin::Developer,
+                host,
+                &mut no_reactions,
+            )
             .unwrap();
         assert_eq!(
             intent.validate(Command::Stop, ActionOrigin::Developer, host),
@@ -1032,10 +1380,12 @@ mod tests {
     #[test]
     fn seated_walk_commits_standing_before_returning_walk_and_arming_motion() {
         let host = host(Point::new(0, 0));
-        let mut intent = Intentional::new(100.0, PERIOD, CAPS);
+        let mut intent = Intentional::new(100.0, PERIOD, CAPS, 0);
         sit(&mut intent, host);
         let zero = Command::Walk(host.origin);
-        intent.admit(zero, ActionOrigin::Developer, host).unwrap();
+        intent
+            .admit(zero, ActionOrigin::Developer, host, &mut no_reactions)
+            .unwrap();
         assert_eq!(intent.posture, Posture::Sitting);
         assert_eq!(
             intent.validate(Command::Pet, ActionOrigin::Developer, host),
@@ -1046,6 +1396,7 @@ mod tests {
                 Command::Walk(Point::new(20, -45)),
                 ActionOrigin::Developer,
                 host,
+                &mut no_reactions,
             )
             .unwrap();
         returned(&mut intent, FINITE + PERIOD * 3);
@@ -1069,9 +1420,14 @@ mod tests {
     #[test]
     fn retained_sample_and_retry_leave_reaction_pending_until_endpoint_and_idle_return() {
         let host = host(Point::new(0, 0));
-        let mut intent = Intentional::new(100.0, PERIOD, CAPS);
+        let mut intent = Intentional::new(100.0, PERIOD, CAPS, 0);
         intent
-            .admit(Command::Pet, ActionOrigin::Developer, host)
+            .admit(
+                Command::Pet,
+                ActionOrigin::Developer,
+                host,
+                &mut no_reactions,
+            )
             .unwrap();
         assert_eq!(
             intent.sample(PERIOD, Duration::ZERO).unwrap(),
@@ -1109,7 +1465,7 @@ mod tests {
     #[test]
     fn physical_standing_reset_overrides_seated_posture_and_waits_for_pose_and_geometry() {
         let host = host(Point::new(0, 0));
-        let mut intent = Intentional::new(100.0, PERIOD, CAPS);
+        let mut intent = Intentional::new(100.0, PERIOD, CAPS, 0);
         sit(&mut intent, host);
         intent.reset_standing("ground fall").unwrap();
         intent.interrupt("hidden").unwrap();
@@ -1139,12 +1495,13 @@ mod tests {
     #[test]
     fn invalid_retarget_preserves_action_and_valid_retarget_recomputes_leg_from_confirmed_origin() {
         let start = host(Point::new(0, 0));
-        let mut intent = Intentional::new(100.0, PERIOD, CAPS);
+        let mut intent = Intentional::new(100.0, PERIOD, CAPS, 0);
         intent
             .admit(
                 Command::Walk(Point::new(60, -1)),
                 ActionOrigin::Developer,
                 start,
+                &mut no_reactions,
             )
             .unwrap();
         returned(&mut intent, PERIOD);
@@ -1155,6 +1512,7 @@ mod tests {
                 Command::Walk(Point::new(101, 0)),
                 ActionOrigin::Developer,
                 start,
+                &mut no_reactions,
             )
             .unwrap();
         assert_eq!(intent.active.as_ref().unwrap().id, original_id);
@@ -1164,6 +1522,7 @@ mod tests {
                 Command::Walk(Point::new(10, -60)),
                 ActionOrigin::Developer,
                 settled,
+                &mut no_reactions,
             )
             .unwrap();
         assert_ne!(intent.active.as_ref().unwrap().id, original_id);
@@ -1180,6 +1539,7 @@ mod tests {
                 Command::Turn(Facing::Right),
                 ActionOrigin::Developer,
                 settled,
+                &mut no_reactions,
             )
             .unwrap();
         assert!(!intent.walking());
@@ -1252,6 +1612,725 @@ mod tests {
         assert_eq!(short.step(start, now + PERIOD, PERIOD, 125.0), Some(target));
     }
 
+    // --- S5-A Q1: data-driven reactions -------------------------------------
+
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    const REACT: Capabilities = Capabilities {
+        reactions: true,
+        idle_cue_standing: true,
+        idle_cue_sitting: true,
+        seated_pet: true,
+        standing_pet: true,
+        ..CAPS
+    };
+    const COOLDOWN: Duration = Duration::from_secs(5);
+
+    type Call = (ReactionTrigger, ReactionContext, u64, Vec<u32>);
+
+    /// Scripted presenter resolver recording every call and the cooldown
+    /// predicate it observed for rule IDs 0..64.
+    struct Script {
+        answers: RefCell<VecDeque<Result<ReactionResolution, &'static str>>>,
+        calls: RefCell<Vec<Call>>,
+    }
+
+    impl Script {
+        fn new(answers: impl IntoIterator<Item = ReactionResolution>) -> Self {
+            Self {
+                answers: RefCell::new(answers.into_iter().map(Ok).collect()),
+                calls: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn resolver(
+            &self,
+        ) -> impl FnMut(
+            ReactionTrigger,
+            ReactionContext,
+            u64,
+            &dyn Fn(ReactionRuleId) -> bool,
+        ) -> Result<ReactionResolution, HostError>
+               + '_ {
+            |trigger, ctx, seed, cooling| {
+                let active = (0..64).filter(|&id| cooling(ReactionRuleId(id))).collect();
+                self.calls.borrow_mut().push((trigger, ctx, seed, active));
+                self.answers
+                    .borrow_mut()
+                    .pop_front()
+                    .expect("unexpected resolver call")
+                    .map_err(Into::into)
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.borrow().len()
+        }
+
+        fn last(&self) -> Call {
+            self.calls
+                .borrow()
+                .last()
+                .cloned()
+                .expect("a resolver call")
+        }
+    }
+
+    fn reaction(handle: u32, rule: Option<u32>, cooldown: Duration) -> ReactionResolution {
+        ReactionResolution::Resolved(ResolvedReaction {
+            handle: ReactionHandle(handle),
+            rule_id: rule.map(ReactionRuleId),
+            duration: FINITE,
+            cooldown,
+        })
+    }
+
+    fn refuse(
+        _: ReactionTrigger,
+        _: ReactionContext,
+        _: u64,
+        _: &dyn Fn(ReactionRuleId) -> bool,
+    ) -> Result<ReactionResolution, HostError> {
+        panic!("the resolver must not be called")
+    }
+
+    /// Return frames until the stationary base pose completes the action.
+    fn complete(intent: &mut Intentional, mut time: Duration) -> Duration {
+        for _ in 0..8 {
+            time += PERIOD;
+            let pose = returned(intent, time).pose;
+            if intent.active.is_none() {
+                assert!(matches!(pose, Pose::Idle | Pose::Sitting));
+                return time;
+            }
+            time += FINITE;
+        }
+        panic!("action did not complete")
+    }
+
+    #[test]
+    fn q1_two_phase_resolution_commits_cooldown_only_at_admission_and_never_refunds() {
+        let host = host(Point::new(0, 0));
+        let t0 = Instant::now();
+        let mut intent = Intentional::new(100.0, PERIOD, REACT, 7);
+        let script = Script::new([
+            reaction(4, Some(3), COOLDOWN),
+            ReactionResolution::OnCooldown,
+            ReactionResolution::NoMatch,
+            reaction(2, Some(3), COOLDOWN),
+        ]);
+        let mut resolve = script.resolver();
+        // Inadmissible: no resolver call, no seed advance, no cooldown.
+        let seed = intent.reaction_seed;
+        let busy = Admission {
+            ready: false,
+            ..host
+        };
+        assert_eq!(
+            intent
+                .admit_at(
+                    Command::Poke,
+                    ActionOrigin::Developer,
+                    busy,
+                    &mut resolve,
+                    t0
+                )
+                .unwrap(),
+            AdmitOutcome::Rejected(Rejection::Busy)
+        );
+        assert_eq!((script.calls(), intent.reaction_seed), (0, seed));
+        assert!(intent.cooldowns.is_empty());
+        // Admission resolves once, then commits action, selection and cooldown.
+        assert!(matches!(
+            intent
+                .admit_at(
+                    Command::Poke,
+                    ActionOrigin::Developer,
+                    host,
+                    &mut resolve,
+                    t0
+                )
+                .unwrap(),
+            AdmitOutcome::Accepted(_)
+        ));
+        let (trigger, ctx, _, cooling) = script.last();
+        assert_eq!(trigger, ReactionTrigger::Poke);
+        assert_eq!(
+            ctx,
+            ReactionContext {
+                posture: ReactionPosture::Standing,
+                facing: Facing::Left,
+                ground: false,
+                origin: ReactionOrigin::Developer,
+            }
+        );
+        assert!(cooling.is_empty());
+        assert_eq!(intent.planned.pose, Pose::Reaction(ReactionHandle(4)));
+        assert_eq!(intent.cooldowns[&ReactionRuleId(3)], t0 + COOLDOWN);
+        // Busy while active: no resolution. Stop is a no-op; other commands busy.
+        for (command, origin) in [
+            (Command::Pet, ActionOrigin::Popup),
+            (Command::Pet, ActionOrigin::Stroke),
+            (Command::Poke, ActionOrigin::Click),
+        ] {
+            assert_eq!(
+                intent
+                    .admit_at(command, origin, host, &mut resolve, t0)
+                    .unwrap(),
+                AdmitOutcome::Rejected(Rejection::Busy)
+            );
+        }
+        for command in [
+            Command::Walk(Point::new(30, 0)),
+            Command::Sit,
+            Command::Stand,
+            Command::Turn(Facing::Right),
+        ] {
+            assert_eq!(
+                intent.validate(command, ActionOrigin::Developer, host),
+                Err(Rejection::Busy)
+            );
+        }
+        let active = intent.active.as_ref().unwrap().id;
+        assert!(matches!(
+            intent
+                .admit_at(
+                    Command::Stop,
+                    ActionOrigin::Developer,
+                    host,
+                    &mut resolve,
+                    t0
+                )
+                .unwrap(),
+            AdmitOutcome::NoOp(_)
+        ));
+        assert_eq!(intent.active.as_ref().unwrap().id, active);
+        assert_eq!(script.calls(), 1);
+        // Cancellation never refunds the cooldown.
+        intent.interrupt("press").unwrap();
+        assert_eq!(intent.cooldowns[&ReactionRuleId(3)], t0 + COOLDOWN);
+        complete(&mut intent, PERIOD);
+        // OnCooldown and NoMatch reject without fallback or cooldown change.
+        let before = intent.planned;
+        let almost = t0 + COOLDOWN - Duration::from_nanos(1);
+        for expected in [Rejection::OnCooldown, Rejection::Unsupported] {
+            assert_eq!(
+                intent
+                    .admit_at(
+                        Command::Pet,
+                        ActionOrigin::Popup,
+                        host,
+                        &mut resolve,
+                        almost
+                    )
+                    .unwrap(),
+                AdmitOutcome::Rejected(expected)
+            );
+            assert_eq!(script.last().3, vec![3]);
+            assert_eq!(intent.planned, before);
+            assert!(intent.active.is_none());
+            assert_eq!(intent.cooldowns.len(), 1);
+        }
+        // Expiry is exact on the monotonic clock.
+        intent
+            .admit_at(
+                Command::Pet,
+                ActionOrigin::Popup,
+                host,
+                &mut resolve,
+                t0 + COOLDOWN,
+            )
+            .unwrap();
+        assert!(script.last().3.is_empty());
+        assert_eq!(intent.active.as_ref().unwrap().command, Command::Pet);
+        assert_eq!(intent.cooldowns[&ReactionRuleId(3)], t0 + COOLDOWN * 2);
+    }
+
+    #[test]
+    fn q1_f01_v3_pet_on_cooldown_or_unmatched_never_plays_the_legacy_pet() {
+        let host = host(Point::new(0, 0));
+        let now = Instant::now();
+        let mut intent = Intentional::new(100.0, PERIOD, REACT, 1);
+        let script = Script::new([
+            ReactionResolution::OnCooldown,
+            ReactionResolution::NoMatch,
+            ReactionResolution::OnCooldown,
+            ReactionResolution::NoMatch,
+        ]);
+        let mut resolve = script.resolver();
+        for (origin, expected) in [
+            (ActionOrigin::Stroke, Rejection::OnCooldown),
+            (ActionOrigin::Popup, Rejection::Unsupported),
+        ] {
+            assert_eq!(
+                intent
+                    .admit_at(Command::Pet, origin, host, &mut resolve, now)
+                    .unwrap(),
+                AdmitOutcome::Rejected(expected)
+            );
+            assert_eq!(intent.planned.pose, Pose::Idle);
+            assert!(intent.active.is_none() && intent.cooldowns.is_empty());
+        }
+        // A quiet IdleCue is a no-op on either outcome.
+        for _ in 0..2 {
+            assert!(matches!(
+                intent
+                    .admit_at(
+                        Command::IdleCue,
+                        ActionOrigin::Routine,
+                        host,
+                        &mut resolve,
+                        now
+                    )
+                    .unwrap(),
+                AdmitOutcome::NoOp(_)
+            ));
+            assert!(intent.active.is_none() && intent.routine_ready());
+        }
+    }
+
+    #[test]
+    fn q1_legacy_presenters_keep_c5_pet_and_never_resolve() {
+        let host = host(Point::new(0, 0));
+        let mut intent = Intentional::new(100.0, PERIOD, CAPS, 1);
+        let seed = intent.reaction_seed;
+        assert_eq!(
+            intent
+                .admit(Command::Poke, ActionOrigin::Click, host, &mut refuse)
+                .unwrap(),
+            AdmitOutcome::Rejected(Rejection::Unsupported)
+        );
+        assert!(matches!(
+            intent
+                .admit(Command::IdleCue, ActionOrigin::Routine, host, &mut refuse)
+                .unwrap(),
+            AdmitOutcome::NoOp(_)
+        ));
+        intent
+            .admit(Command::Pet, ActionOrigin::Popup, host, &mut refuse)
+            .unwrap();
+        assert_eq!(intent.planned.pose, Pose::Pet);
+        assert!(intent.manual_reaction_active());
+        complete(&mut intent, PERIOD);
+        sit(&mut intent, host);
+        assert_eq!(
+            intent
+                .admit(Command::Pet, ActionOrigin::Popup, host, &mut refuse)
+                .unwrap(),
+            AdmitOutcome::Rejected(Rejection::Unsupported)
+        );
+        assert_eq!(intent.reaction_seed, seed);
+        assert_eq!(
+            intent.menu_items(),
+            [None, Some(crate::interaction::MenuItem::Stand)]
+        );
+    }
+
+    #[test]
+    fn q1_f02_f10_resolver_errors_and_invalid_resolutions_fail_closed_without_mutation() {
+        let host = host(Point::new(0, 0));
+        let now = Instant::now();
+        let invalid = [
+            (Duration::ZERO, Duration::ZERO, Some(0)),
+            (
+                MAX_REACTION_DURATION + Duration::from_nanos(1),
+                Duration::ZERO,
+                Some(0),
+            ),
+            (
+                FINITE,
+                MAX_REACTION_COOLDOWN + Duration::from_millis(1),
+                Some(0),
+            ),
+            (FINITE, Duration::ZERO, Some(MAX_REACTION_RULES)),
+            // A presenter cannot select a rule the host is cooling down.
+            (FINITE, Duration::ZERO, Some(9)),
+        ];
+        let mut intent = Intentional::new(100.0, PERIOD, REACT, 3);
+        intent.cooldowns.insert(ReactionRuleId(9), now + COOLDOWN);
+        let before = (intent.planned, intent.cooldowns.clone());
+        let failing = Script {
+            answers: RefCell::new(VecDeque::from([Err("presenter failed")])),
+            calls: RefCell::new(Vec::new()),
+        };
+        assert!(intent
+            .admit_at(
+                Command::Poke,
+                ActionOrigin::Developer,
+                host,
+                &mut failing.resolver(),
+                now
+            )
+            .is_err());
+        for (duration, cooldown, rule) in invalid {
+            let script = Script::new([ReactionResolution::Resolved(ResolvedReaction {
+                handle: ReactionHandle(0),
+                rule_id: rule.map(ReactionRuleId),
+                duration,
+                cooldown,
+            })]);
+            assert!(intent
+                .admit_at(
+                    Command::Pet,
+                    ActionOrigin::Popup,
+                    host,
+                    &mut script.resolver(),
+                    now
+                )
+                .is_err());
+            assert_eq!((intent.planned, intent.cooldowns.clone()), before);
+            assert!(intent.active.is_none() && !intent.restoring);
+        }
+        // Exact bounds are admitted.
+        let script = Script::new([ReactionResolution::Resolved(ResolvedReaction {
+            handle: ReactionHandle(0),
+            rule_id: Some(ReactionRuleId(MAX_REACTION_RULES - 1)),
+            duration: MAX_REACTION_DURATION,
+            cooldown: MAX_REACTION_COOLDOWN,
+        })]);
+        assert!(matches!(
+            intent
+                .admit_at(
+                    Command::Pet,
+                    ActionOrigin::Popup,
+                    host,
+                    &mut script.resolver(),
+                    now
+                )
+                .unwrap(),
+            AdmitOutcome::Accepted(_)
+        ));
+        assert_eq!(
+            intent.cooldowns[&ReactionRuleId(MAX_REACTION_RULES - 1)],
+            now + MAX_REACTION_COOLDOWN
+        );
+    }
+
+    #[test]
+    fn q1_f10_seed_is_owner_supplied_deterministic_and_advanced_only_after_admissibility() {
+        let host = host(Point::new(0, 0));
+        let now = Instant::now();
+        let seeds = |busy_first: bool| {
+            let mut intent = Intentional::new(100.0, PERIOD, REACT, 42);
+            let script = Script::new([
+                ReactionResolution::NoMatch,
+                ReactionResolution::NoMatch,
+                ReactionResolution::NoMatch,
+            ]);
+            let mut resolve = script.resolver();
+            if busy_first {
+                let busy = Admission {
+                    ready: false,
+                    ..host
+                };
+                intent
+                    .admit_at(
+                        Command::Poke,
+                        ActionOrigin::Developer,
+                        busy,
+                        &mut resolve,
+                        now,
+                    )
+                    .unwrap();
+                let _ = intent.menu_items();
+            }
+            for _ in 0..3 {
+                intent
+                    .admit_at(
+                        Command::Poke,
+                        ActionOrigin::Developer,
+                        host,
+                        &mut resolve,
+                        now,
+                    )
+                    .unwrap();
+            }
+            let seeds: Vec<u64> = script.calls.borrow().iter().map(|call| call.2).collect();
+            seeds
+        };
+        let reference = seeds(false);
+        assert_eq!(reference, seeds(true));
+        assert_eq!(reference.len(), 3);
+        assert!(reference[0] != reference[1] && reference[1] != reference[2]);
+        let mut other = Intentional::new(100.0, PERIOD, REACT, 43);
+        assert_ne!(other.next_reaction_seed(), reference[0]);
+    }
+
+    #[test]
+    fn q1_f05_f09_manual_reaction_supersedes_idle_cue_and_a_stale_cue_frame_cannot_complete_it() {
+        let host = host(Point::new(0, 0));
+        let now = Instant::now();
+        let mut intent = Intentional::new(100.0, PERIOD, REACT, 5);
+        // Both reactions use the same handle and duration: only identity differs.
+        let script = Script::new([
+            reaction(1, Some(0), Duration::ZERO),
+            reaction(1, Some(1), Duration::ZERO),
+        ]);
+        let mut resolve = script.resolver();
+        let AdmitOutcome::Accepted(cue) = intent
+            .admit_at(
+                Command::IdleCue,
+                ActionOrigin::Routine,
+                host,
+                &mut resolve,
+                now,
+            )
+            .unwrap()
+        else {
+            panic!("routine IdleCue should start")
+        };
+        assert!(!intent.manual_reaction_active());
+        assert!(intent.press_interrupts());
+        returned(&mut intent, PERIOD);
+        let stale = intent.sample(PERIOD + FINITE, PERIOD).unwrap();
+        assert_eq!(
+            (stale.pose, stale.phase),
+            (Pose::Reaction(ReactionHandle(1)), FINITE)
+        );
+        // A second routine cue is busy; a manual stroke supersedes the cue.
+        assert_eq!(
+            intent.validate(Command::IdleCue, ActionOrigin::Routine, host),
+            Err(Rejection::Busy)
+        );
+        assert_eq!(
+            intent.validate(Command::Walk(Point::new(30, 0)), ActionOrigin::Popup, host),
+            Err(Rejection::Busy)
+        );
+        intent
+            .admit_at(Command::Pet, ActionOrigin::Stroke, host, &mut resolve, now)
+            .unwrap();
+        assert_eq!(script.last().1.origin, ReactionOrigin::Stroke);
+        assert!(intent.manual_reaction_active());
+        assert!(!intent.press_interrupts());
+        let routine = intent.take_routine_terminal().unwrap();
+        assert_eq!(
+            (routine.id, routine.command, routine.terminal),
+            (cue, Command::IdleCue, Terminal::Cancelled("superseded"))
+        );
+        let planned = intent.planned;
+        assert_ne!(planned.id, stale.id);
+        // The lagging superseded frame returns at the full duration.
+        intent.returned(stale, PERIOD + FINITE, now).unwrap();
+        assert_eq!(intent.planned, planned);
+        assert_eq!(intent.active.as_ref().unwrap().command, Command::Pet);
+        // Only the reaction's own final frame completes it.
+        let own = returned(&mut intent, PERIOD + FINITE * 2);
+        assert_eq!((own.id, own.phase), (planned.id, FINITE));
+        assert_eq!(intent.planned.pose, Pose::Idle);
+        assert!(intent.active.is_some());
+        assert_eq!(
+            returned(&mut intent, PERIOD * 2 + FINITE * 2).pose,
+            Pose::Idle
+        );
+        assert!(intent.active.is_none());
+        assert!(intent.pet_terminal().is_some());
+    }
+
+    #[test]
+    fn q1_f04_reconciled_eligibility_matrix() {
+        use ActionOrigin::*;
+        use Command::{IdleCue, Pet, Poke};
+        let host = host(Point::new(0, 0));
+        let now = Instant::now();
+        let ok = Ok(());
+        let busy = Err(Rejection::Busy);
+        let requests = [
+            (Pet, Stroke),
+            (Pet, Popup),
+            (Pet, Developer),
+            (Poke, Click),
+            (Poke, Developer),
+            (IdleCue, Routine),
+        ];
+        let check = |intent: &Intentional, label: &str, expected: [Result<(), Rejection>; 6]| {
+            for ((command, origin), expected) in requests.into_iter().zip(expected) {
+                assert_eq!(
+                    intent.validate(command, origin, host),
+                    expected,
+                    "{label}: {command:?} from {origin:?}"
+                );
+            }
+        };
+        let start = |reactions: &[ReactionResolution]| {
+            let mut intent = Intentional::new(100.0, PERIOD, REACT, 9);
+            let script = Script::new(reactions.iter().copied());
+            (intent.capabilities.reactions, script, {
+                intent.planned.facing = Facing::Left;
+                intent
+            })
+        };
+        let (_, _, settled) = start(&[]);
+        check(&settled, "standing", [ok; 6]);
+        assert!(settled
+            .validate(
+                Pet,
+                Stroke,
+                Admission {
+                    ready: false,
+                    ..host
+                }
+            )
+            .is_err());
+
+        // Routine-seated and manually seated: Pet/Poke eligible; the routine
+        // is unavailable while manually seated.
+        for routine in [true, false] {
+            let (_, _, mut seated) = start(&[]);
+            let origin = if routine { Routine } else { Developer };
+            seated
+                .admit(Command::Sit, origin, host, &mut refuse)
+                .unwrap();
+            complete(&mut seated, PERIOD);
+            seated.take_routine_terminal();
+            assert_eq!(seated.seated_by_routine, routine);
+            check(&seated, "seated", [ok; 6]);
+            assert_eq!(seated.routine_choices(), (false, routine));
+        }
+
+        // Routine walk: strokes wait for a step, other manual origins supersede.
+        let (_, _, mut walk) = start(&[]);
+        walk.admit(Command::Walk(Point::new(40, 0)), Routine, host, &mut refuse)
+            .unwrap();
+        check(&walk, "routine walk", [ok, ok, ok, ok, ok, busy]);
+        let (_, _, mut manual) = start(&[]);
+        manual
+            .admit(
+                Command::Walk(Point::new(40, 0)),
+                Developer,
+                host,
+                &mut refuse,
+            )
+            .unwrap();
+        check(&manual, "manual walk", [busy, ok, ok, ok, ok, busy]);
+        // A seated walk's standing prerequisite is busy for every reaction.
+        let (_, _, mut prerequisite) = start(&[]);
+        sit(&mut prerequisite, host);
+        prerequisite
+            .admit(
+                Command::Walk(Point::new(40, 0)),
+                Developer,
+                host,
+                &mut refuse,
+            )
+            .unwrap();
+        check(&prerequisite, "walk prerequisite", [busy; 6]);
+        // Transitions are discarded, never buffered.
+        let (_, _, mut transition) = start(&[]);
+        transition
+            .admit(Command::Sit, Popup, host, &mut refuse)
+            .unwrap();
+        check(&transition, "sit down", [busy; 6]);
+
+        // Restoring: only the popup restoration exception admits Pet.
+        let (_, script, mut restoring) = start(&[reaction(2, None, Duration::ZERO)]);
+        restoring
+            .admit_at(Poke, Developer, host, &mut script.resolver(), now)
+            .unwrap();
+        restoring.interrupt("layout").unwrap();
+        assert!(restoring.restoring);
+        check(&restoring, "restoring", [busy, ok, busy, busy, busy, busy]);
+
+        // Active manual reaction: everything busy (Stop stays a no-op).
+        let (_, script, mut manual_reaction) = start(&[reaction(2, None, Duration::ZERO)]);
+        manual_reaction
+            .admit_at(Pet, Popup, host, &mut script.resolver(), now)
+            .unwrap();
+        check(&manual_reaction, "manual reaction", [busy; 6]);
+        assert!(manual_reaction
+            .validate(Command::Stop, Developer, host)
+            .is_ok());
+
+        // Active IdleCue: manual Pet/Poke supersede; routine is busy.
+        let (_, script, mut cue) = start(&[reaction(2, None, Duration::ZERO)]);
+        cue.admit_at(IdleCue, Routine, host, &mut script.resolver(), now)
+            .unwrap();
+        check(&cue, "idle cue", [ok, ok, ok, ok, ok, busy]);
+    }
+
+    #[test]
+    fn q1_seated_reaction_returns_to_the_committed_seated_posture() {
+        let host = host(Point::new(0, 0));
+        let now = Instant::now();
+        let mut intent = Intentional::new(100.0, PERIOD, REACT, 2);
+        intent
+            .admit(Command::Sit, ActionOrigin::Routine, host, &mut refuse)
+            .unwrap();
+        let time = complete(&mut intent, PERIOD);
+        intent.take_routine_terminal();
+        assert!(intent.seated_by_routine);
+        let script = Script::new([reaction(6, Some(4), COOLDOWN)]);
+        intent
+            .admit_at(
+                Command::Poke,
+                ActionOrigin::Click,
+                host,
+                &mut script.resolver(),
+                now,
+            )
+            .unwrap();
+        let ctx = script.last().1;
+        assert_eq!(
+            (ctx.posture, ctx.origin),
+            (ReactionPosture::Sitting, ReactionOrigin::Click)
+        );
+        returned(&mut intent, time + PERIOD);
+        assert_eq!(returned(&mut intent, time + PERIOD + FINITE).phase, FINITE);
+        assert_eq!(intent.planned.pose, Pose::Sitting);
+        assert_eq!(
+            returned(&mut intent, time + PERIOD * 2 + FINITE).pose,
+            Pose::Sitting
+        );
+        assert!(intent.active.is_none());
+        assert_eq!(intent.posture, Posture::Sitting);
+        assert!(intent.seated_by_routine);
+    }
+
+    #[test]
+    fn q1_n02_popup_pet_uses_structural_capabilities_without_resolution() {
+        use crate::interaction::MenuItem;
+        let host = host(Point::new(0, 0));
+        let caps = |standing_pet, seated_pet| Capabilities {
+            standing_pet,
+            seated_pet,
+            ..REACT
+        };
+        for (standing_pet, seated_pet) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let mut intent = Intentional::new(100.0, PERIOD, caps(standing_pet, seated_pet), 8);
+            let seed = intent.reaction_seed;
+            assert_eq!(
+                intent.menu_items(),
+                [standing_pet.then_some(MenuItem::Pet), Some(MenuItem::Sit)]
+            );
+            sit(&mut intent, host);
+            assert_eq!(
+                intent.menu_items(),
+                [seated_pet.then_some(MenuItem::Pet), Some(MenuItem::Stand)]
+            );
+            assert_eq!(intent.reaction_seed, seed);
+        }
+        // Legacy menus are unchanged: standing Pet only, bound to `pet`.
+        assert_eq!(
+            Intentional::new(100.0, PERIOD, CAPS, 0).menu_items(),
+            [Some(MenuItem::Pet), Some(MenuItem::Sit)]
+        );
+        let unbound = Capabilities { pet: None, ..REACT };
+        assert_eq!(
+            Intentional::new(100.0, PERIOD, unbound, 0).menu_items()[0],
+            None
+        );
+        // Reaction capabilities without resolution are inconsistent.
+        assert!(Capabilities {
+            reactions: false,
+            ..REACT
+        }
+        .validate()
+        .is_err());
+        REACT.validate().unwrap();
+    }
+
     #[test]
     fn pack_speed_capabilities_and_parser_reject_inconsistent_input() {
         CAPS.validate().unwrap();
@@ -1287,7 +2366,7 @@ mod tests {
             Some(Command::Walk(Point::new(-20, 0)))
         );
         let origin = Point::new(10, 10);
-        let intent = Intentional::new(100.0, PERIOD, CAPS);
+        let intent = Intentional::new(100.0, PERIOD, CAPS, 0);
         let exact = Admission {
             bounds: ValidOriginBounds::new(10, 10, 10, 10),
             ..host(origin)

@@ -1114,6 +1114,7 @@ struct ProbeRuntime {
     intent: Option<intentional::Intentional>,
     pet_stroke: Option<pet_gesture::PetStroke>,
     pending_pet: Option<(u64, u64)>, // Active routine Walk ID and its outstanding step number.
+    left_click: Option<runtime_input::LeftClick>,
     routine: Option<autonomy::QuietRoutine>,
     intent_options: direct::IntentOptions,
     movement_period: Duration,
@@ -1283,6 +1284,7 @@ impl ProbeRuntime {
             intent: None,
             pet_stroke: None,
             pending_pet: None,
+            left_click: None,
             routine: None,
             intent_options: direct::IntentOptions::default(),
             movement_period: movement::MovementSettings::default().period(),
@@ -7337,6 +7339,9 @@ fn run_probe(
                                     bounds,
                                     owner.active().is_some() || owner.is_starting(),
                                     item,
+                                    direct.as_ref().map(|(_, presenter)| {
+                                        &**presenter as &dyn direct::Presenter
+                                    }),
                                 )?;
                             }
                         }
@@ -7471,6 +7476,9 @@ fn run_probe(
                         &ev,
                         root,
                         Instant::now(),
+                        direct
+                            .as_ref()
+                            .map(|(_, presenter)| &**presenter as &dyn direct::Presenter),
                     )?;
                     if !runtime.accepts_input() {
                         continue;
@@ -7570,7 +7578,16 @@ fn run_probe(
                         HostAction::ReleaseGrabAndToggleColor { time } => {
                             runtime.pointer.release_if_held(conn, time)?;
                             runtime.safety.clear();
-                            if let Some(presentation) = presentation.as_deref_mut() {
+                            if let Some((_, presenter)) = direct.as_ref() {
+                                // Direct semantic path: classified tap -> Poke, never color.
+                                runtime.release_click(
+                                    window,
+                                    bounds,
+                                    owner.active().is_some() || owner.is_starting(),
+                                    ev.time,
+                                    Some(&**presenter as &dyn direct::Presenter),
+                                )?;
+                            } else if let Some(presentation) = presentation.as_deref_mut() {
                                 if let Some(palette) = presentation.click_palette() {
                                     runtime.present_frame(
                                         conn,
@@ -7812,7 +7829,13 @@ fn run_probe(
             }
             if runtime.display.absent() || runtime.display.reconciling() {
                 if !owner.is_starting() {
-                    runtime.developer_turn(window, bounds, true, Some(owner))?;
+                    runtime.developer_turn(
+                        window,
+                        bounds,
+                        true,
+                        Some(owner),
+                        Some(&**presenter as &dyn direct::Presenter),
+                    )?;
                 }
                 if !runtime.display.absent() && display_can_service {
                     runtime.display.budget.run(Instant::now(), true);
@@ -7842,7 +7865,13 @@ fn run_probe(
                 }
             } else if runtime.direct.as_ref().unwrap().retiring() {
                 if !owner.is_starting() {
-                    runtime.developer_turn(window, bounds, owner_busy, Some(owner))?;
+                    runtime.developer_turn(
+                        window,
+                        bounds,
+                        owner_busy,
+                        Some(owner),
+                        Some(&**presenter as &dyn direct::Presenter),
+                    )?;
                     if !owner_busy && owner.active().is_some() {
                         continue;
                     }
@@ -7946,7 +7975,13 @@ fn run_probe(
                         .and_then(movement::GroundMovement::deadline);
                 }
                 if !owner.is_starting() {
-                    runtime.developer_turn(window, bounds, owner_busy, Some(owner))?;
+                    runtime.developer_turn(
+                        window,
+                        bounds,
+                        owner_busy,
+                        Some(owner),
+                        Some(&**presenter as &dyn direct::Presenter),
+                    )?;
                     if !owner_busy && owner.active().is_some() {
                         continue;
                     }
@@ -7967,7 +8002,13 @@ fn run_probe(
                     {
                         continue;
                     }
-                    if runtime.service_pending_pet(window, bounds, owner.active().is_some(), now)? {
+                    if runtime.service_pending_pet(
+                        window,
+                        bounds,
+                        owner.active().is_some(),
+                        now,
+                        Some(&**presenter as &dyn direct::Presenter),
+                    )? {
                         continue;
                     }
                     let (accepted, deadline) = runtime.routine_turn(
@@ -7976,6 +8017,7 @@ fn run_probe(
                         current_desktop,
                         owner.active().is_some(),
                         now,
+                        Some(&**presenter as &dyn direct::Presenter),
                     )?;
                     if accepted {
                         continue;

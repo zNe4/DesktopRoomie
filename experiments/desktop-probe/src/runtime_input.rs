@@ -22,6 +22,24 @@ enum NewBodyPress {
     Right,
 }
 
+/// Longest stationary left press (X server milliseconds) classified as a tap.
+pub(super) const MAX_POKE_HOLD_MS: u32 = 300;
+
+/// The acquired left gesture's press facts, retained through its release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LeftClick {
+    pub(super) press_time: u32,
+    /// The press interrupted a walk or routine action and consumes the click.
+    pub(super) interrupted_action: bool,
+}
+
+/// A stationary release pokes iff its press interrupted nothing and the
+/// non-backwards X timestamp delta (wraparound-safe) is at most 300 ms.
+pub(super) fn stationary_poke(click: LeftClick, release_time: u32) -> bool {
+    let delta = release_time.wrapping_sub(click.press_time);
+    !click.interrupted_action && delta < (1 << 31) && delta <= MAX_POKE_HOLD_MS
+}
+
 impl ProbeRuntime {
     fn new_body_press(
         &self,
@@ -75,11 +93,13 @@ impl ProbeRuntime {
         };
         self.invalidate_routine();
         self.reset_pet_stroke();
-        if self
+        // Captured once, immediately before interruption clears the action.
+        let interrupted_action = self
             .intent
             .as_ref()
-            .is_some_and(intentional::Intentional::press_interrupts)
-        {
+            .is_some_and(intentional::Intentional::press_interrupts);
+        self.left_click = None;
+        if interrupted_action {
             self.interrupt_intent("body press")?;
         }
         self.interrupt_ground(window);
@@ -99,6 +119,10 @@ impl ProbeRuntime {
                         .acquire_with(CaptureOwner::BodyLeft, || grab(window, time))?;
                     if status == GrabStatus::SUCCESS {
                         self.interaction.on_grab_acquired();
+                        self.left_click = Some(LeftClick {
+                            press_time: event.time,
+                            interrupted_action,
+                        });
                         self.safety.acquired(now());
                         self.final_target = None;
                         println!("[INPUT] Left gesture captured");
@@ -132,6 +156,7 @@ impl ProbeRuntime {
         bounds: geometry::ValidOriginBounds,
         owner_busy: bool,
         item: interaction::MenuItem,
+        presenter: Option<&dyn direct::Presenter>,
     ) -> Result<Option<AdmitOutcome>, HostError> {
         let command = match item {
             interaction::MenuItem::Pet => Command::Pet,
@@ -140,9 +165,43 @@ impl ProbeRuntime {
             _ => return Err("Invalid semantic menu item".into()),
         };
         let host = self.settled_semantic_admission(window, bounds, owner_busy);
+        let mut resolve = direct::reaction_resolver(presenter);
         self.intent
             .as_mut()
-            .map(|intent| intent.admit(command, ActionOrigin::Popup, host))
+            .map(|intent| intent.admit(command, ActionOrigin::Popup, host, &mut resolve))
+            .transpose()
+    }
+
+    /// Stationary left release on the direct semantic path: never toggles
+    /// color; a classified tap is admitted as `Poke` through settled admission.
+    pub(super) fn release_click(
+        &mut self,
+        window: &ManagedProbeWindow,
+        bounds: geometry::ValidOriginBounds,
+        owner_busy: bool,
+        release_time: u32,
+        presenter: Option<&dyn direct::Presenter>,
+    ) -> Result<Option<AdmitOutcome>, HostError> {
+        let Some(click) = self.left_click.take() else {
+            return Ok(None);
+        };
+        if self.intent.is_none() {
+            return Ok(None);
+        }
+        if !stationary_poke(click, release_time) {
+            let reason = if click.interrupted_action {
+                "press interrupted an action"
+            } else {
+                "not a tap"
+            };
+            intentional::reject("click", reason);
+            return Ok(None);
+        }
+        let host = self.settled_semantic_admission(window, bounds, owner_busy);
+        let mut resolve = direct::reaction_resolver(presenter);
+        self.intent
+            .as_mut()
+            .map(|intent| intent.admit(Command::Poke, ActionOrigin::Click, host, &mut resolve))
             .transpose()
     }
 
@@ -161,7 +220,7 @@ impl ProbeRuntime {
             && self
                 .intent
                 .as_ref()
-                .is_some_and(|intent| !intent.pet_active())
+                .is_some_and(|intent| !intent.manual_reaction_active())
     }
 
     pub(super) fn stroke_crossing(&mut self, ev: &EnterNotifyEvent, root: u32, entered: bool) {
@@ -191,6 +250,7 @@ impl ProbeRuntime {
         }
     }
 
+    #[allow(clippy::too_many_arguments)] // The presenter resolves an admitted stroke.
     pub(super) fn stroke_motion(
         &mut self,
         window: &ManagedProbeWindow,
@@ -199,6 +259,7 @@ impl ProbeRuntime {
         event: &MotionNotifyEvent,
         root: u32,
         now: Instant,
+        presenter: Option<&dyn direct::Presenter>,
     ) -> Result<(), HostError> {
         if self.pet_stroke.is_none() {
             return Ok(());
@@ -242,7 +303,7 @@ impl ProbeRuntime {
                 return Ok(());
             }
         }
-        self.admit_stroke(window, bounds, owner_busy, now)?;
+        self.admit_stroke(window, bounds, owner_busy, now, presenter)?;
         Ok(())
     }
 
@@ -252,12 +313,15 @@ impl ProbeRuntime {
         bounds: geometry::ValidOriginBounds,
         owner_busy: bool,
         now: Instant,
+        presenter: Option<&dyn direct::Presenter>,
     ) -> Result<bool, HostError> {
         let host = self.settled_semantic_admission(window, bounds, owner_busy);
+        let mut resolve = direct::reaction_resolver(presenter);
         let outcome = self.intent.as_mut().expect("stroke enabled").admit(
             Command::Pet,
             ActionOrigin::Stroke,
             host,
+            &mut resolve,
         )?;
         if matches!(outcome, AdmitOutcome::Accepted(_)) {
             self.reset_pet_stroke();
@@ -278,6 +342,7 @@ impl ProbeRuntime {
         bounds: geometry::ValidOriginBounds,
         owner_busy: bool,
         now: Instant,
+        presenter: Option<&dyn direct::Presenter>,
     ) -> Result<bool, HostError> {
         let Some(step) = self.pending_pet else {
             return Ok(false);
@@ -306,7 +371,7 @@ impl ProbeRuntime {
                 ))
             });
         if same_walk && inside && self.stroke_input_ready() {
-            self.admit_stroke(window, bounds, owner_busy, now)
+            self.admit_stroke(window, bounds, owner_busy, now, presenter)
         } else {
             self.pet_stroke
                 .as_mut()

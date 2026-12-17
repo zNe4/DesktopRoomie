@@ -58,9 +58,43 @@ pub trait Presenter {
     fn poll_alpha(&mut self) -> Result<Option<AlphaSample>, HostError>;
     fn present(&mut self, step: Option<RenderStep>) -> Result<Present, HostError>;
     fn shutdown(&mut self) -> Result<(), HostError>;
+    /// Pure data-driven reaction resolution (package v3). The host calls it at
+    /// most once per admission, after admissibility, and owns every cooldown.
+    fn resolve_reaction(
+        &self,
+        _trigger: ReactionTrigger,
+        _ctx: ReactionContext,
+        _seed: u64,
+        _is_on_cooldown: &dyn Fn(ReactionRuleId) -> bool,
+    ) -> Result<ReactionResolution, HostError> {
+        Ok(ReactionResolution::NoMatch)
+    }
 }
 
-pub use crate::intentional::{Capabilities, Facing, Pose, PostureDurations, Selection, View};
+pub use crate::intentional::{
+    Capabilities, Facing, Pose, PostureDurations, ReactionContext, ReactionHandle, ReactionOrigin,
+    ReactionPosture, ReactionResolution, ReactionRuleId, ReactionTrigger, ResolvedReaction,
+    Selection, View,
+};
+
+/// The owner's resolver for one admission: the presenter, when present, is
+/// isolated by `call`, so an error or panic becomes a host error.
+pub(crate) fn reaction_resolver<'a>(
+    presenter: Option<&'a dyn Presenter>,
+) -> impl FnMut(
+    ReactionTrigger,
+    ReactionContext,
+    u64,
+    &dyn Fn(ReactionRuleId) -> bool,
+) -> Result<ReactionResolution, HostError>
+       + 'a {
+    move |trigger, ctx, seed, is_on_cooldown| match presenter {
+        Some(presenter) => call("reaction", || {
+            presenter.resolve_reaction(trigger, ctx, seed, is_on_cooldown)
+        }),
+        None => Ok(ReactionResolution::NoMatch),
+    }
+}
 pub use crate::movement::{MovementMode, MovementSettings, MovementSettingsError};
 
 /// Run the existing desktop owner with a direct presenter and one

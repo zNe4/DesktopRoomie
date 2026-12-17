@@ -106,10 +106,16 @@ impl ProbeRuntime {
                     self.intent_options.speed_multiplier,
                     self.movement_period,
                 )?;
+                // Owner-supplied reaction seed, mirroring the routine seed.
+                let reaction_seed = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(u64::from(target.window), |t| t.as_nanos() as u64)
+                    .rotate_left(17);
                 self.intent = Some(crate::intentional::Intentional::new(
                     speed,
                     self.movement_period,
                     capabilities,
+                    reaction_seed,
                 ));
             }
             state.prepared(capture, Instant::now());

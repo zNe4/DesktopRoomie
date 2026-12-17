@@ -887,7 +887,13 @@ fn enable_intent(runtime: &mut ProbeRuntime) {
             walk_edges_per_second: 0.5,
             posture: None,
             pet: None,
+            reactions: false,
+            idle_cue_standing: false,
+            idle_cue_sitting: false,
+            seated_pet: false,
+            standing_pet: false,
         },
+        0,
     ));
 }
 
@@ -1078,6 +1084,7 @@ fn only_deliberate_drag_can_rearm_refused_ground_after_directed_confirmation() {
             intentional::Command::Walk(target),
             intentional::ActionOrigin::Developer,
             host,
+            &mut crate::intentional::no_reactions,
         )
         .unwrap();
     return_selection(&mut runtime, PERIOD, now);
@@ -1156,6 +1163,7 @@ fn unexpected_live_origin_between_directed_requests_retires_the_old_path() {
             intentional::Command::Walk(target),
             intentional::ActionOrigin::Developer,
             host,
+            &mut crate::intentional::no_reactions,
         )
         .unwrap();
     return_selection(&mut runtime, PERIOD, now);
@@ -1227,7 +1235,13 @@ fn semantic_redundant_layout_retention_requires_a_walk_and_settled_obligations()
                 walk_edges_per_second: 0.5,
                 posture: None,
                 pet: Some(PERIOD),
+                reactions: false,
+                idle_cue_standing: false,
+                idle_cue_sitting: false,
+                seated_pet: false,
+                standing_pet: false,
             },
+            0,
         ));
     };
     enable(&mut runtime);
@@ -1241,6 +1255,7 @@ fn semantic_redundant_layout_retention_requires_a_walk_and_settled_obligations()
             intentional::Command::Pet,
             intentional::ActionOrigin::Developer,
             host,
+            &mut crate::intentional::no_reactions,
         )
         .unwrap();
     assert_eq!(
@@ -1257,7 +1272,12 @@ fn semantic_redundant_layout_retention_requires_a_walk_and_settled_obligations()
         .intent
         .as_mut()
         .unwrap()
-        .admit(walk, intentional::ActionOrigin::Developer, host)
+        .admit(
+            walk,
+            intentional::ActionOrigin::Developer,
+            host,
+            &mut crate::intentional::no_reactions,
+        )
         .unwrap();
     assert_eq!(
         return_selection(&mut runtime, PERIOD, now),
@@ -1353,7 +1373,13 @@ fn daily_pause_retires_late_step_preserves_drag_allows_pet_and_resumes_fresh() {
             walk_edges_per_second: 0.5,
             posture: None,
             pet: Some(PERIOD),
+            reactions: false,
+            idle_cue_standing: false,
+            idle_cue_sitting: false,
+            seated_pet: false,
+            standing_pet: false,
         },
+        0,
     );
     assert!(intent
         .validate(
@@ -1425,7 +1451,7 @@ fn daily_developer_forced_busy_character_and_paused_walk() {
     )
     .unwrap();
     assert!(r
-        .developer_turn(&w, BOUNDS, false, Some(&mut owner))
+        .developer_turn(&w, BOUNDS, false, Some(&mut owner), None)
         .unwrap());
     assert!(owner.active().is_none());
     r.preferences.as_mut().unwrap().character();
@@ -1435,18 +1461,18 @@ fn daily_developer_forced_busy_character_and_paused_walk() {
         workspace: Some(2),
     });
     assert!(r
-        .developer_turn(&w, BOUNDS, false, Some(&mut owner))
+        .developer_turn(&w, BOUNDS, false, Some(&mut owner), None)
         .unwrap());
     assert!(owner.active().is_none());
     r.startup = None;
     assert!(r
-        .developer_turn(&w, BOUNDS, false, Some(&mut owner))
+        .developer_turn(&w, BOUNDS, false, Some(&mut owner), None)
         .unwrap());
     let original = *owner.active().unwrap();
     assert_eq!(original.origin, control::Origin::Character);
     assert_eq!(original.command, control::Command::LayerNormal);
     assert!(r
-        .developer_turn(&w, BOUNDS, true, Some(&mut owner))
+        .developer_turn(&w, BOUNDS, true, Some(&mut owner), None)
         .unwrap());
     assert!(r
         .daily_menu(&mut owner, &mut w, MenuOutcome::SetLayer(Layer::Below))
@@ -1457,7 +1483,7 @@ fn daily_developer_forced_busy_character_and_paused_walk() {
     let origin = w.confirmed_origin();
     writeln!(writer, "walk {} {}", origin.x + 10, origin.y).unwrap();
     assert!(r
-        .developer_turn(&w, BOUNDS, false, Some(&mut owner))
+        .developer_turn(&w, BOUNDS, false, Some(&mut owner), None)
         .unwrap());
     assert_eq!(return_selection(&mut r, PERIOD, t), direct::Pose::Walk);
     assert!(r

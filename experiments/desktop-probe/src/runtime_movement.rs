@@ -525,6 +525,7 @@ impl ProbeRuntime {
         desktop: u32,
         owner_busy: bool,
         now: Instant,
+        presenter: Option<&dyn direct::Presenter>,
     ) -> Result<(bool, Option<Instant>), HostError> {
         let host = self.settled_semantic_admission(window, bounds, owner_busy);
         let placement_ready = host.ready && self.interaction.is_idle();
@@ -542,6 +543,7 @@ impl ProbeRuntime {
             routine.settled(desktop, host.origin);
         }
         let (standing, can_change_posture) = intent.routine_choices();
+        let (idle_cue_standing, idle_cue_sitting) = intent.routine_cues();
         let facts = (placement_ready && !host.paused && ground_settled && intent.routine_ready())
             .then(|| autonomy::RoutineFacts {
                 origin: host.origin,
@@ -551,6 +553,8 @@ impl ProbeRuntime {
                 standing,
                 can_change_posture,
                 speed: intent.walk_speed(),
+                idle_cue_standing,
+                idle_cue_sitting,
             });
         let deadline = routine.deadline(facts.as_ref(), now);
         if let Some(facts) = facts
@@ -558,10 +562,11 @@ impl ProbeRuntime {
             .filter(|_| deadline.is_some_and(|at| now >= at))
         {
             if let Some(command) = routine.decide(facts, now) {
+                let mut resolve = direct::reaction_resolver(presenter);
                 if let AdmitOutcome::Accepted(id) =
-                    intent.admit(command, ActionOrigin::Routine, host)?
+                    intent.admit(command, ActionOrigin::Routine, host, &mut resolve)?
                 {
-                    routine.accepted(id);
+                    routine.accepted(id, command);
                     return Ok((true, None));
                 }
             }
@@ -596,7 +601,7 @@ impl ProbeRuntime {
         bounds: ValidOriginBounds,
         owner_busy: bool,
     ) -> Result<bool, HostError> {
-        self.developer_turn(window, bounds, owner_busy, None)
+        self.developer_turn(window, bounds, owner_busy, None, None)
     }
     pub(super) fn developer_turn(
         &mut self,
@@ -604,12 +609,15 @@ impl ProbeRuntime {
         bounds: ValidOriginBounds,
         owner_busy: bool,
         owner: Option<&mut ControlWindow>,
+        presenter: Option<&dyn direct::Presenter>,
     ) -> Result<bool, HostError> {
         let host = self.semantic_admission(window, bounds, owner_busy);
         let directed_pending = self.movement_owner == MovementOwner::Directed;
         let (Some(intent), Some(input)) = (&mut self.intent, &mut self.developer_input) else {
             return Ok(false);
         };
+        // Deferred and immediate stdin commands resolve only at their final admit.
+        let mut resolve = direct::reaction_resolver(presenter);
         if !input.valid() {
             intent.reject_deferred("controller invalidated");
             return Ok(false);
@@ -617,7 +625,7 @@ impl ProbeRuntime {
         if intent.has_deferred() {
             if !directed_pending {
                 if let Some(command) = intent.take_deferred() {
-                    intent.admit(command, ActionOrigin::Developer, host)?;
+                    intent.admit(command, ActionOrigin::Developer, host, &mut resolve)?;
                 }
                 return Ok(true);
             }
@@ -648,7 +656,7 @@ impl ProbeRuntime {
                     }
                 }
                 Some(command) => {
-                    intent.admit(command, ActionOrigin::Developer, host)?;
+                    intent.admit(command, ActionOrigin::Developer, host, &mut resolve)?;
                 }
                 None => intentional::reject("stdin", "invalid command"),
             },
