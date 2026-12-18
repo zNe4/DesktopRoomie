@@ -892,6 +892,7 @@ fn enable_intent(runtime: &mut ProbeRuntime) {
             idle_cue_sitting: false,
             seated_pet: false,
             standing_pet: false,
+            transitions: false,
         },
         0,
     ));
@@ -1240,6 +1241,7 @@ fn semantic_redundant_layout_retention_requires_a_walk_and_settled_obligations()
                 idle_cue_sitting: false,
                 seated_pet: false,
                 standing_pet: false,
+                transitions: false,
             },
             0,
         ));
@@ -1378,6 +1380,7 @@ fn daily_pause_retires_late_step_preserves_drag_allows_pet_and_resumes_fresh() {
             idle_cue_sitting: false,
             seated_pet: false,
             standing_pet: false,
+            transitions: false,
         },
         0,
     );

@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::developer_input::diagnostic;
 use crate::geometry::{Point, ValidOriginBounds};
+use crate::transition::{Committed, PoseLeaf, Transition, TransitionExpr};
 use crate::HostError;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -122,6 +123,8 @@ pub struct Selection {
     pub facing: Facing,
     pub view: View,
     pub phase: Duration,
+    /// Present only while a transition toward `pose` is in progress.
+    pub transition: Option<TransitionExpr>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -140,6 +143,8 @@ pub struct Capabilities {
     /// Standing popup `Pet` is structurally available: zero `pet` rules (the
     /// bound pet performance), or a `pet` rule admitting standing popup context.
     pub standing_pet: bool,
+    /// The presenter evaluates `Selection::transition`.
+    pub transitions: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -441,9 +446,19 @@ pub(crate) struct Intentional {
     action_id: u64,
     active: Option<Active>,
     planned: Selection,
+    planned_finite: Option<Duration>,
     submitted: Selection,
+    /// Facts of `submitted`; absent until the first positive frame returns.
+    committed: Option<Committed>,
     started_at: Option<Duration>,
     restoring: bool,
+    /// Configured transition length; zero keeps every selection a hard cut.
+    transition_duration: Duration,
+    /// Blend into `planned`, derived only from `submitted`.
+    transition: Option<Transition>,
+    /// A physical reset awaits its first committed frame. Until then no
+    /// selection may blend out of the pose before the reset.
+    pending_hard_cut: bool,
     // Present only while the sole ordinary directed request awaits settlement.
     deferred: Option<(u64, Command)>,
     /// Owner-supplied SplitMix64 state, advanced only after admissibility.
@@ -470,13 +485,26 @@ impl Intentional {
             action_id: 0,
             active: None,
             planned: Selection::default(),
+            planned_finite: None,
             submitted: Selection::default(),
+            committed: None,
             started_at: Some(Duration::ZERO),
             restoring: false,
+            transition_duration: Duration::ZERO,
+            transition: None,
+            pending_hard_cut: false,
             deferred: None,
             reaction_seed,
             cooldowns: BTreeMap::new(),
         }
+    }
+
+    /// Opt in to transitions where the presenter supports them.
+    pub(crate) fn with_transitions(mut self, duration: Duration) -> Self {
+        if self.capabilities.transitions {
+            self.transition_duration = duration;
+        }
+        self
     }
 
     fn next_reaction_seed(&mut self) -> u64 {
@@ -494,6 +522,7 @@ impl Intentional {
         facing: Facing,
         view: View,
         phase: Duration,
+        finite: Option<Duration>,
     ) -> Result<(), HostError> {
         self.planned = Selection {
             id: self
@@ -505,13 +534,31 @@ impl Intentional {
             facing,
             view,
             phase,
+            transition: None,
         };
+        self.planned_finite = finite;
         self.started_at = None;
+        self.transition = self
+            .committed
+            .filter(|_| {
+                !self.transition_duration.is_zero()
+                    && !self.pending_hard_cut
+                    && (self.submitted.view, self.submitted.facing) == (view, facing)
+            })
+            .map(|committed| {
+                Transition::from_committed(
+                    self.submitted,
+                    committed,
+                    self.transition_duration,
+                    finite,
+                )
+            });
         Ok(())
     }
 
     fn front(&mut self, pose: Pose, facing: Facing) -> Result<(), HostError> {
-        self.select(pose, facing, View::Front, Duration::ZERO)
+        let finite = self.finite_duration(pose);
+        self.select(pose, facing, View::Front, Duration::ZERO, finite)
     }
 
     fn current_action(&self) -> Option<&Action> {
@@ -826,7 +873,13 @@ impl Intentional {
         };
         let id = self.next_action_id()?;
         if !unchanged_walk {
-            self.select(pose, facing, view, phase)?;
+            // The admitted action is not active yet, so a reaction's duration
+            // comes from its own resolution.
+            let finite = match reaction {
+                Some(resolved) => Some(resolved.duration),
+                None => self.finite_duration(pose),
+            };
+            self.select(pose, facing, view, phase, finite)?;
         }
         self.finish(Terminal::Cancelled("superseded"), now);
         self.restoring = false;
@@ -985,6 +1038,10 @@ impl Intentional {
     pub(crate) fn reset_standing(&mut self, reason: &'static str) -> Result<(), HostError> {
         self.reject_deferred(reason);
         self.finish(Terminal::Cancelled(reason), Instant::now());
+        // Set before and apart from selection: an already pending restoration
+        // is reused without selecting again, and must lose its blend too.
+        self.pending_hard_cut = true;
+        self.transition = None;
         self.restore(Posture::Standing)
     }
 
@@ -1033,17 +1090,26 @@ impl Intentional {
             return Ok(self.submitted);
         }
         let mut sample = self.planned;
-        if let Some(started) = self.started_at {
-            let elapsed = pose_time
+        let elapsed = match self.started_at {
+            Some(started) => pose_time
                 .checked_sub(started)
-                .ok_or("Direct selection clock reversed")?;
-            sample.phase = sample
-                .phase
-                .checked_add(elapsed)
-                .ok_or("Direct selection phase exhausted")?;
-        }
+                .ok_or("Direct selection clock reversed")?,
+            // Refused and late frames before the first commit charge nothing.
+            None => Duration::ZERO,
+        };
+        sample.phase = sample
+            .phase
+            .checked_add(elapsed)
+            .ok_or("Direct selection phase exhausted")?;
         if let Some(end) = self.finite_duration(sample.pose) {
             sample.phase = sample.phase.min(end);
+        }
+        if let Some(transition) = &self.transition {
+            let incoming = PoseLeaf {
+                pose: sample.pose,
+                phase: sample.phase,
+            };
+            sample.transition = transition.expression(incoming, elapsed, pose_time)?;
         }
         Ok(sample)
     }
@@ -1054,9 +1120,24 @@ impl Intentional {
         pose_time: Duration,
         now: Instant,
     ) -> Result<(), HostError> {
+        let planned = selection.id == self.planned.id;
+        self.committed = Some(Committed {
+            pose_time,
+            finite: if planned {
+                self.planned_finite
+            } else {
+                self.finite_duration(selection.pose)
+            },
+        });
         self.submitted = selection;
         if self.started_at.is_none() {
             self.started_at = Some(pose_time);
+        }
+        if planned {
+            self.pending_hard_cut = false;
+            if selection.transition.is_none() {
+                self.transition = None;
+            }
         }
         match selection.pose {
             Pose::Walk => {
@@ -1107,7 +1188,7 @@ impl Intentional {
                     .filter(|walk| !walk.arrived)
                     .map(|walk| (walk.facing, walk.view))
                 {
-                    self.select(Pose::Walk, facing, view, Duration::ZERO)?;
+                    self.select(Pose::Walk, facing, view, Duration::ZERO, None)?;
                 } else {
                     self.finish(Terminal::Completed, now);
                 }
@@ -1158,6 +1239,10 @@ pub(crate) fn reject(source: &str, reason: impl std::fmt::Debug) {
 }
 
 #[cfg(test)]
+#[path = "probe_tests/transition_tests.rs"]
+mod transition_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1175,6 +1260,7 @@ mod tests {
         idle_cue_sitting: false,
         seated_pet: false,
         standing_pet: false,
+        transitions: false,
     };
 
     fn host(origin: Point) -> Admission {

@@ -1263,6 +1263,7 @@ mod intentional;
 mod pet_gesture;
 mod runtime_input;
 mod runtime_presentation;
+mod transition;
 
 impl ProbeRuntime {
     #[cfg(test)]

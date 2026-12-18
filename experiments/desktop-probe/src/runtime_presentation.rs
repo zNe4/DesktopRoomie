@@ -111,12 +111,15 @@ impl ProbeRuntime {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(u64::from(target.window), |t| t.as_nanos() as u64)
                     .rotate_left(17);
-                self.intent = Some(crate::intentional::Intentional::new(
-                    speed,
-                    self.movement_period,
-                    capabilities,
-                    reaction_seed,
-                ));
+                self.intent = Some(
+                    crate::intentional::Intentional::new(
+                        speed,
+                        self.movement_period,
+                        capabilities,
+                        reaction_seed,
+                    )
+                    .with_transitions(self.intent_options.transition_duration),
+                );
             }
             state.prepared(capture, Instant::now());
             force = true;

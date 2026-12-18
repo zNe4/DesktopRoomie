@@ -22,6 +22,7 @@ fn semantic(now: Instant) -> (ProbeRuntime, ManagedProbeWindow) {
             idle_cue_sitting: false,
             seated_pet: false,
             standing_pet: false,
+            transitions: false,
         },
         0,
     ));
@@ -1052,6 +1053,7 @@ fn reactive(now: Instant) -> (ProbeRuntime, ManagedProbeWindow) {
         idle_cue_sitting: true,
         seated_pet: true,
         standing_pet: true,
+        transitions: false,
     };
     runtime.intent = Some(intentional::Intentional::new(100.0, PERIOD, caps, 0));
     (runtime, window)

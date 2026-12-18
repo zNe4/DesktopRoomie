@@ -1,0 +1,184 @@
+//! Bounded pose transitions between consecutive single-pose selections.
+//!
+//! The host owns every transition fact: sources, timing, interruption and the
+//! depth bound. A presenter receives a plain `Copy` expression of leaf poses
+//! and blend stages and evaluates it without any clock or history of its own.
+use std::time::Duration;
+
+use crate::intentional::{Pose, Selection};
+use crate::HostError;
+
+/// Fail-closed upper bound for the configured startup transition duration.
+pub const MAX_TRANSITION_DURATION: Duration = Duration::from_millis(500);
+/// Maximum leaf poses in one transition expression.
+pub const MAX_TRANSITION_LEAVES: usize = 4;
+/// Maximum left-nested blend stages.
+pub const MAX_TRANSITION_STAGES: usize = MAX_TRANSITION_LEAVES - 1;
+
+/// One pose inside a transition. View and facing are the selection's own, so a
+/// blend across either is unrepresentable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoseLeaf {
+    pub pose: Pose,
+    pub phase: Duration,
+}
+
+/// Blends the accumulated pose toward `to` by `smoothstep(elapsed / duration)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlendStage {
+    pub to: PoseLeaf,
+    pub elapsed: Duration,
+    pub duration: Duration,
+}
+
+impl BlendStage {
+    /// Exact midpoint at which every discrete property takes the `to` side.
+    /// Presenters must use the same integer test.
+    pub fn uses_to(self) -> bool {
+        self.elapsed.as_nanos().saturating_mul(2) >= self.duration.as_nanos()
+    }
+}
+
+/// A transition in progress, folded left to right over
+/// `stages[..stage_count]`, which are `Some`; the rest are `None`. The last
+/// stage's target is the selection's own pose and phase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransitionExpr {
+    pub base: PoseLeaf,
+    pub stages: [Option<BlendStage>; MAX_TRANSITION_STAGES],
+    /// In `1..=MAX_TRANSITION_STAGES`.
+    pub stage_count: u8,
+}
+
+impl TransitionExpr {
+    /// The expression that blends one pose into another.
+    pub fn new(base: PoseLeaf, stage: BlendStage) -> Self {
+        Self {
+            base,
+            stages: [Some(stage), None, None],
+            stage_count: 1,
+        }
+    }
+
+    /// Blend out of this committed, well-formed frame toward a new pose.
+    ///
+    /// The frame's exact pose is kept unless that would exceed the leaf bound.
+    /// Then only the deepest pair collapses, to the side that already supplies
+    /// its discrete state.
+    pub fn interrupted_by(self, stage: BlendStage) -> Self {
+        let Self {
+            mut base,
+            mut stages,
+            stage_count,
+        } = self;
+        let mut count = usize::from(stage_count);
+        // A stage committed at zero elapsed contributed nothing to the frame.
+        if stages[count - 1].is_some_and(|top| top.elapsed.is_zero()) {
+            count -= 1;
+        }
+        if count == MAX_TRANSITION_STAGES {
+            if let Some(deepest) = stages[0].filter(|deepest| deepest.uses_to()) {
+                base = deepest.to;
+            }
+            stages.rotate_left(1);
+            count -= 1;
+        }
+        stages[count] = Some(stage);
+        Self {
+            base,
+            stages,
+            stage_count: count as u8 + 1,
+        }
+    }
+}
+
+/// What an incoming pose blends from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    /// One unblended pose that keeps playing under the incoming one.
+    Live {
+        origin: PoseLeaf,
+        origin_pose_time: Duration,
+        /// Retained because the action that declared it may already be gone.
+        finite: Option<Duration>,
+    },
+    /// An interrupted blend, held at its last committed frame.
+    Frozen(TransitionExpr),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Transition {
+    source: Source,
+    duration: Duration,
+}
+
+/// The last positive frame returned by the presenter: the only state a new
+/// transition may start from.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Committed {
+    pub pose_time: Duration,
+    pub finite: Option<Duration>,
+}
+
+impl Transition {
+    /// Transition out of the last committed selection, lasting no longer than
+    /// the incoming finite pose.
+    pub(crate) fn from_committed(
+        selection: Selection,
+        committed: Committed,
+        configured: Duration,
+        incoming_finite: Option<Duration>,
+    ) -> Self {
+        let source = match selection.transition {
+            Some(expression) => Source::Frozen(expression),
+            None => Source::Live {
+                origin: PoseLeaf {
+                    pose: selection.pose,
+                    phase: selection.phase,
+                },
+                origin_pose_time: committed.pose_time,
+                finite: committed.finite,
+            },
+        };
+        Self {
+            source,
+            duration: incoming_finite.map_or(configured, |end| configured.min(end)),
+        }
+    }
+
+    /// The expression at `pose_time`, or `None` once the blend has completed.
+    /// `elapsed` is measured from the incoming pose's first committed frame.
+    pub(crate) fn expression(
+        &self,
+        incoming: PoseLeaf,
+        elapsed: Duration,
+        pose_time: Duration,
+    ) -> Result<Option<TransitionExpr>, HostError> {
+        if elapsed >= self.duration {
+            return Ok(None);
+        }
+        let stage = BlendStage {
+            to: incoming,
+            elapsed,
+            duration: self.duration,
+        };
+        Ok(Some(match self.source {
+            Source::Live {
+                mut origin,
+                origin_pose_time,
+                finite,
+            } => {
+                let played = pose_time
+                    .checked_sub(origin_pose_time)
+                    .ok_or("Direct transition clock reversed")?;
+                let phase = origin
+                    .phase
+                    .checked_add(played)
+                    .ok_or("Direct transition phase exhausted")?;
+                origin.phase = finite.map_or(phase, |end| phase.min(end));
+                TransitionExpr::new(origin, stage)
+            }
+            Source::Frozen(committed) => committed.interrupted_by(stage),
+        }))
+    }
+}

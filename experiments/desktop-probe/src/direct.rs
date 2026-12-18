@@ -36,6 +36,8 @@ pub struct AlphaSample {
     pub bytes: Vec<u8>,
 }
 
+// Returned once per frame by value; boxing would only add an allocation there.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, PartialEq, Eq)]
 pub enum Present {
     Returned(Option<Submission>),
@@ -75,6 +77,10 @@ pub use crate::intentional::{
     Capabilities, Facing, Pose, PostureDurations, ReactionContext, ReactionHandle, ReactionOrigin,
     ReactionPosture, ReactionResolution, ReactionRuleId, ReactionTrigger, ResolvedReaction,
     Selection, View,
+};
+pub use crate::transition::{
+    BlendStage, PoseLeaf, TransitionExpr, MAX_TRANSITION_DURATION, MAX_TRANSITION_LEAVES,
+    MAX_TRANSITION_STAGES,
 };
 
 /// The owner's resolver for one admission: the presenter, when present, is
@@ -140,6 +146,9 @@ pub struct IntentOptions {
     pub semantics: bool,
     pub stdin: bool,
     pub speed_multiplier: f64,
+    /// Length of the blend between compatible poses. Zero, the default, keeps
+    /// every pose change a hard cut.
+    pub transition_duration: Duration,
 }
 
 impl Default for IntentOptions {
@@ -148,7 +157,23 @@ impl Default for IntentOptions {
             semantics: false,
             stdin: false,
             speed_multiplier: 1.0,
+            transition_duration: Duration::ZERO,
         }
+    }
+}
+
+impl IntentOptions {
+    fn validate(self) -> Result<(), HostError> {
+        if self.stdin && !self.semantics {
+            return Err("Developer stdin requires semantic direct presentation".into());
+        }
+        if !self.transition_duration.is_zero() && !self.semantics {
+            return Err("Transitions require semantic direct presentation".into());
+        }
+        if self.transition_duration > MAX_TRANSITION_DURATION {
+            return Err(format!("Transition duration exceeds {MAX_TRANSITION_DURATION:?}").into());
+        }
+        Ok(())
     }
 }
 
@@ -182,9 +207,7 @@ pub fn run_with_preferences(
     presenter: &mut dyn Presenter,
 ) -> Result<(), HostError> {
     settings.periods(60.0)?;
-    if intent.stdin && !intent.semantics {
-        return Err("Developer stdin requires semantic direct presentation".into());
-    }
+    intent.validate()?;
     let controller = intent
         .stdin
         .then(crate::developer_input::Controller::open)
@@ -1144,6 +1167,25 @@ mod tests {
         body.finish_present(Present::Returned(None), None, now, now)
             .unwrap();
         body
+    }
+
+    #[test]
+    fn transitions_are_off_by_default_bounded_and_require_semantics() {
+        let defaults = IntentOptions::default();
+        assert!(defaults.transition_duration.is_zero());
+        defaults.validate().unwrap();
+        let options = |semantics, transition_duration| IntentOptions {
+            semantics,
+            transition_duration,
+            ..defaults
+        };
+        options(true, MAX_TRANSITION_DURATION).validate().unwrap();
+        for refused in [
+            options(false, Duration::from_millis(1)),
+            options(true, MAX_TRANSITION_DURATION + Duration::from_nanos(1)),
+        ] {
+            assert!(refused.validate().is_err(), "{refused:?}");
+        }
     }
 
     #[test]
