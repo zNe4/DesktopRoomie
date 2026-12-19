@@ -90,6 +90,8 @@ pub struct ResolvedReaction {
     pub channels: ChannelMask,
 }
 
+// A `Copy` result resolved once per request; boxing would give that up.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReactionResolution {
     Resolved(ResolvedReaction),

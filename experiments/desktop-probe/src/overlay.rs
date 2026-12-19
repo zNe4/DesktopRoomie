@@ -97,7 +97,7 @@ impl OverlayTiming {
     }
 
     fn valid(self) -> bool {
-        let whole = |value: Duration| value.subsec_nanos() % 1_000_000 == 0;
+        let whole = |value: Duration| value.subsec_nanos().is_multiple_of(1_000_000);
         match self {
             Self::Full { duration } => {
                 whole(duration) && !duration.is_zero() && duration <= MAX_FULL
