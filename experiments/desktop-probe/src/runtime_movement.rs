@@ -393,6 +393,14 @@ impl ProbeRuntime {
             .map_or(Ok(()), |intent| intent.interrupt(reason))
     }
 
+    /// The body is leaving view or moving physically: overlays end at once and
+    /// never resume. Ordinary interruptions let them continue.
+    pub(super) fn clear_overlays(&mut self) {
+        if let Some(intent) = &mut self.intent {
+            intent.clear_overlays();
+        }
+    }
+
     pub(super) fn reset_intent_standing(&mut self, reason: &'static str) -> Result<(), HostError> {
         self.reset_pet_stroke();
         self.invalidate_routine();

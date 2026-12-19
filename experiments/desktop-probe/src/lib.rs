@@ -1260,6 +1260,7 @@ macro_rules! frame_host_state {
 mod autonomy;
 mod developer_input;
 mod intentional;
+mod overlay;
 mod pet_gesture;
 mod runtime_input;
 mod runtime_presentation;
@@ -1399,6 +1400,7 @@ impl ProbeRuntime {
         destroy: impl FnOnce(&MenuPopup) -> Result<(), HostError>,
     ) -> Result<(), HostError> {
         let interruption = self.interrupt_intent("input fenced");
+        self.clear_overlays();
         self.ground_evaluation_needed();
         self.input_fence.blocked = true;
         self.input_fence.empty_confirmed = false;
@@ -1841,6 +1843,7 @@ impl ProbeRuntime {
             self.ground_evaluation_needed();
         }
         let interruption = self.interrupt_intent("body unavailable");
+        self.clear_overlays();
         self.body = BodyAvailability::Unavailable;
         self.correction = None;
         let safety = if self.input_fence.blocked {

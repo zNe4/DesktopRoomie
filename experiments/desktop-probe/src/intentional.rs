@@ -5,6 +5,9 @@ use std::time::{Duration, Instant};
 
 use crate::developer_input::diagnostic;
 use crate::geometry::{Point, ValidOriginBounds};
+use crate::overlay::{
+    ChannelMask, OverlaySamples, Overlays, PoseChannels, ResolvedOverlays, MAX_OVERLAY_CHANNELS,
+};
 use crate::transition::{Committed, PoseLeaf, Transition, TransitionExpr};
 use crate::HostError;
 
@@ -65,6 +68,8 @@ pub struct ReactionContext {
     pub facing: Facing,
     pub ground: bool,
     pub origin: ReactionOrigin,
+    /// Overlay channels this admission may use.
+    pub channels: ChannelMask,
 }
 
 /// Opaque presenter-issued handle to an admitted finite performance.
@@ -81,12 +86,17 @@ pub struct ResolvedReaction {
     pub rule_id: Option<ReactionRuleId>,
     pub duration: Duration,
     pub cooldown: Duration,
+    /// Overlay channels the performance allows.
+    pub channels: ChannelMask,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReactionResolution {
     Resolved(ResolvedReaction),
+    Overlays(ResolvedOverlays),
     OnCooldown,
+    /// At least one skipped rule lacked only an available overlay channel.
+    Busy,
     NoMatch,
 }
 
@@ -125,6 +135,8 @@ pub struct Selection {
     pub phase: Duration,
     /// Present only while a transition toward `pose` is in progress.
     pub transition: Option<TransitionExpr>,
+    /// Overlays drawn over the pose, by channel. They never change `id`.
+    pub overlays: OverlaySamples,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -145,6 +157,9 @@ pub struct Capabilities {
     pub standing_pet: bool,
     /// The presenter evaluates `Selection::transition`.
     pub transitions: bool,
+    /// Declared overlay channels, at most eight. Zero disables overlays.
+    pub overlay_channels: u8,
+    pub pose_channels: PoseChannels,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -171,6 +186,12 @@ impl Capabilities {
                 || self.standing_pet)
         {
             return Err("Reaction capabilities require reaction resolution".into());
+        }
+        if usize::from(self.overlay_channels) > MAX_OVERLAY_CHANNELS
+            || !self.pose_channels.within(self.overlay_channels)
+            || (self.overlay_channels > 0 && !self.reactions)
+        {
+            return Err("Invalid direct overlay channels".into());
         }
         Ok(())
     }
@@ -293,6 +314,8 @@ impl ActionOrigin {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AdmitOutcome {
     Accepted(u64),
+    /// Overlays started. The current action, pose and posture are untouched.
+    Expressed(u64),
     NoOp(u64),
     Rejected(Rejection),
 }
@@ -447,6 +470,9 @@ pub(crate) struct Intentional {
     active: Option<Active>,
     planned: Selection,
     planned_finite: Option<Duration>,
+    /// Overlay channels allowed by `planned`; none on the Back view.
+    planned_channels: ChannelMask,
+    overlays: Overlays,
     submitted: Selection,
     /// Facts of `submitted`; absent until the first positive frame returns.
     committed: Option<Committed>,
@@ -486,6 +512,8 @@ impl Intentional {
             active: None,
             planned: Selection::default(),
             planned_finite: None,
+            planned_channels: capabilities.pose_channels.idle,
+            overlays: Overlays::default(),
             submitted: Selection::default(),
             committed: None,
             started_at: Some(Duration::ZERO),
@@ -523,6 +551,7 @@ impl Intentional {
         view: View,
         phase: Duration,
         finite: Option<Duration>,
+        channels: ChannelMask,
     ) -> Result<(), HostError> {
         self.planned = Selection {
             id: self
@@ -535,8 +564,16 @@ impl Intentional {
             view,
             phase,
             transition: None,
+            overlays: OverlaySamples::default(),
         };
         self.planned_finite = finite;
+        if view == View::Back {
+            self.planned_channels = ChannelMask::NONE;
+            self.overlays.clear();
+        } else {
+            self.planned_channels = channels;
+            self.overlays.restrict(channels);
+        }
         self.started_at = None;
         self.transition = self
             .committed
@@ -558,7 +595,32 @@ impl Intentional {
 
     fn front(&mut self, pose: Pose, facing: Facing) -> Result<(), HostError> {
         let finite = self.finite_duration(pose);
-        self.select(pose, facing, View::Front, Duration::ZERO, finite)
+        let channels = self.pose_channels(pose);
+        self.select(pose, facing, View::Front, Duration::ZERO, finite, channels)
+    }
+
+    /// Channels of a built-in pose. A reaction's come from its resolution.
+    fn pose_channels(&self, pose: Pose) -> ChannelMask {
+        let poses = self.capabilities.pose_channels;
+        match pose {
+            Pose::Idle => poses.idle,
+            Pose::Walk => poses.walk,
+            Pose::SitDown => poses.sit_down,
+            Pose::Sitting => poses.sitting,
+            Pose::StandUp => poses.stand_up,
+            Pose::Pet => poses.pet,
+            Pose::Reaction(_) => ChannelMask::NONE,
+        }
+    }
+
+    fn available_channels(&self) -> ChannelMask {
+        ChannelMask(self.planned_channels.0 & !self.overlays.occupied().0)
+    }
+
+    /// Drop every live overlay without a fade. `submitted` stays what the
+    /// presenter last drew, because a retained redraw must repeat it exactly.
+    pub(crate) fn clear_overlays(&mut self) {
+        self.overlays.clear();
     }
 
     fn current_action(&self) -> Option<&Action> {
@@ -737,20 +799,29 @@ impl Intentional {
                     facing: self.planned.facing,
                     ground: host.ground,
                     origin: origin.reaction(),
+                    channels: self.available_channels(),
                 };
                 let seed = self.next_reaction_seed();
                 let cooldowns = &self.cooldowns;
                 let active = |id: ReactionRuleId| cooldowns.get(&id).is_some_and(|&end| now < end);
                 let resolved = match resolve(trigger, ctx, seed, &active)? {
                     ReactionResolution::Resolved(resolved) => resolved,
+                    ReactionResolution::Overlays(resolved) => {
+                        if !resolved.valid(self.capabilities.overlay_channels, ctx.channels)
+                            || active(resolved.rule_id)
+                        {
+                            return Err(format!("Invalid resolved overlays {resolved:?}").into());
+                        }
+                        return self.express(command, origin, &resolved, now);
+                    }
                     unresolved => {
                         if command == Command::IdleCue {
                             return self.noop(command, origin);
                         }
-                        let reason = if unresolved == ReactionResolution::OnCooldown {
-                            Rejection::OnCooldown
-                        } else {
-                            Rejection::Unsupported
+                        let reason = match unresolved {
+                            ReactionResolution::OnCooldown => Rejection::OnCooldown,
+                            ReactionResolution::Busy => Rejection::Busy,
+                            _ => Rejection::Unsupported,
                         };
                         reject(source, reason);
                         return Ok(AdmitOutcome::Rejected(reason));
@@ -759,6 +830,7 @@ impl Intentional {
                 if resolved.duration.is_zero()
                     || resolved.duration > MAX_REACTION_DURATION
                     || resolved.cooldown > MAX_REACTION_COOLDOWN
+                    || !resolved.channels.within(self.capabilities.overlay_channels)
                     || resolved
                         .rule_id
                         .is_some_and(|id| id.0 >= MAX_REACTION_RULES || active(id))
@@ -864,22 +936,18 @@ impl Intentional {
                 rule_id: Some(rule),
                 cooldown,
                 ..
-            }) if !cooldown.is_zero() => Some((
-                rule,
-                now.checked_add(cooldown)
-                    .ok_or("Reaction cooldown exceeds the monotonic clock")?,
-            )),
+            }) => cooldown_end(rule, cooldown, now)?,
             _ => None,
         };
         let id = self.next_action_id()?;
         if !unchanged_walk {
             // The admitted action is not active yet, so a reaction's duration
             // comes from its own resolution.
-            let finite = match reaction {
-                Some(resolved) => Some(resolved.duration),
-                None => self.finite_duration(pose),
+            let (finite, channels) = match reaction {
+                Some(resolved) => (Some(resolved.duration), resolved.channels),
+                None => (self.finite_duration(pose), self.pose_channels(pose)),
             };
-            self.select(pose, facing, view, phase, finite)?;
+            self.select(pose, facing, view, phase, finite, channels)?;
         }
         self.finish(Terminal::Cancelled("superseded"), now);
         self.restoring = false;
@@ -899,12 +967,48 @@ impl Intentional {
             command,
             action,
         });
-        // Cooldowns start at admission and are never refunded.
-        if let Some((rule, end)) = cooldown_end {
+        self.start_cooldown(cooldown_end, now);
+        Ok(AdmitOutcome::Accepted(id))
+    }
+
+    /// Start validated overlays beside whatever the body is doing.
+    fn express(
+        &mut self,
+        command: Command,
+        origin: ActionOrigin,
+        resolved: &ResolvedOverlays,
+        now: Instant,
+    ) -> Result<AdmitOutcome, HostError> {
+        let end = cooldown_end(resolved.rule_id, resolved.cooldown, now)?;
+        let id = self.next_action_id()?;
+        self.overlays.start(id, resolved);
+        self.start_cooldown(end, now);
+        // A stroke still earns the ordinary rest before the next one.
+        if origin == ActionOrigin::Stroke {
+            self.pet_terminal = Some(now);
+        }
+        let source = origin.label();
+        diagnostic(format_args!("source={source} id={id} Accepted {command:?}"));
+        for overlay in resolved.overlays.iter().flatten() {
+            diagnostic(format_args!(
+                "source={source} id={id} Overlay handle={} channel={} rule={} duration_ms={} cooldown_ms={}",
+                overlay.handle.0,
+                overlay.channel,
+                resolved.rule_id.0,
+                overlay.timing.duration().as_millis(),
+                resolved.cooldown.as_millis()
+            ));
+        }
+        diagnostic(format_args!("source={source} id={id} Completed"));
+        Ok(AdmitOutcome::Expressed(id))
+    }
+
+    /// Cooldowns start at admission and are never refunded.
+    fn start_cooldown(&mut self, end: Option<(ReactionRuleId, Instant)>, now: Instant) {
+        if let Some((rule, end)) = end {
             self.cooldowns.retain(|_, &mut until| now < until);
             self.cooldowns.insert(rule, end);
         }
-        Ok(AdmitOutcome::Accepted(id))
     }
 
     pub(crate) fn walking(&self) -> bool {
@@ -1042,6 +1146,7 @@ impl Intentional {
         // is reused without selecting again, and must lose its blend too.
         self.pending_hard_cut = true;
         self.transition = None;
+        self.overlays.clear();
         self.restore(Posture::Standing)
     }
 
@@ -1111,6 +1216,7 @@ impl Intentional {
             };
             sample.transition = transition.expression(incoming, elapsed, pose_time)?;
         }
+        sample.overlays = self.overlays.sample(pose_time)?;
         Ok(sample)
     }
 
@@ -1120,6 +1226,8 @@ impl Intentional {
         pose_time: Duration,
         now: Instant,
     ) -> Result<(), HostError> {
+        // First, so a successor selected below sees what this frame showed.
+        self.overlays.returned(&selection.overlays, pose_time)?;
         let planned = selection.id == self.planned.id;
         self.committed = Some(Committed {
             pose_time,
@@ -1188,7 +1296,8 @@ impl Intentional {
                     .filter(|walk| !walk.arrived)
                     .map(|walk| (walk.facing, walk.view))
                 {
-                    self.select(Pose::Walk, facing, view, Duration::ZERO, None)?;
+                    let channels = self.pose_channels(Pose::Walk);
+                    self.select(Pose::Walk, facing, view, Duration::ZERO, None, channels)?;
                 } else {
                     self.finish(Terminal::Completed, now);
                 }
@@ -1234,6 +1343,20 @@ impl Intentional {
     }
 }
 
+fn cooldown_end(
+    rule: ReactionRuleId,
+    cooldown: Duration,
+    now: Instant,
+) -> Result<Option<(ReactionRuleId, Instant)>, HostError> {
+    if cooldown.is_zero() {
+        return Ok(None);
+    }
+    let end = now
+        .checked_add(cooldown)
+        .ok_or("Reaction cooldown exceeds the monotonic clock")?;
+    Ok(Some((rule, end)))
+}
+
 pub(crate) fn reject(source: &str, reason: impl std::fmt::Debug) {
     diagnostic(format_args!("source={source} Rejected {reason:?}"));
 }
@@ -1241,6 +1364,10 @@ pub(crate) fn reject(source: &str, reason: impl std::fmt::Debug) {
 #[cfg(test)]
 #[path = "probe_tests/transition_tests.rs"]
 mod transition_tests;
+
+#[cfg(test)]
+#[path = "probe_tests/overlay_tests.rs"]
+mod overlay_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1261,6 +1388,8 @@ mod tests {
         seated_pet: false,
         standing_pet: false,
         transitions: false,
+        overlay_channels: 0,
+        pose_channels: PoseChannels::NONE,
     };
 
     fn host(origin: Point) -> Admission {
@@ -1769,6 +1898,7 @@ mod tests {
             rule_id: rule.map(ReactionRuleId),
             duration: FINITE,
             cooldown,
+            channels: ChannelMask::NONE,
         })
     }
 
@@ -1849,6 +1979,7 @@ mod tests {
                 facing: Facing::Left,
                 ground: false,
                 origin: ReactionOrigin::Developer,
+                channels: ChannelMask::NONE,
             }
         );
         assert!(cooling.is_empty());
@@ -2055,6 +2186,7 @@ mod tests {
                 rule_id: rule.map(ReactionRuleId),
                 duration,
                 cooldown,
+                channels: ChannelMask::NONE,
             })]);
             assert!(intent
                 .admit_at(
@@ -2074,6 +2206,7 @@ mod tests {
             rule_id: Some(ReactionRuleId(MAX_REACTION_RULES - 1)),
             duration: MAX_REACTION_DURATION,
             cooldown: MAX_REACTION_COOLDOWN,
+            channels: ChannelMask::NONE,
         })]);
         assert!(matches!(
             intent

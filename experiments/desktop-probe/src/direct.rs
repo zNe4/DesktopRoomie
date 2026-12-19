@@ -78,6 +78,10 @@ pub use crate::intentional::{
     ReactionPosture, ReactionResolution, ReactionRuleId, ReactionTrigger, ResolvedReaction,
     Selection, View,
 };
+pub use crate::overlay::{
+    ChannelMask, OverlayHandle, OverlaySample, OverlaySamples, OverlayTiming, PoseChannels,
+    ResolvedOverlay, ResolvedOverlays, MAX_OVERLAYS, MAX_OVERLAY_CHANNELS,
+};
 pub use crate::transition::{
     BlendStage, PoseLeaf, TransitionExpr, MAX_TRANSITION_DURATION, MAX_TRANSITION_LEAVES,
     MAX_TRANSITION_STAGES,

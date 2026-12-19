@@ -19,6 +19,8 @@ const CAPS: Capabilities = Capabilities {
     seated_pet: false,
     standing_pet: false,
     transitions: true,
+    overlay_channels: 0,
+    pose_channels: PoseChannels::NONE,
 };
 const REACT: Capabilities = Capabilities {
     reactions: true,
@@ -242,6 +244,7 @@ fn short_reaction_bounds_its_own_blend_and_keeps_one_resolution() {
                     rule_id: None,
                     duration,
                     cooldown: Duration::ZERO,
+                    channels: ChannelMask::NONE,
                 }))
             },
         )
@@ -280,6 +283,7 @@ fn interrupted_reaction_clamps_its_live_phase_to_the_resolved_duration() {
                     rule_id: None,
                     duration: ms(200),
                     cooldown: Duration::ZERO,
+                    channels: ChannelMask::NONE,
                 }))
             },
         )
@@ -375,6 +379,7 @@ fn routine_cue_path_fits_four_leaves() {
                     rule_id: None,
                     duration: FINITE,
                     cooldown: Duration::ZERO,
+                    channels: ChannelMask::NONE,
                 }))
             })
             .unwrap();

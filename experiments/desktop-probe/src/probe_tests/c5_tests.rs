@@ -23,6 +23,8 @@ fn semantic(now: Instant) -> (ProbeRuntime, ManagedProbeWindow) {
             seated_pet: false,
             standing_pet: false,
             transitions: false,
+            overlay_channels: 0,
+            pose_channels: direct::PoseChannels::NONE,
         },
         0,
     ));
@@ -353,6 +355,16 @@ fn popup_admits_return_of_the_committed_pose_without_admitting_the_routine() {
 }
 
 fn stroke(runtime: &mut ProbeRuntime, window: &ManagedProbeWindow, start: u32, now: Instant) {
+    stroke_with(runtime, window, start, now, None);
+}
+
+fn stroke_with(
+    runtime: &mut ProbeRuntime,
+    window: &ManagedProbeWindow,
+    start: u32,
+    now: Instant,
+    presenter: Option<&dyn direct::Presenter>,
+) {
     let origin = window.confirmed_origin();
     for (index, x) in [35, 78, 35, 78].into_iter().enumerate() {
         runtime
@@ -374,7 +386,7 @@ fn stroke(runtime: &mut ProbeRuntime, window: &ManagedProbeWindow, start: u32, n
                 },
                 1,
                 now,
-                None,
+                presenter,
             )
             .unwrap();
     }
@@ -1036,6 +1048,7 @@ fn resolved(handle: u32) -> direct::ReactionResolution {
         rule_id: Some(direct::ReactionRuleId(handle)),
         duration: PERIOD * 2,
         cooldown: Duration::from_secs(1),
+        channels: direct::ChannelMask::NONE,
     })
 }
 
@@ -1054,6 +1067,8 @@ fn reactive(now: Instant) -> (ProbeRuntime, ManagedProbeWindow) {
         seated_pet: true,
         standing_pet: true,
         transitions: false,
+        overlay_channels: 0,
+        pose_channels: direct::PoseChannels::NONE,
     };
     runtime.intent = Some(intentional::Intentional::new(100.0, PERIOD, caps, 0));
     (runtime, window)
@@ -1278,4 +1293,218 @@ fn q1_standing_routine_emits_idle_cue_through_the_presenter_and_rearms() {
         );
     }
     assert!(cued > 0, "some seed must roll a standing IdleCue");
+}
+
+// --- S6-L: expressive overlays ------------------------------------------------
+
+fn overlay() -> direct::ReactionResolution {
+    let mut overlays = [None; direct::MAX_OVERLAY_CHANNELS];
+    overlays[0] = Some(direct::ResolvedOverlay {
+        handle: direct::OverlayHandle(0),
+        channel: 0,
+        timing: direct::OverlayTiming::Faded {
+            duration: Duration::from_secs(5),
+            fade_in: Duration::from_millis(100),
+            fade_out: Duration::from_millis(100),
+        },
+    });
+    direct::ReactionResolution::Overlays(direct::ResolvedOverlays {
+        rule_id: direct::ReactionRuleId(0),
+        cooldown: Duration::ZERO,
+        overlays,
+    })
+}
+
+/// A runtime whose poses all allow one overlay channel.
+fn expressive(now: Instant) -> (ProbeRuntime, ManagedProbeWindow) {
+    let (mut runtime, window) = semantic(now);
+    let all = direct::ChannelMask(1);
+    let caps = direct::Capabilities {
+        walk_edges_per_second: 0.5,
+        posture: Some(direct::PostureDurations {
+            sit_down: PERIOD,
+            stand_up: PERIOD,
+        }),
+        pet: Some(PERIOD),
+        reactions: true,
+        idle_cue_standing: true,
+        idle_cue_sitting: true,
+        seated_pet: true,
+        standing_pet: true,
+        transitions: false,
+        overlay_channels: 1,
+        pose_channels: direct::PoseChannels {
+            idle: all,
+            walk: all,
+            sit_down: all,
+            sitting: all,
+            stand_up: all,
+            pet: all,
+        },
+    };
+    runtime.intent = Some(intentional::Intentional::new(100.0, PERIOD, caps, 0));
+    (runtime, window)
+}
+
+fn express(runtime: &mut ProbeRuntime, window: &ManagedProbeWindow) {
+    let presenter = Reactor::new(&[overlay()]);
+    assert!(matches!(
+        runtime
+            .admit_popup_action(window, BOUNDS, false, MenuItem::Pet, Some(&presenter))
+            .unwrap(),
+        Some(AdmitOutcome::Expressed(_))
+    ));
+}
+
+/// Whether the next positive frame draws the overlay.
+fn overlaid(runtime: &ProbeRuntime, time: Duration) -> bool {
+    let intent = runtime.intent.as_ref().unwrap();
+    intent.sample(time, PERIOD).unwrap().overlays[0].is_some()
+}
+
+#[test]
+fn leaving_view_clears_overlays_and_other_interruptions_keep_them() {
+    type Step = fn(&mut ProbeRuntime, &mut ManagedProbeWindow, Instant);
+    let cases: [(&str, bool, Step); 9] = [
+        ("input fence, as for Hide", false, |runtime, window, _| {
+            runtime
+                .fence_visibility_input_with(window, || Ok(8), |_, _| Ok(()), |_| Ok(()))
+                .unwrap()
+        }),
+        ("display unavailable", false, |runtime, window, now| {
+            direct::install_test_coverage(runtime, window.window, now, false);
+            runtime
+                .interrupt_display(window, |runtime, window| {
+                    runtime.fence_visibility_input_with(window, || Ok(8), |_, _| Ok(()), |_| Ok(()))
+                })
+                .unwrap()
+        }),
+        (
+            "display unavailable, fenced",
+            false,
+            |runtime, window, now| {
+                direct::install_test_coverage(runtime, window.window, now, false);
+                runtime.input_fence.blocked = true;
+                runtime.input_fence.empty_confirmed = true;
+                runtime
+                    .interrupt_display(window, |_, _| panic!("already fenced"))
+                    .unwrap()
+            },
+        ),
+        ("drag or fall", false, |runtime, _, _| {
+            runtime.reset_intent_standing("drag started").unwrap()
+        }),
+        ("body press", true, |runtime, window, now| {
+            left_press(runtime, window, 100, now)
+        }),
+        ("menu", true, |runtime, window, now| {
+            open_popup(runtime, window, now)
+        }),
+        ("movement pause", true, |runtime, window, _| {
+            runtime.pause_movement(window, true).unwrap()
+        }),
+        (
+            "stacking, layout or owner command",
+            true,
+            |runtime, _, _| runtime.interrupt_intent("layer changed").unwrap(),
+        ),
+        ("superseding walk", true, |runtime, window, _| {
+            admit(
+                runtime,
+                window,
+                Command::Walk(Point::new(140, 100)),
+                ActionOrigin::Developer,
+            );
+        }),
+    ];
+    for (name, kept, step) in cases {
+        let now = Instant::now();
+        let (mut runtime, mut window) = expressive(now);
+        return_selection(&mut runtime, PERIOD, now);
+        express(&mut runtime, &window);
+        return_selection(&mut runtime, PERIOD * 2, now);
+        // A routine walk gives every interruption something to interrupt.
+        admit(
+            &mut runtime,
+            &window,
+            Command::Walk(Point::new(160, 100)),
+            ActionOrigin::Routine,
+        );
+        return_selection(&mut runtime, PERIOD * 3, now);
+        let intent = runtime.intent.as_ref().unwrap();
+        let submitted = intent.sample(PERIOD * 3, Duration::ZERO).unwrap();
+        assert!(submitted.overlays[0].is_some(), "{name}");
+        step(&mut runtime, &mut window, now);
+        assert_eq!(overlaid(&runtime, PERIOD * 4), kept, "{name}");
+        // The retained image is never renamed by a clear.
+        let intent = runtime.intent.as_ref().unwrap();
+        assert_eq!(
+            intent.sample(PERIOD * 3, Duration::ZERO).unwrap(),
+            submitted,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn body_unavailability_clears_even_without_an_action() {
+    // This join needs a live connection, so pin its source order instead.
+    let source = include_str!("../lib.rs");
+    let (_, body) = source.split_once("fn fence_unavailable_input(").unwrap();
+    let (body, _) = body.split_once("BodyAvailability::Unavailable;").unwrap();
+    assert!(body.contains("self.clear_overlays();"));
+}
+
+#[test]
+fn an_expressed_stroke_rests_the_detector_and_keeps_the_routine_walk() {
+    let now = Instant::now();
+    let (mut runtime, window) = expressive(now);
+    runtime.routine = Some(autonomy::QuietRoutine::new(3));
+    let walk = admit(
+        &mut runtime,
+        &window,
+        Command::Walk(Point::new(160, 100)),
+        ActionOrigin::Routine,
+    );
+    return_selection(&mut runtime, PERIOD, now);
+    let presenter = Reactor::new(&[overlay()]);
+    stroke_with(&mut runtime, &window, 100, now, Some(&presenter));
+    assert_eq!(presenter.calls.borrow().len(), 1);
+    assert_eq!(
+        presenter.calls.borrow()[0].1.channels,
+        direct::ChannelMask(1)
+    );
+    let intent = runtime.intent.as_ref().unwrap();
+    assert!(intent.pet_terminal().is_some());
+    assert_eq!(intent.routine_walk_step(), Some((walk, 0)));
+    assert!(overlaid(&runtime, PERIOD * 2));
+    // The ordinary rest applies: a second stroke asks for nothing.
+    stroke_with(&mut runtime, &window, 400, now, Some(&presenter));
+    assert_eq!(presenter.calls.borrow().len(), 1);
+}
+
+#[test]
+fn an_expressed_idle_cue_uses_one_routine_opportunity() {
+    let start = Instant::now();
+    let mut expressed = 0;
+    for seed in 0..24 {
+        let (mut runtime, window) = expressive(start);
+        runtime.routine = Some(autonomy::QuietRoutine::new(seed));
+        let presenter = Reactor::new(&[overlay()]);
+        let turn = |runtime: &mut ProbeRuntime, at| {
+            runtime
+                .routine_turn(&window, BOUNDS, 0, false, at, Some(&presenter))
+                .unwrap()
+        };
+        let due = turn(&mut runtime, start).1.unwrap();
+        let (accepted, next) = turn(&mut runtime, due);
+        if presenter.calls.borrow().is_empty() {
+            continue;
+        }
+        expressed += 1;
+        assert!(!accepted && next.unwrap() > due);
+        assert!(runtime.intent.as_ref().unwrap().routine_ready());
+        assert!(overlaid(&runtime, PERIOD));
+    }
+    assert!(expressed > 0);
 }

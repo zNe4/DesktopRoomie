@@ -323,16 +323,24 @@ impl ProbeRuntime {
             host,
             &mut resolve,
         )?;
-        if matches!(outcome, AdmitOutcome::Accepted(_)) {
-            self.reset_pet_stroke();
-            self.invalidate_routine();
-            Ok(true)
-        } else {
-            self.pet_stroke
-                .as_mut()
-                .expect("stroke enabled")
-                .rejected(now);
-            Ok(false)
+        match outcome {
+            AdmitOutcome::Accepted(_) => {
+                self.reset_pet_stroke();
+                self.invalidate_routine();
+                Ok(true)
+            }
+            // Overlays leave the current action, including a routine walk, alone.
+            AdmitOutcome::Expressed(_) => {
+                self.reset_pet_stroke();
+                Ok(true)
+            }
+            AdmitOutcome::NoOp(_) | AdmitOutcome::Rejected(_) => {
+                self.pet_stroke
+                    .as_mut()
+                    .expect("stroke enabled")
+                    .rejected(now);
+                Ok(false)
+            }
         }
     }
 

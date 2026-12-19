@@ -893,6 +893,8 @@ fn enable_intent(runtime: &mut ProbeRuntime) {
             seated_pet: false,
             standing_pet: false,
             transitions: false,
+            overlay_channels: 0,
+            pose_channels: direct::PoseChannels::NONE,
         },
         0,
     ));
@@ -1242,6 +1244,8 @@ fn semantic_redundant_layout_retention_requires_a_walk_and_settled_obligations()
                 seated_pet: false,
                 standing_pet: false,
                 transitions: false,
+                overlay_channels: 0,
+                pose_channels: direct::PoseChannels::NONE,
             },
             0,
         ));
@@ -1381,6 +1385,8 @@ fn daily_pause_retires_late_step_preserves_drag_allows_pet_and_resumes_fresh() {
             seated_pet: false,
             standing_pet: false,
             transitions: false,
+            overlay_channels: 0,
+            pose_channels: direct::PoseChannels::NONE,
         },
         0,
     );
