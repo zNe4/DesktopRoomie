@@ -11,6 +11,8 @@ fn semantic(now: Instant) -> (ProbeRuntime, ManagedProbeWindow) {
         100.0,
         PERIOD,
         direct::Capabilities {
+            springs: [None; 8],
+            held_pins: None,
             walk_edges_per_second: 0.5,
             posture: Some(direct::PostureDurations {
                 sit_down: PERIOD,
@@ -1055,6 +1057,8 @@ fn resolved(handle: u32) -> direct::ReactionResolution {
 fn reactive(now: Instant) -> (ProbeRuntime, ManagedProbeWindow) {
     let (mut runtime, window) = semantic(now);
     let caps = direct::Capabilities {
+        springs: [None; 8],
+        held_pins: None,
         walk_edges_per_second: 0.5,
         posture: Some(direct::PostureDurations {
             sit_down: PERIOD,
@@ -1320,6 +1324,8 @@ fn expressive(now: Instant) -> (ProbeRuntime, ManagedProbeWindow) {
     let (mut runtime, window) = semantic(now);
     let all = direct::ChannelMask(1);
     let caps = direct::Capabilities {
+        springs: [None; 8],
+        held_pins: None,
         walk_edges_per_second: 0.5,
         posture: Some(direct::PostureDurations {
             sit_down: PERIOD,

@@ -578,7 +578,9 @@ impl ManagedProbeWindow {
                         self.record_superseded(old);
                     }
                 }
-                let _ = self.in_flight_moves.pop_front();
+                if let Some(reached) = self.in_flight_moves.pop_front() {
+                    self.record_superseded(reached); // Its queued notification may still arrive.
+                }
                 self.confirmed_origin = actual_origin;
                 if self.in_flight_moves.is_empty() {
                     ConfigureReconciliation::Confirmed {
@@ -633,6 +635,7 @@ impl ManagedProbeWindow {
         self.reconcile_configure_with(
             Size::new(self.width.into(), self.height.into()),
             ev,
+            false,
             translate,
         )
     }
@@ -642,6 +645,7 @@ impl ManagedProbeWindow {
         &mut self,
         expected: Size,
         ev: &ConfigureNotifyEvent,
+        verify_held: bool,
         mut translate_fn: F,
     ) -> Result<ConfigureReconciliation, Box<dyn std::error::Error>>
     where
@@ -654,6 +658,24 @@ impl ManagedProbeWindow {
                 Ok(ConfigureReconciliation::UnexpectedSizeChange { expected, actual })
             }
             ConfigureEventAnalysis::SyntheticRootOrigin { origin, size } => {
+                // Synthetic coordinates have no gesture identity. Never let a delayed
+                // notification drain a newer Held move at a reused coordinate.
+                if verify_held && self.in_flight_moves.contains(&origin) {
+                    return Ok(self.reconcile_live_observation(translate_fn()?, size));
+                }
+                // With nothing pending, a superseded coordinate is either a delayed
+                // notification or an external move onto it. Only live state can tell.
+                if verify_held
+                    && self.in_flight_moves.is_empty()
+                    && origin != self.requested_origin
+                    && self.superseded_moves.contains(&origin)
+                {
+                    let live = translate_fn()?;
+                    if live == self.requested_origin {
+                        return Ok(ConfigureReconciliation::StaleHistorical { origin });
+                    }
+                    return Ok(self.reconcile_live_observation(live, size));
+                }
                 Ok(self.reconcile_historical_notification(origin, size))
             }
             ConfigureEventAnalysis::RequiresRootTranslation { size, .. } => {
@@ -674,9 +696,10 @@ impl ManagedProbeWindow {
         root: Window,
         expected: Size,
         ev: &ConfigureNotifyEvent,
+        verify_held: bool,
     ) -> Result<ConfigureReconciliation, Box<dyn std::error::Error>> {
         let window = self.window;
-        self.reconcile_configure_with(expected, ev, || {
+        self.reconcile_configure_with(expected, ev, verify_held, || {
             Self::query_window_actual_root_origin(conn, window, root)
         })
     }
@@ -1214,6 +1237,55 @@ mod tests {
     }
 
     #[test]
+    fn stale_synthetic_cannot_complete_reused_held_target() {
+        let mut window = ManagedProbeWindow {
+            window_resource: OwnedResource::default(),
+            colormap_resource: OwnedResource::default(),
+
+            window: 100,
+            colormap: 1,
+            wm_delete_window: 2,
+            wm_protocols: 3,
+            requested_origin: Point::new(120, 120),
+            confirmed_origin: Point::new(100, 100),
+            in_flight_moves: VecDeque::new(),
+            superseded_moves: VecDeque::new(),
+            width: 160,
+            height: 160,
+        };
+        window.in_flight_moves.push_back(Point::new(120, 120));
+
+        let ev = ConfigureNotifyEvent {
+            response_type: 22 | 0x80,
+            sequence: 1,
+            event: 100,
+            window: 100,
+            above_sibling: 0,
+            x: 120,
+            y: 120,
+            width: 160,
+            height: 160,
+            border_width: 0,
+            override_redirect: false,
+        };
+        let size = Size::new(160, 160);
+        let dest = Point::new(120, 120);
+        window.record_superseded(dest);
+        let lag = window
+            .reconcile_configure_with(size, &ev, true, || Ok(Point::new(100, 100)))
+            .unwrap();
+        assert!(matches!(
+            lag,
+            ConfigureReconciliation::InFlightCatchUp { .. }
+        ));
+        assert_eq!(window.in_flight_moves.front(), Some(&dest));
+        let success = window
+            .reconcile_configure_with(size, &ev, true, || Ok(dest))
+            .unwrap();
+        assert!(matches!(success, ConfigureReconciliation::Confirmed { .. }));
+        assert!(window.in_flight_moves.is_empty());
+    }
+    #[test]
     fn test_configure_notify_requires_root_translation_reconciles_on_success() {
         let mut window = ManagedProbeWindow {
             window_resource: OwnedResource::default(),
@@ -1533,5 +1605,318 @@ mod tests {
             }
         );
         assert_eq!(window.confirmed_origin, a);
+    }
+}
+
+#[cfg(test)]
+mod held_reconciliation {
+    use super::*;
+    use crate::geometry::Size;
+
+    fn window(confirmed: Point, moves: &[Point]) -> ManagedProbeWindow {
+        let mut w = ManagedProbeWindow {
+            window_resource: OwnedResource::default(),
+            colormap_resource: OwnedResource::default(),
+            window: 100,
+            colormap: 1,
+            wm_delete_window: 2,
+            wm_protocols: 3,
+            requested_origin: *moves.last().unwrap(),
+            confirmed_origin: confirmed,
+            in_flight_moves: VecDeque::new(),
+            superseded_moves: VecDeque::new(),
+            width: 380,
+            height: 380,
+        };
+        w.in_flight_moves.extend(moves.iter().copied());
+        w
+    }
+    fn synthetic(p: Point) -> ConfigureNotifyEvent {
+        ConfigureNotifyEvent {
+            response_type: 22 | 0x80,
+            sequence: 1,
+            event: 100,
+            window: 100,
+            above_sibling: 0,
+            x: p.x as i16,
+            y: p.y as i16,
+            width: 380,
+            height: 380,
+            border_width: 0,
+            override_redirect: false,
+        }
+    }
+    // Trace shape: in flight 919, 917, 916. The synthetic notification for 919 is
+    // dequeued after the WM has already applied 917 (but not 916).
+    fn run(verify_held: bool, live_after_first: Point) -> Vec<String> {
+        let (a, b, c) = (
+            Point::new(919, 197),
+            Point::new(917, 197),
+            Point::new(916, 197),
+        );
+        let mut w = window(Point::new(920, 197), &[a, b, c]);
+        let size = Size::new(380, 380);
+        let mut out = Vec::new();
+        for (ev, live) in [(a, live_after_first), (b, c), (c, c)] {
+            let r = w
+                .reconcile_configure_with(size, &synthetic(ev), verify_held, || Ok(live))
+                .unwrap();
+            out.push(format!("{r:?}"));
+        }
+        out
+    }
+    #[test]
+    fn live_ahead_preserves_queued_penultimate_request() {
+        let held = run(true, Point::new(917, 197));
+        eprintln!("A2 verify_held=true: {held:#?}");
+        assert!(held[0].starts_with("InFlightCatchUp"));
+        assert!(held[1].starts_with("StaleHistorical"), "{}", held[1]);
+        assert!(held[1].contains("917") && held[2].starts_with("Confirmed"));
+    }
+    #[test]
+    fn a1_historical_order_confirms_same_sequence() {
+        let legacy = run(false, Point::new(917, 197));
+        eprintln!("A1 path verify_held=false: {legacy:#?}");
+        assert!(legacy.iter().all(|r| !r.starts_with("GenuineMismatch")));
+        assert!(legacy[2].starts_with("Confirmed"));
+    }
+    #[test]
+    fn depth_two_is_not_affected() {
+        let (a, b) = (Point::new(919, 197), Point::new(917, 197));
+        let mut w = window(Point::new(920, 197), &[a, b]);
+        let size = Size::new(380, 380);
+        let r1 = w
+            .reconcile_configure_with(size, &synthetic(a), true, || Ok(b))
+            .unwrap();
+        let r2 = w
+            .reconcile_configure_with(size, &synthetic(b), true, || Ok(b))
+            .unwrap();
+        eprintln!("depth2: {r1:?} / {r2:?}");
+        assert!(matches!(r1, ConfigureReconciliation::Confirmed { .. }));
+        assert!(!matches!(
+            r2,
+            ConfigureReconciliation::GenuineMismatch { .. }
+        ));
+    }
+    #[test]
+    fn live_equal_to_oldest_is_harmless() {
+        // WM has not advanced beyond the notified request: no early consumption.
+        let r = run(true, Point::new(919, 197));
+        eprintln!("live==oldest: {r:#?}");
+        assert!(r.iter().all(|x| !x.starts_with("GenuineMismatch")));
+    }
+    fn notify(w: &mut ManagedProbeWindow, ev: Point, live: Point) -> ConfigureReconciliation {
+        w.reconcile_configure_with(Size::new(380, 380), &synthetic(ev), true, || Ok(live))
+            .unwrap()
+    }
+    #[test]
+    fn depth_and_reordered_notifications() {
+        for count in 2..=5 {
+            let points: Vec<_> = (0..count).map(|i| Point::new(300 + i, 200)).collect();
+            let end = *points.last().unwrap();
+            for &live in &points {
+                for reverse in [false, true] {
+                    let mut w = window(Point::new(290, 200), &points);
+                    let mut queued = points.clone();
+                    if reverse {
+                        queued.reverse();
+                    }
+                    for (i, p) in queued.into_iter().enumerate() {
+                        let r = notify(&mut w, p, if i == 0 { live } else { end });
+                        assert!(!matches!(
+                            r,
+                            ConfigureReconciliation::GenuineMismatch { .. }
+                        ));
+                    }
+                    // The last notification may have arrived before the WM caught up.
+                    let r = w.reconcile_live_snapshot(end, Size::new(380, 380));
+                    assert!(matches!(r, ConfigureReconciliation::Confirmed { .. }));
+                    assert!(w.in_flight_moves.is_empty());
+                }
+            }
+        }
+    }
+    #[test]
+    fn reused_intermediate_needs_live_confirmation() {
+        let [a, b, c] = [10, 20, 30].map(|x| Point::new(x, 100));
+        let mut w = window(Point::new(0, 100), &[a, b, c]);
+        notify(&mut w, a, b);
+        notify(&mut w, c, c);
+        assert!(w.superseded_moves.contains(&b));
+        w.requested_origin = b;
+        w.in_flight_moves.push_back(b);
+        assert!(matches!(
+            notify(&mut w, b, c),
+            ConfigureReconciliation::InFlightCatchUp { .. }
+        ));
+        assert_eq!(w.in_flight_moves.front(), Some(&b));
+        assert!(matches!(
+            notify(&mut w, b, b),
+            ConfigureReconciliation::Confirmed { .. }
+        ));
+    }
+    #[test]
+    fn injected_carry_pipeline_then_foreign_position_cancels() {
+        use crate::geometry::ValidOriginBounds;
+        use std::time::{Duration, Instant};
+        for hz in [125, 1000] {
+            let mut runtime = crate::ProbeRuntime::test_input_enabled();
+            let start = Instant::now();
+            let caps = crate::direct::Capabilities {
+                held_pins: Some([[60, 50], [99, 50]]),
+                springs: [None; 8],
+                walk_edges_per_second: 0.5,
+                posture: None,
+                pet: None,
+                reactions: false,
+                idle_cue_standing: false,
+                idle_cue_sitting: false,
+                seated_pet: false,
+                standing_pet: false,
+                transitions: true,
+                overlay_channels: 0,
+                pose_channels: crate::direct::PoseChannels::NONE,
+            };
+            let dt = Duration::from_millis(7);
+            runtime.intent = Some(crate::intentional::Intentional::new(1., dt, caps, 0));
+
+            let origin = Point::new(200, 100);
+            let mut w = window(origin, &[origin]);
+            w.in_flight_moves.clear();
+            runtime.pointer.set_grabbed(true);
+            runtime
+                .interaction
+                .handle_left_press_on_body(Point::new(220, 120), true, 1, origin);
+            runtime.interaction.on_grab_acquired();
+            let bounds = ValidOriginBounds::new(0, 1600, 0, 900);
+            let first = Point::new(230, 120);
+            assert!(matches!(
+                runtime.interaction.handle_motion(first, 2, &bounds),
+                crate::HostAction::MoveWindow { .. }
+            ));
+            assert!(runtime.grip_motion(first, bounds, true).unwrap());
+            assert_eq!(runtime.pending_move.take(), Some(Point::new(210, 100)));
+            let intent = runtime.intent.as_mut().unwrap();
+            let sel = intent.sample(dt, dt).unwrap();
+            assert_eq!(sel.pin_weight, Some(1_000_000));
+            intent.returned(sel, dt, start).unwrap();
+            runtime.retarget_grip();
+            assert_eq!(runtime.pending_move.take(), Some(Point::new(170, 70)));
+            let mut count = 0;
+            for batch in 0..3000 {
+                let mut points = Vec::new();
+                for _ in 0..2 + batch % 4 {
+                    count += 1;
+                    let ts = 2 + count * 1000 / hz;
+                    let pointer = Point::new(240 + (count % 800) as i32, 120);
+                    assert!(runtime.interaction.accepts_gesture_time(ts));
+                    assert!(runtime.grip_motion(pointer, bounds, false).unwrap());
+                    let target = runtime.pending_move.take().unwrap();
+                    w.requested_origin = target;
+                    w.in_flight_moves.push_back(target);
+                    points.push(target);
+                }
+                let now = start + Duration::from_millis(u64::from(count * 1000 / hz));
+                let end = *points.last().unwrap();
+                let crossed = points[points.len() - 2];
+                if batch % 2 == 1 {
+                    points[1..].reverse();
+                }
+                for (i, p) in points.into_iter().enumerate() {
+                    let r = notify(&mut w, p, if i == 0 { crossed } else { end });
+                    assert!(runtime
+                        .settle_ordinary_notification(&w, r, true, now)
+                        .unwrap()
+                        .is_none());
+                }
+                assert_eq!(w.confirmed_origin, end);
+                assert!(w.in_flight_moves.is_empty());
+                assert!(runtime.interaction.is_dragging() && runtime.pointer.is_grabbed());
+            }
+            assert_eq!(count, 10500);
+            eprintln!("rate={hz} moves={count} unexpected cancellations=0");
+            let next = Point::new(1100, 100);
+            w.in_flight_moves.push_back(next);
+            w.requested_origin = next;
+            let r = notify(&mut w, next, Point::new(1500, 123));
+            assert_eq!(
+                runtime
+                    .settle_ordinary_notification(&w, r, true, Instant::now())
+                    .unwrap(),
+                Some("WM movement mismatch")
+            );
+            runtime
+                .cancel_with(&mut w, |p| p.release_with(|| Ok(())).map(|_| ()))
+                .unwrap();
+            assert!(!runtime.carry.active());
+            assert!(!runtime.pointer.is_grabbed() && !runtime.interaction.is_dragging());
+            assert!(!runtime.ordinary_target_pending(&w) && runtime.drag_save.is_none());
+        }
+    }
+    // AMD-R-O1: with nothing pending, a superseded coordinate needs live corroboration.
+    fn settled_after_live_ahead() -> (ManagedProbeWindow, Point, Point) {
+        let [a, b, c] = [10, 20, 30].map(|x| Point::new(x, 100));
+        let mut w = window(Point::new(0, 100), &[a, b, c]);
+        notify(&mut w, a, b);
+        notify(&mut w, b, c);
+        notify(&mut w, c, c);
+        assert!(w.in_flight_moves.is_empty() && w.superseded_moves.contains(&b));
+        (w, b, c)
+    }
+    #[test]
+    fn idle_superseded_notification_is_stale_only_when_live_agrees() {
+        let (mut w, b, c) = settled_after_live_ahead();
+        assert!(matches!(
+            notify(&mut w, b, c),
+            ConfigureReconciliation::StaleHistorical { origin } if origin == b
+        ));
+        assert_eq!(w.confirmed_origin, c);
+    }
+    #[test]
+    fn external_move_onto_superseded_coordinate_is_a_mismatch() {
+        let (mut w, b, c) = settled_after_live_ahead();
+        assert!(matches!(
+            notify(&mut w, b, b),
+            ConfigureReconciliation::GenuineMismatch { requested, confirmed }
+                if requested == c && confirmed == b
+        ));
+        assert_eq!(w.confirmed_origin, b);
+    }
+    #[test]
+    fn legacy_and_pending_superseded_paths_do_not_query() {
+        let size = Size::new(380, 380);
+        let (mut w, b, _) = settled_after_live_ahead();
+        let r = w
+            .reconcile_configure_with(size, &synthetic(b), false, || panic!("no live query"))
+            .unwrap();
+        assert!(matches!(r, ConfigureReconciliation::StaleHistorical { .. }));
+        // AMD-1: a newer move is pending, so its own confirmation decides.
+        let next = Point::new(40, 100);
+        w.requested_origin = next;
+        w.in_flight_moves.push_back(next);
+        let r = w
+            .reconcile_configure_with(size, &synthetic(b), true, || panic!("no live query"))
+            .unwrap();
+        assert!(matches!(r, ConfigureReconciliation::StaleHistorical { .. }));
+        assert_eq!(w.in_flight_moves.front(), Some(&next));
+    }
+    #[test]
+    fn external_move_is_reported_and_a_later_release_cannot_save_the_stale_target() {
+        use std::time::Instant;
+        let now = Instant::now();
+        for (live, expect) in [(30, true), (20, false)] {
+            let mut runtime = crate::ProbeRuntime::test_input_enabled();
+            let (mut w, b, c) = settled_after_live_ahead();
+            let r = notify(&mut w, b, Point::new(live, 100));
+            let reason = runtime
+                .settle_ordinary_notification(&w, r, false, now)
+                .unwrap();
+            assert_eq!(reason.is_none(), expect);
+            // Release at the last requested origin with nothing pending: confirmation
+            // is immediate only if bookkeeping still agrees with the live window.
+            runtime.finish_drag_placement(&w, c, now);
+            // Immediate confirmation would allow the save; otherwise a real one must arrive.
+            assert_eq!(runtime.confirmation_deadline.is_none(), expect);
+        }
     }
 }

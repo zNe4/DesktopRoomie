@@ -11,6 +11,8 @@ const BOTH: ChannelMask = ChannelMask(0b11);
 const ONLY_GAZE: ChannelMask = ChannelMask(0b01);
 const FINITE: Duration = Duration::from_millis(400);
 const CAPS: Capabilities = Capabilities {
+    springs: [None; 8],
+    held_pins: None,
     walk_edges_per_second: 0.5,
     posture: Some(PostureDurations {
         sit_down: FINITE,
@@ -731,4 +733,37 @@ fn random_sequences_only_emit_frames_the_evaluator_accepts() {
         assert_eq!(rig.occupied(), 0);
     }
     assert!(frames > 40_000 && releases > 100 && ended > 1000);
+}
+
+#[test]
+fn held_cuts_active_layers_and_never_resurrects_them() {
+    let mut rig = Rig::new();
+    rig.intent.capabilities.held_pins = Some([[206, 137], [173, 137]]);
+    rig.start(&[gaze(1), eyes(2)]);
+    let before = rig.frame(PERIOD);
+    assert!(before.overlays[GAZE].is_some() && before.overlays[EYES].is_some());
+    rig.intent.acquire().unwrap();
+    assert_eq!(rig.peek(Duration::ZERO), before);
+    let first = rig.frame(PERIOD);
+    assert_eq!(first.pose, Pose::Held);
+    assert_eq!(first.transition, None);
+    assert_eq!(rig.occupied(), 0);
+    assert!(first.overlays.iter().all(Option::is_none));
+    rig.intent.release_grip().unwrap();
+    for _ in 0..15 {
+        assert!(rig.frame(PERIOD).overlays.iter().all(Option::is_none));
+    }
+}
+#[test]
+fn promotion_cuts_a_running_reaction_even_with_pending_hard_cut() {
+    let mut r = Rig::new();
+    r.intent.capabilities.held_pins = Some([[60, 50], [99, 50]]);
+    r.react(BOTH);
+    assert!(matches!(r.frame(PERIOD).pose, Pose::Reaction(_)));
+    r.intent.reset_standing("prior interruption").unwrap();
+    r.intent.acquire().unwrap();
+    let sel = r.frame(PERIOD);
+    assert_eq!(sel.pose, Pose::Held);
+    assert_eq!(sel.pin_weight, Some(1_000_000));
+    assert_eq!(sel.transition, None);
 }

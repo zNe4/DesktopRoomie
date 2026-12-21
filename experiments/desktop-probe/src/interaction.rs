@@ -237,6 +237,11 @@ impl InteractionManager {
         )
     }
 
+    pub(crate) fn set_drag_target(&mut self, p: Point) {
+        if let InteractionState::Dragging { current_target, .. } = &mut self.state {
+            *current_target = p;
+        }
+    }
     pub fn is_dragging(&self) -> bool {
         matches!(self.state, InteractionState::Dragging { .. })
     }

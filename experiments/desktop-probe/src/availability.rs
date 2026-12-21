@@ -697,6 +697,7 @@ impl<C: Connection> NativeVisibility<'_, C> {
             );
         }
         let bounds = checked_probe_bounds(layout.usable_area, self.runtime.committed_size()?)?;
+        self.runtime.carry.layout(&layout);
         self.runtime.display.observe_workarea(&layout);
         Ok((layout, bounds))
     }

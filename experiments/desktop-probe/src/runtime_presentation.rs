@@ -101,6 +101,19 @@ impl ProbeRuntime {
                         .ok_or_else(|| "Presenter does not support requested semantics".into())
                 })?;
                 capabilities.validate()?;
+                let size = target.extent.size();
+                if let Some(pins) = capabilities.held_pins {
+                    if !capabilities.transitions
+                        || pins.iter().any(|&[x, y]| {
+                            x <= 0
+                                || y <= 0
+                                || x as u32 >= size.width - 1
+                                || y as u32 >= size.height - 1
+                        })
+                    {
+                        return Err("Invalid presenter grip pins".into());
+                    }
+                }
                 let speed = capabilities.speed(
                     target.extent.size().width,
                     self.intent_options.speed_multiplier,
@@ -175,6 +188,10 @@ impl ProbeRuntime {
                 let desktop = match query_desktop_layout(conn, root, atoms, Some(selected_monitor))
                 {
                     Ok(layout) => {
+                        if self.carry.layout(&layout) && self.carry.active() {
+                            self.cancel(conn, window, "changed layout during redraw")?;
+                            return Ok(());
+                        }
                         self.display.observe_workarea(&layout);
                         layout.current_desktop
                     }
@@ -195,7 +212,10 @@ impl ProbeRuntime {
                     self.invalidate_frame_and_fence(conn, window);
                     return Err("Direct presentation body resized".into());
                 }
-                if !bounds.contains(actual.origin()) {
+                if !bounds.contains(actual.origin()) && !self.carry.owns(window, actual.origin()) {
+                    if self.carry.active() {
+                        self.cancel(conn, window, "unexpected overhang")?;
+                    }
                     self.placement(conn, root, window, bounds)?;
                     return Ok(());
                 }
@@ -247,10 +267,16 @@ impl ProbeRuntime {
                     return Ok(());
                 };
                 let mut step = step;
-                if let Some(intent) = &self.intent {
-                    step.pose = step
-                        .pose
-                        .with_selection(intent.sample(step.pose.pose_time(), step.delta)?);
+                if let Some(intent) = &mut self.intent {
+                    step.pose = step.pose.with_selection(crate::held::stage(
+                        intent,
+                        self.carry.drag,
+                        target.extent.size(),
+                        period,
+                        step.pose.pose_time(),
+                        step.delta,
+                        elapsed,
+                    )?);
                 }
                 Some((step, elapsed))
             };
@@ -293,6 +319,14 @@ impl ProbeRuntime {
                 stop: None,
                 decision,
             });
+        }
+        if self
+            .display
+            .pending
+            .as_ref()
+            .is_some_and(|r| r.opportunity.is_some())
+        {
+            self.retarget_grip();
         }
         self.display_check(conn, window, force, None)?;
         // Return through the owner event/deadline path before any
@@ -344,9 +378,14 @@ impl ProbeRuntime {
             || self.display.reconciling()
             || self.pointer.has_transition_release_debt()
             || self.correction.is_some()
-            || self.final_target.is_some()
-            || self.movement_owner != MovementOwner::None
+            || self.carry.repair
         {
+            return false;
+        }
+        if self.carry.returning() {
+            return self.return_ready(window);
+        }
+        if self.final_target.is_some() || self.movement_owner != MovementOwner::None {
             return false;
         }
         let interaction = self.interaction.state();

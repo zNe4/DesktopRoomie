@@ -29,6 +29,7 @@ pub enum View {
 pub enum Pose {
     #[default]
     Idle,
+    Held,
     Walk,
     SitDown,
     Sitting,
@@ -130,6 +131,8 @@ pub(crate) fn no_reactions(
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Selection {
+    pub response: crate::held::Response,
+    pub pin_weight: Option<u32>,
     pub id: u64,
     pub pose: Pose,
     pub facing: Facing,
@@ -143,6 +146,9 @@ pub struct Selection {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Capabilities {
+    /// Client pixel indices, left then right.
+    pub springs: [Option<crate::held::Spring>; 8],
+    pub held_pins: Option<[[i32; 2]; 2]>,
     pub walk_edges_per_second: f64,
     pub posture: Option<PostureDurations>,
     pub pet: Option<Duration>,
@@ -172,6 +178,14 @@ pub struct PostureDurations {
 
 impl Capabilities {
     pub(crate) fn validate(self) -> Result<(), HostError> {
+        for s in self.springs.iter().flatten() {
+            if self.held_pins.is_none()
+                || !(0.5..=6.).contains(&s.hz)
+                || !(0.25..=1.).contains(&s.damping)
+            {
+                return Err("Invalid spring capabilities".into());
+            }
+        }
         const MAX_FINITE_POSE: Duration = Duration::from_secs(60);
         let valid = |duration: Duration| !duration.is_zero() && duration <= MAX_FINITE_POSE;
         if !self
@@ -460,7 +474,28 @@ struct Active {
     action: Action,
 }
 
+const GRIP_TIME: Duration = Duration::from_millis(250);
+#[derive(Clone, Copy)]
+struct GripBlend {
+    enter: bool,
+    start: Option<Duration>,
+}
+impl GripBlend {
+    fn strength(self, time: Duration) -> f64 {
+        if self.enter {
+            return 1.;
+        }
+        let t = (time
+            .saturating_sub(self.start.unwrap_or(time))
+            .as_secs_f64()
+            / GRIP_TIME.as_secs_f64())
+        .min(1.);
+        1. - t * t * (3. - 2. * t)
+    }
+}
 pub(crate) struct Intentional {
+    pub(crate) motion: crate::held::Motion,
+    grip: Option<GripBlend>,
     speed: f64,
     capabilities: Capabilities,
     posture: Posture,
@@ -496,6 +531,14 @@ pub(crate) struct Intentional {
 }
 
 impl Intentional {
+    pub(crate) fn replay_source(&mut self, source: Selection) -> Result<(), HostError> {
+        self.planned = source;
+        self.planned_finite = self.finite_duration(source.pose);
+        self.returned(source, Duration::ZERO, Instant::now())
+    }
+}
+
+impl Intentional {
     pub(crate) fn new(
         speed: f64,
         period: Duration,
@@ -503,6 +546,8 @@ impl Intentional {
         reaction_seed: u64,
     ) -> Self {
         Self {
+            motion: Default::default(),
+            grip: None,
             speed,
             capabilities,
             posture: Posture::Standing,
@@ -555,7 +600,19 @@ impl Intentional {
         finite: Option<Duration>,
         channels: ChannelMask,
     ) -> Result<(), HostError> {
+        if (view, facing) != (self.submitted.view, self.submitted.facing) && pose != Pose::Held {
+            self.clear_grip();
+        }
+        let duration = if pose == Pose::Held {
+            Duration::ZERO
+        } else if self.grip.is_some() {
+            GRIP_TIME
+        } else {
+            self.transition_duration
+        };
         self.planned = Selection {
+            response: Default::default(),
+            pin_weight: None,
             id: self
                 .planned
                 .id
@@ -580,17 +637,12 @@ impl Intentional {
         self.transition = self
             .committed
             .filter(|_| {
-                !self.transition_duration.is_zero()
+                !duration.is_zero()
                     && !self.pending_hard_cut
                     && (self.submitted.view, self.submitted.facing) == (view, facing)
             })
             .map(|committed| {
-                Transition::from_committed(
-                    self.submitted,
-                    committed,
-                    self.transition_duration,
-                    finite,
-                )
+                Transition::from_committed(self.submitted, committed, duration, finite)
             });
         Ok(())
     }
@@ -611,7 +663,7 @@ impl Intentional {
             Pose::Sitting => poses.sitting,
             Pose::StandUp => poses.stand_up,
             Pose::Pet => poses.pet,
-            Pose::Reaction(_) => ChannelMask::NONE,
+            Pose::Held | Pose::Reaction(_) => ChannelMask::NONE,
         }
     }
 
@@ -1124,6 +1176,9 @@ impl Intentional {
     }
 
     pub(crate) fn interrupt(&mut self, reason: &'static str) -> Result<(), HostError> {
+        if self.grip_active() {
+            return self.reset_standing(reason);
+        }
         self.reject_deferred(reason);
         if self.active.is_some() {
             self.finish(Terminal::Cancelled(reason), Instant::now());
@@ -1141,9 +1196,60 @@ impl Intentional {
         Ok(())
     }
 
+    pub(crate) fn clear_grip(&mut self) {
+        self.motion = Default::default();
+        self.grip = None;
+    }
+    pub(crate) fn grip_active(&self) -> bool {
+        self.grip.is_some()
+    }
+    pub(crate) fn exiting(&self) -> bool {
+        self.grip.is_some_and(|g| !g.enter)
+    }
+    pub(crate) fn response_input(&self, t: Duration) -> ([Option<crate::held::Spring>; 8], u32) {
+        let strength = self.grip.map_or(0., |g| g.strength(t));
+        (self.capabilities.springs, (strength * 1e6).round() as u32)
+    }
+    // Never inherit the pin of a previous gesture, even on a rapid regrab.
+    pub(crate) fn attached(&self) -> bool {
+        self.grip.is_some_and(|g| g.enter && g.start.is_some())
+    }
+    pub(crate) fn acquire(&mut self) -> Result<Option<[i32; 2]>, HostError> {
+        let Some(pins) = self.capabilities.held_pins else {
+            return Ok(None);
+        };
+        let facing = self.submitted.facing;
+        self.reject_deferred("held");
+        self.finish(Terminal::Cancelled("held"), Instant::now());
+        self.overlays.clear();
+        // One combined cut, including Back and interrupted release sources.
+        // The first positive submission supplies the fresh pointer baseline.
+        self.motion = Default::default();
+        self.grip = Some(GripBlend {
+            enter: true,
+            start: None,
+        });
+        self.restoring = false;
+        self.front(Pose::Held, facing)?;
+        Ok(Some(pins[usize::from(facing == Facing::Right)]))
+    }
+    pub(crate) fn release_grip(&mut self) -> Result<(), HostError> {
+        self.overlays.clear();
+        if !self.attached() {
+            return self.reset_standing("early release");
+        }
+        self.motion.restart();
+        self.grip = Some(GripBlend {
+            enter: false,
+            start: None,
+        });
+        self.restoring = true;
+        self.front(Pose::Idle, self.submitted.facing)
+    }
     pub(crate) fn reset_standing(&mut self, reason: &'static str) -> Result<(), HostError> {
         self.reject_deferred(reason);
         self.finish(Terminal::Cancelled(reason), Instant::now());
+        self.clear_grip();
         // Set before and apart from selection: an already pending restoration
         // is reused without selecting again, and must lose its blend too.
         self.pending_hard_cut = true;
@@ -1218,6 +1324,12 @@ impl Intentional {
             };
             sample.transition = transition.expression(incoming, elapsed, pose_time)?;
         }
+        if let Some(g) = self.grip {
+            let a = g.strength(pose_time);
+            if a > 0. {
+                sample.pin_weight = Some((a * a * 1e6).round() as u32);
+            }
+        }
         sample.overlays = self.overlays.sample(pose_time)?;
         Ok(sample)
     }
@@ -1249,7 +1361,17 @@ impl Intentional {
                 self.transition = None;
             }
         }
+        if planned {
+            self.motion.commit(pose_time);
+            if let Some(g) = &mut self.grip {
+                g.start.get_or_insert(pose_time);
+                if !g.enter && g.strength(pose_time) == 0. {
+                    self.clear_grip();
+                }
+            }
+        }
         match selection.pose {
+            Pose::Held => {}
             Pose::Walk => {
                 if let Some(walk) = self.walk() {
                     if walk.eligible_since.is_none() && !walk.arrived {
@@ -1378,6 +1500,8 @@ mod tests {
     const PERIOD: Duration = Duration::from_millis(20);
     const FINITE: Duration = Duration::from_millis(100);
     const CAPS: Capabilities = Capabilities {
+        springs: [None; 8],
+        held_pins: None,
         walk_edges_per_second: 0.5,
         posture: Some(PostureDurations {
             sit_down: FINITE,

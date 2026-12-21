@@ -10,6 +10,7 @@ pub(super) enum MovementOwner {
     #[default]
     None,
     Drag,
+    HeldReturn,
     Gravity,
     Directed,
 }
@@ -70,6 +71,22 @@ impl ProbeRuntime {
         mut placement: LayoutPlacement<'_>,
     ) -> Result<(), HostError> {
         let layout = query_desktop_layout(conn, root, atoms, Some(selected_monitor))?;
+        let topology_changed = self.carry.layout(&layout);
+        if self.carry.active() {
+            if !topology_changed
+                && *placement.area == layout.usable_area
+                && *placement.current_desktop == layout.current_desktop
+                && window.verified_visible(conn, layout.current_desktop, atoms.wm_desktop)?
+            {
+                let actual = window.query_actual_root_geometry(conn, root)?;
+                if actual.size() == self.committed_size()?
+                    && self.carry.owns(window, actual.origin())
+                {
+                    return Ok(());
+                }
+            }
+            self.cancel(conn, window, "Held layout interruption")?;
+        }
         *placement.area = layout.usable_area;
         let next_bounds = checked_probe_bounds(*placement.area, self.committed_size()?)?;
         if self.direct.is_some() {
@@ -119,6 +136,7 @@ impl ProbeRuntime {
     /// Shared native retirement. Queued notifications may still arrive and are
     /// reconciled by the ordinary window tracker.
     pub(super) fn retire_ordinary_movement(&mut self, window: &mut ManagedProbeWindow) {
+        self.carry.released = false;
         self.pending_move = None;
         self.final_target = None;
         self.confirmation_deadline = None;
@@ -162,7 +180,12 @@ impl ProbeRuntime {
     pub(super) fn confirm_ordinary_movement(&mut self, origin: Point, now: Instant) {
         let target = self.final_target.take();
         self.confirmation_deadline = None;
-        match std::mem::take(&mut self.movement_owner) {
+        let owner = std::mem::take(&mut self.movement_owner);
+        if self.carry.active() {
+            self.trace_confirmation(origin, now);
+        }
+        self.carry.confirmed(owner, now);
+        match owner {
             MovementOwner::Drag if target.is_some() => {
                 if target == Some(origin) {
                     if self.preferences.is_some() {
@@ -198,7 +221,11 @@ impl ProbeRuntime {
         target: Point,
         now: Instant,
     ) {
-        self.movement_owner = MovementOwner::Drag;
+        self.movement_owner = if self.carry.draining() {
+            MovementOwner::HeldReturn
+        } else {
+            MovementOwner::Drag
+        };
         self.final_target = Some(target);
         if window.in_flight_moves.is_empty() && window.confirmed_origin() == target {
             self.confirm_ordinary_movement(target, now);
@@ -261,7 +288,9 @@ impl ProbeRuntime {
             }
             // Keep manual coalescing. A gravity step has a fixed ordinary
             // confirmation deadline and no further in-flight requests.
-            ConfigureReconciliation::InFlightCatchUp { .. } if !self.movement_owner.periodic() => {
+            ConfigureReconciliation::InFlightCatchUp { .. }
+                if !self.movement_owner.periodic() && !self.carry.returning() =>
+            {
                 self.confirmation_deadline = Some(now + CONFIRMATION_TIMEOUT);
             }
             _ => {}
@@ -351,7 +380,15 @@ impl ProbeRuntime {
                 let ground = self.ground.as_mut().expect("ground mode");
                 ground.evaluate(actual.origin(), *bounds, now());
                 if ground.falling() {
-                    self.reset_intent_standing("ground fall")?;
+                    if self
+                        .intent
+                        .as_ref()
+                        .is_some_and(intentional::Intentional::exiting)
+                    {
+                        self.clear_overlays();
+                    } else {
+                        self.reset_intent_standing("ground fall")?;
+                    }
                 }
             }
         }

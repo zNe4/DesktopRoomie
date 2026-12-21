@@ -7,6 +7,8 @@ const CONFIGURED: Duration = Duration::from_millis(150);
 /// Longer than `CONFIGURED`, so only reactions shorten a blend below it.
 const FINITE: Duration = Duration::from_millis(400);
 const CAPS: Capabilities = Capabilities {
+    springs: [None; 8],
+    held_pins: None,
     walk_edges_per_second: 0.5,
     posture: Some(PostureDurations {
         sit_down: FINITE,
@@ -111,7 +113,15 @@ fn check(selection: Selection) {
     for (index, stage) in expression.stages.iter().enumerate() {
         assert_eq!(stage.is_some(), index < count);
         if let Some(stage) = stage {
-            assert!(stage.elapsed < stage.duration && stage.duration <= CONFIGURED);
+            assert!(
+                stage.elapsed < stage.duration
+                    && stage.duration
+                        <= if selection.pin_weight.is_some() {
+                            GRIP_TIME
+                        } else {
+                            CONFIGURED
+                        }
+            );
         }
     }
     let top = expression.stages[count - 1].unwrap();
@@ -141,6 +151,7 @@ fn top(selection: Selection) -> BlendStage {
 /// pose supplying discrete state.
 fn evaluate(selection: Selection) -> (f64, Pose) {
     let value = |pose: Pose| match pose {
+        Pose::Held => 25.0,
         Pose::Idle => 0.0,
         Pose::Walk => 100.0,
         Pose::SitDown => 37.0,
@@ -672,4 +683,126 @@ fn transitions_never_change_semantics_and_start_from_the_committed_pose() {
         }
     }
     assert!(starts > 500 && saturated > 10, "{starts} {saturated}");
+}
+
+#[test]
+fn held_cuts_on_first_positive_return_and_blends_only_on_release() {
+    for duration in [0, 150, 250, 500] {
+        for view in [View::Front, View::Back] {
+            for facing in [Facing::Left, Facing::Right] {
+                for pose in [
+                    Pose::Idle,
+                    Pose::Walk,
+                    Pose::Pet,
+                    Pose::Sitting,
+                    Pose::SitDown,
+                    Pose::StandUp,
+                ] {
+                    let pins = [[206, 137], [173, 137]];
+                    let mut r = Rig::new(
+                        Capabilities {
+                            held_pins: Some(pins),
+                            ..CAPS
+                        },
+                        ms(duration),
+                    );
+                    r.intent
+                        .replay_source(Selection {
+                            pose,
+                            view,
+                            facing,
+                            phase: ms(277),
+                            ..Default::default()
+                        })
+                        .unwrap();
+                    let before = r.peek(Duration::ZERO);
+                    assert_eq!(
+                        r.intent.acquire().unwrap(),
+                        Some(pins[usize::from(facing == Facing::Right)])
+                    );
+                    assert_eq!(r.peek(Duration::ZERO), before);
+                    let candidate = r.peek(PERIOD);
+                    assert_eq!(candidate.pose, Pose::Held);
+                    assert_eq!(candidate.facing, facing);
+                    assert_eq!(candidate.view, View::Front);
+                    assert_eq!(candidate.transition, None);
+                    assert_eq!(candidate.pin_weight, Some(1000000));
+                    assert!(!r.intent.attached());
+                    assert_eq!(r.frame(PERIOD), candidate);
+                    assert!(r.intent.attached());
+                    r.intent.release_grip().unwrap();
+                    let first = r.frame(PERIOD);
+                    assert!(first.transition.is_some());
+                    assert_eq!(first.pin_weight, Some(1000000));
+                    assert_eq!(r.frame(ms(125)).pin_weight, Some(250000));
+                    r.intent.acquire().unwrap();
+                    assert!(!r.intent.attached());
+                    let re = r.frame(PERIOD);
+                    assert_eq!(re.pin_weight, Some(1000000));
+                    assert_eq!(re.pose, Pose::Held);
+                    assert_eq!(re.transition, None);
+                    r.intent.release_grip().unwrap();
+                    r.frame(PERIOD);
+                    assert!(r.frame(ms(249)).transition.is_some());
+                    let done = r.frame(ms(1));
+                    assert_eq!(done.pin_weight, None);
+                    assert_eq!(done.transition, None);
+                }
+            }
+        }
+    }
+    assert_eq!(Rig::started(CAPS).intent.acquire().unwrap(), None);
+}
+
+#[test]
+fn early_release_uses_press_offset_and_never_commits_held() {
+    let caps = Capabilities {
+        held_pins: Some([[206, 137], [173, 137]]),
+        ..CAPS
+    };
+    let mut replay = crate::held::Replay::new(
+        caps,
+        Selection::default(),
+        380,
+        [0, 0, 1800, 900],
+        [300, 200],
+        true,
+    )
+    .unwrap();
+    replay.input(ms(1), "press", [320, 230]).unwrap();
+    replay.input(ms(5), "grab", [335, 250]).unwrap();
+    replay.input(ms(7), "release", [360, 275]).unwrap();
+    let (sel, origin) = replay.frame(ms(250)).unwrap();
+    assert_eq!(origin, [340, 245]);
+    assert_eq!(sel.pose, Pose::Idle);
+    assert_eq!(sel.pin_weight, None);
+}
+
+#[test]
+fn absent_grip_retains_ordinary_drag_offset_and_release() {
+    for edge in [8, 378, 382, 1024] {
+        let mut r = crate::ProbeRuntime::test_input_enabled();
+        r.intent = Some(Rig::started(CAPS).intent);
+        let b = ValidOriginBounds::new(0, 1600 - edge, 0, 1080 - edge);
+        let p = Point::new(22, 24);
+        let origin = Point::new(20, 20);
+        r.interaction
+            .handle_left_press_on_body(p, true, 100, origin);
+        r.interaction.on_grab_acquired();
+        let pointer = Point::new(200, 60);
+        assert!(
+            matches!(r.interaction.handle_motion(pointer,110,&b),crate::HostAction::MoveWindow{target} if target==Point::new(198,56))
+        );
+        assert!(!r.grip_motion(pointer, b, true).unwrap());
+        let p = Point::new(1599, 1079);
+        let action = r.interaction.handle_left_release_on_body(p, false, 120, &b);
+        let crate::HostAction::ReleaseGrabAndMoveWindow { target, .. } = action else {
+            panic!("missing release")
+        };
+        assert_eq!(
+            r.release_target(p, target).unwrap(),
+            Point::new(1600 - edge, 1080 - edge)
+        );
+        assert!(!r.carry.active());
+    }
 }

@@ -35,6 +35,7 @@ impl std::fmt::Display for LayoutPending {
 }
 impl std::error::Error for LayoutPending {}
 pub struct DesktopLayout {
+    pub(crate) others: Vec<Rect>,
     // Kept for the diagnostic display; refresh selects by name_atom, never by primary status.
     pub primary_monitor: Option<MonitorGeometry>,
     pub current_desktop: u32,
@@ -132,7 +133,28 @@ fn query_layout(
         eprintln!("[WARN] _NET_WORKAREA absent; using selected-monitor bounds");
     }
     let usable_area = intersect_workarea(&monitor, desktop_workarea)?;
+    let mut others: Vec<Rect> = monitors
+        .iter()
+        .filter(|m| m.name_atom != monitor.name_atom)
+        .map(|m| Rect {
+            x: m.x.into(),
+            y: m.y.into(),
+            width: m.width.into(),
+            height: m.height.into(),
+        })
+        .collect();
+    if monitor.name_atom == 0
+        || monitors
+            .iter()
+            .filter(|m| m.name_atom == monitor.name_atom)
+            .count()
+            != 1
+    {
+        others.push(Rect::default());
+    }
+    others.sort_by_key(|r| (r.x, r.y, r.width, r.height));
     Ok(DesktopLayout {
+        others,
         primary_monitor: Some(monitor),
         current_desktop,
         desktop_workarea,

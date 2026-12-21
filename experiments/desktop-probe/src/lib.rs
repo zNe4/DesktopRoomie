@@ -6,6 +6,7 @@ mod cli;
 mod control;
 pub mod direct;
 mod geometry;
+pub mod held;
 mod interaction;
 mod layer;
 #[cfg(feature = "managed-supervisor-fixture")]
@@ -1110,6 +1111,7 @@ struct ProbeRuntime {
     frames: FrameGeometry,
     direct: Option<direct::DirectBody>,
     ground: Option<movement::GroundMovement>,
+    carry: held::Carry,
     movement_owner: runtime_movement::MovementOwner,
     intent: Option<intentional::Intentional>,
     pet_stroke: Option<pet_gesture::PetStroke>,
@@ -1282,6 +1284,7 @@ impl ProbeRuntime {
             display: Default::default(),
             direct: None,
             ground: None,
+            carry: held::Carry::default(),
             movement_owner: runtime_movement::MovementOwner::None,
             intent: None,
             pet_stroke: None,
@@ -1516,7 +1519,15 @@ impl ProbeRuntime {
     ) -> Result<(), HostError> {
         self.reset_pet_stroke();
         self.invalidate_routine();
-        let interruption = if self.movement_owner == runtime_movement::MovementOwner::Directed {
+        let interruption = if self.carry.active()
+            || self
+                .intent
+                .as_ref()
+                .is_some_and(intentional::Intentional::grip_active)
+        {
+            self.carry.abort();
+            self.reset_intent_standing("held cancelled")
+        } else if self.movement_owner == runtime_movement::MovementOwner::Directed {
             self.interrupt_intent("movement retired")
         } else {
             Ok(())
@@ -1692,6 +1703,9 @@ impl ProbeRuntime {
         if let Some(target) = self.pending_move.take() {
             if target != window.requested_origin() {
                 window.configure_position(conn, target)?;
+                if self.carry.active() {
+                    self.carry.trace_request(target);
+                }
                 self.confirmation_deadline = Some(Instant::now() + CONFIRMATION_TIMEOUT);
             }
         }
@@ -1772,6 +1786,9 @@ impl ProbeRuntime {
     }
 
     fn accepts_input(&self) -> bool {
+        if self.carry.returning() || self.carry.reopen || self.carry.repair {
+            return false;
+        }
         self.startup.is_none()
             && self.body_input_ready()
             && self.direct.as_ref().is_none_or(|direct| direct.presented)
@@ -5419,6 +5436,7 @@ impl<C: Connection> VisibilityHost for NativeVisibility<'_, C> {
             .window
             .query_actual_root_geometry(self.conn, self.root)?;
         if self.runtime.direct.is_some() {
+            self.runtime.carry.layout(&layout);
             self.runtime.display.observe_workarea(&layout);
         }
         self.runtime.observe_routine_bounds(*self.bounds, bounds);
@@ -6674,6 +6692,7 @@ fn run_probe(
     let root = screen.root;
     let layer_atoms = LayerAtoms::intern(conn)?;
     let visibility_atoms = x11::visibility::VisibilityAtoms::intern(conn)?;
+    runtime.carry.layout(&initial_layout);
     let mut usable_area = initial_layout.usable_area;
     let mut current_desktop = initial_layout.current_desktop;
     let mut bounds = initial_bounds;
@@ -6690,6 +6709,26 @@ fn run_probe(
         if duration_deadline.is_some_and(|dl| now >= dl) {
             // Ordered owner cleanup publishes Closing before layer/input teardown.
             return Ok(Some(ProbeTermination::DurationExpired));
+        }
+        if runtime.carry.reopen {
+            use x11rb::protocol::xproto::ConnectionExt;
+            let sync = conn.no_operation()?;
+            let seq = sync.sequence_number();
+            sync.check()?;
+            if !runtime.input_fence.blocked && runtime.input_fence.enabled_after.is_some() {
+                runtime.input_fence.enabled_after = Some(seq);
+            }
+            runtime.carry.reopen = false;
+        }
+        if runtime.carry.repair && owner.active().is_none() && !runtime.display.blocked() {
+            runtime.carry.repair = false;
+            if runtime.body == BodyAvailability::Ready && runtime.correction.is_none() {
+                if window.verified_visible(conn, current_desktop, atoms.wm_desktop)? {
+                    runtime.placement(conn, root, window, &bounds)?;
+                } else {
+                    runtime.native_unavailable(conn, window)?;
+                }
+            }
         }
         if direct.is_some() {
             let hint = buffered_event
@@ -7182,27 +7221,34 @@ fn run_probe(
             }
             let right_cancelled = matches!(&event, Event::ButtonPress(ev) if ev.event == window.window && ev.detail == 3)
                 && runtime.interaction.has_left_gesture();
+            if (runtime.carry.returning() || runtime.carry.reopen || runtime.carry.repair)
+                && matches!(&event,Event::ButtonPress(e)|Event::ButtonRelease(e) if e.event==window.window)
+            {
+                continue;
+            }
             if matches!(&event, Event::ButtonPress(ev) if ev.event == window.window && ev.detail == 3 && !runtime.interaction.accepts_gesture_time(ev.time))
             {
                 continue;
             }
             let layout_event = relevant_layout_event(&event, root, window.window, atoms);
             let ground_motion = runtime.ground_owns_motion();
-            match runtime_movement::movement_interruption(
-                &event,
-                window.window,
-                right_cancelled,
-                layout_event,
-                ground_motion,
-                interrupts_pending_movement(&event, root, window.window, atoms),
-            ) {
-                runtime_movement::MovementInterruption::CancelGesture => {
-                    runtime.cancel(conn, window, "host or right-button interruption")?;
+            if !(layout_event && runtime.carry.active()) {
+                match runtime_movement::movement_interruption(
+                    &event,
+                    window.window,
+                    right_cancelled,
+                    layout_event,
+                    ground_motion,
+                    interrupts_pending_movement(&event, root, window.window, atoms),
+                ) {
+                    runtime_movement::MovementInterruption::CancelGesture => {
+                        runtime.cancel(conn, window, "host or right-button interruption")?;
+                    }
+                    runtime_movement::MovementInterruption::Flush => {
+                        runtime.flush_move(conn, window)?
+                    }
+                    runtime_movement::MovementInterruption::KeepCoalescing => {}
                 }
-                runtime_movement::MovementInterruption::Flush => {
-                    runtime.flush_move(conn, window)?
-                }
-                runtime_movement::MovementInterruption::KeepCoalescing => {}
             }
             if layout_event {
                 let result = runtime.refresh_ordinary_layout(
@@ -7387,6 +7433,7 @@ fn run_probe(
                     runtime.observe_routine_bounds(bounds, next_bounds);
                     bounds = next_bounds;
                     if direct.is_some() {
+                        runtime.carry.layout(&layout);
                         runtime.display.observe_workarea(&layout);
                     }
                     if window.verified_visible(conn, layout.current_desktop, atoms.wm_desktop)? {
@@ -7446,6 +7493,7 @@ fn run_probe(
                         root,
                         runtime.committed_size()?,
                         &ev,
+                        runtime.carry.active() || runtime.carry.released,
                     )? {
                         ConfigureReconciliation::UnexpectedSizeChange { expected, actual } => {
                             runtime.invalidate_frame_and_fence(conn, window);
@@ -7488,19 +7536,36 @@ fn run_probe(
                         continue;
                     }
                     let was_dragging = runtime.interaction.is_dragging();
+                    let pointer = Point::new(ev.root_x.into(), ev.root_y.into());
+                    if was_dragging
+                        && runtime.carry.active()
+                        && runtime.interaction.accepts_gesture_time(ev.time)
+                    {
+                        runtime.grip_motion(pointer, bounds, false)?;
+                        continue;
+                    }
                     if let HostAction::MoveWindow { target } = runtime.interaction.handle_motion(
                         Point::new(ev.root_x.into(), ev.root_y.into()),
                         ev.time,
                         &bounds,
                     ) {
                         if !was_dragging {
-                            runtime.reset_intent_standing("drag started")?;
+                            if !runtime.grip_motion(pointer, bounds, true)? {
+                                runtime.reset_intent_standing("drag started")?;
+                            }
                             if let Some(routine) = &mut runtime.routine {
                                 routine.placement(None);
                             }
-                            println!("[INPUT] Drag started; target origin {target}");
+                            if runtime.carry.active() {
+                                runtime
+                                    .trace_confirmation(window.confirmed_origin(), Instant::now());
+                            } else {
+                                println!("[INPUT] Drag started; target origin {target}");
+                            }
                         }
-                        runtime.pending_move = Some(target);
+                        if !runtime.carry.active() {
+                            runtime.pending_move = Some(target);
+                        }
                     }
                 }
                 Event::ButtonPress(ev) if ev.event == window.window && runtime.accepts_input() => {
@@ -7570,9 +7635,20 @@ fn run_probe(
                     );
                     match action {
                         HostAction::ReleaseGrabAndMoveWindow { time, target } => {
-                            runtime.reset_intent_standing("drag released")?;
+                            let target = runtime.release_target(
+                                Point::new(ev.root_x.into(), ev.root_y.into()),
+                                target,
+                            )?;
                             if target != window.requested_origin() {
                                 window.configure_position(conn, target)?;
+                                if runtime.carry.active()
+                                    || runtime
+                                        .intent
+                                        .as_ref()
+                                        .is_some_and(intentional::Intentional::exiting)
+                                {
+                                    runtime.carry.trace_request(target);
+                                }
                             }
                             runtime.pointer.release_if_held(conn, time)?;
                             runtime.safety.clear();
@@ -7936,6 +8012,24 @@ fn run_probe(
                     continue;
                 }
 
+                if runtime.carry.returning()
+                    && runtime.movement_owner == runtime_movement::MovementOwner::None
+                    && !owner.is_starting()
+                    && runtime.direct_interaction_admitted(window, owner_busy, false)
+                    && runtime
+                        .direct
+                        .as_ref()
+                        .is_some_and(|s| s.presented && !s.retiring())
+                {
+                    if runtime
+                        .return_step(window, Instant::now(), |w, p| w.configure_position(conn, p))?
+                    {
+                        conn.flush()?;
+                        buffered_event = conn.poll_for_event_with_sequence()?;
+                        continue;
+                    }
+                    movement_deadline = runtime.return_due();
+                }
                 let movement_ready =
                     runtime.settled_movement_ready(window, !owner.is_starting(), owner_busy);
                 if runtime.ground_eligible(window, !owner.is_starting(), owner_busy) {

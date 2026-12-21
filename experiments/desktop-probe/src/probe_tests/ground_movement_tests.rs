@@ -884,6 +884,8 @@ fn enable_intent(runtime: &mut ProbeRuntime) {
         100.0,
         PERIOD,
         direct::Capabilities {
+            springs: [None; 8],
+            held_pins: None,
             walk_edges_per_second: 0.5,
             posture: None,
             pet: None,
@@ -1235,6 +1237,8 @@ fn semantic_redundant_layout_retention_requires_a_walk_and_settled_obligations()
             100.0,
             PERIOD,
             direct::Capabilities {
+                springs: [None; 8],
+                held_pins: None,
                 walk_edges_per_second: 0.5,
                 posture: None,
                 pet: Some(PERIOD),
@@ -1376,6 +1380,8 @@ fn daily_pause_retires_late_step_preserves_drag_allows_pet_and_resumes_fresh() {
         100.,
         PERIOD,
         direct::Capabilities {
+            springs: [None; 8],
+            held_pins: None,
             walk_edges_per_second: 0.5,
             posture: None,
             pet: Some(PERIOD),
