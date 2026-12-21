@@ -81,6 +81,93 @@ pub struct ReactionHandle(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ReactionRuleId(pub u32);
 
+/// Optional authored durations. Zero requests an immediate cut.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PerformanceTransitions {
+    pub entry_ms: Option<u16>,
+    pub exit_ms: Option<u16>,
+}
+
+impl PerformanceTransitions {
+    fn valid(self) -> bool {
+        [self.entry_ms, self.exit_ms]
+            .into_iter()
+            .flatten()
+            .all(|ms| {
+                Duration::from_millis(u64::from(ms)) <= crate::transition::MAX_TRANSITION_DURATION
+            })
+    }
+
+    /// Resolve an ordinary pose pair before the finite-length clamp.
+    pub fn ordinary_duration(
+        global: Duration,
+        outgoing_exit: Option<u16>,
+        incoming_entry: Option<u16>,
+    ) -> Duration {
+        if global.is_zero() {
+            return Duration::ZERO;
+        }
+        shortest_declared(outgoing_exit, incoming_entry)
+            .map_or(global, |ms| Duration::from_millis(u64::from(ms)))
+    }
+}
+
+fn shortest_declared(exit: Option<u16>, entry: Option<u16>) -> Option<u16> {
+    [exit, entry].into_iter().flatten().min()
+}
+
+/// Transition declarations for each built-in pose with configurable timing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PoseTransitions {
+    pub idle: PerformanceTransitions,
+    pub walk: PerformanceTransitions,
+    pub sit_down: PerformanceTransitions,
+    pub sitting: PerformanceTransitions,
+    pub stand_up: PerformanceTransitions,
+    pub pet: PerformanceTransitions,
+}
+
+impl PoseTransitions {
+    pub const NONE: Self = Self {
+        idle: PerformanceTransitions {
+            entry_ms: None,
+            exit_ms: None,
+        },
+        walk: PerformanceTransitions {
+            entry_ms: None,
+            exit_ms: None,
+        },
+        sit_down: PerformanceTransitions {
+            entry_ms: None,
+            exit_ms: None,
+        },
+        sitting: PerformanceTransitions {
+            entry_ms: None,
+            exit_ms: None,
+        },
+        stand_up: PerformanceTransitions {
+            entry_ms: None,
+            exit_ms: None,
+        },
+        pet: PerformanceTransitions {
+            entry_ms: None,
+            exit_ms: None,
+        },
+    };
+
+    fn get(self, pose: Pose) -> PerformanceTransitions {
+        match pose {
+            Pose::Idle => self.idle,
+            Pose::Walk => self.walk,
+            Pose::SitDown => self.sit_down,
+            Pose::Sitting => self.sitting,
+            Pose::StandUp => self.stand_up,
+            Pose::Pet => self.pet,
+            Pose::Held | Pose::Reaction(_) => PerformanceTransitions::default(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResolvedReaction {
     pub handle: ReactionHandle,
@@ -89,6 +176,7 @@ pub struct ResolvedReaction {
     pub cooldown: Duration,
     /// Overlay channels the performance allows.
     pub channels: ChannelMask,
+    pub transitions: PerformanceTransitions,
 }
 
 // A `Copy` result resolved once per request; boxing would give that up.
@@ -168,6 +256,7 @@ pub struct Capabilities {
     /// Declared overlay channels, at most eight. Zero disables overlays.
     pub overlay_channels: u8,
     pub pose_channels: PoseChannels,
+    pub pose_transitions: PoseTransitions,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -208,6 +297,20 @@ impl Capabilities {
             || (self.overlay_channels > 0 && !self.reactions)
         {
             return Err("Invalid direct overlay channels".into());
+        }
+        let poses = self.pose_transitions;
+        if ![
+            poses.idle,
+            poses.walk,
+            poses.sit_down,
+            poses.sitting,
+            poses.stand_up,
+            poses.pet,
+        ]
+        .into_iter()
+        .all(PerformanceTransitions::valid)
+        {
+            return Err("Invalid direct performance transition duration".into());
         }
         Ok(())
     }
@@ -507,6 +610,7 @@ pub(crate) struct Intentional {
     active: Option<Active>,
     planned: Selection,
     planned_finite: Option<Duration>,
+    planned_exit_ms: Option<u16>,
     /// Overlay channels allowed by `planned`; none on the Back view.
     planned_channels: ChannelMask,
     overlays: Overlays,
@@ -515,12 +619,12 @@ pub(crate) struct Intentional {
     committed: Option<Committed>,
     started_at: Option<Duration>,
     restoring: bool,
-    /// Configured transition length; zero keeps every selection a hard cut.
+    /// Default ordinary transition length; zero disables ordinary blends.
     transition_duration: Duration,
     /// Blend into `planned`, derived only from `submitted`.
     transition: Option<Transition>,
-    /// A physical reset awaits its first committed frame. Until then no
-    /// selection may blend out of the pose before the reset.
+    /// A physical reset or release cut awaits its first committed frame.
+    /// Until then no selection may blend out of the pre-cut pose.
     pending_hard_cut: bool,
     // Present only while the sole ordinary directed request awaits settlement.
     deferred: Option<(u64, Command)>,
@@ -534,6 +638,7 @@ impl Intentional {
     pub(crate) fn replay_source(&mut self, source: Selection) -> Result<(), HostError> {
         self.planned = source;
         self.planned_finite = self.finite_duration(source.pose);
+        self.planned_exit_ms = self.capabilities.pose_transitions.get(source.pose).exit_ms;
         self.returned(source, Duration::ZERO, Instant::now())
     }
 }
@@ -559,6 +664,7 @@ impl Intentional {
             active: None,
             planned: Selection::default(),
             planned_finite: None,
+            planned_exit_ms: capabilities.pose_transitions.idle.exit_ms,
             planned_channels: capabilities.pose_channels.idle,
             overlays: Overlays::default(),
             submitted: Selection::default(),
@@ -597,18 +703,39 @@ impl Intentional {
         facing: Facing,
         view: View,
         phase: Duration,
-        finite: Option<Duration>,
-        channels: ChannelMask,
+        performance: (Option<Duration>, ChannelMask, PerformanceTransitions),
+        release_selection: bool,
     ) -> Result<(), HostError> {
-        if (view, facing) != (self.submitted.view, self.submitted.facing) && pose != Pose::Held {
+        let (finite, channels, transitions) = performance;
+        let same_orientation = (self.submitted.view, self.submitted.facing) == (view, facing);
+        if !same_orientation && pose != Pose::Held {
             self.clear_grip();
         }
-        let duration = if pose == Pose::Held {
+        let outgoing_exit = self.committed.and_then(|frame| frame.visible_exit_ms);
+        let duration = if self.committed.is_none()
+            || !self.capabilities.transitions
+            || !same_orientation
+            || self.pending_hard_cut
+            || pose == Pose::Held
+        {
             Duration::ZERO
-        } else if self.grip.is_some() {
+        } else if release_selection {
             GRIP_TIME
+        } else if self.exiting() {
+            if shortest_declared(outgoing_exit, transitions.entry_ms) == Some(0) {
+                self.clear_grip();
+                // A superseding selection still has the pre-cut Held source.
+                self.pending_hard_cut = true;
+                Duration::ZERO
+            } else {
+                GRIP_TIME
+            }
         } else {
-            self.transition_duration
+            PerformanceTransitions::ordinary_duration(
+                self.transition_duration,
+                outgoing_exit,
+                transitions.entry_ms,
+            )
         };
         self.planned = Selection {
             response: Default::default(),
@@ -626,6 +753,7 @@ impl Intentional {
             overlays: OverlaySamples::default(),
         };
         self.planned_finite = finite;
+        self.planned_exit_ms = transitions.exit_ms;
         if view == View::Back {
             self.planned_channels = ChannelMask::NONE;
             self.overlays.clear();
@@ -636,11 +764,7 @@ impl Intentional {
         self.started_at = None;
         self.transition = self
             .committed
-            .filter(|_| {
-                !duration.is_zero()
-                    && !self.pending_hard_cut
-                    && (self.submitted.view, self.submitted.facing) == (view, facing)
-            })
+            .filter(|_| !duration.is_zero())
             .map(|committed| {
                 Transition::from_committed(self.submitted, committed, duration, finite)
             });
@@ -650,7 +774,18 @@ impl Intentional {
     fn front(&mut self, pose: Pose, facing: Facing) -> Result<(), HostError> {
         let finite = self.finite_duration(pose);
         let channels = self.pose_channels(pose);
-        self.select(pose, facing, View::Front, Duration::ZERO, finite, channels)
+        self.select(
+            pose,
+            facing,
+            View::Front,
+            Duration::ZERO,
+            (
+                finite,
+                channels,
+                self.capabilities.pose_transitions.get(pose),
+            ),
+            false,
+        )
     }
 
     /// Channels of a built-in pose. A reaction's come from its resolution.
@@ -884,6 +1019,7 @@ impl Intentional {
                 if resolved.duration.is_zero()
                     || resolved.duration > MAX_REACTION_DURATION
                     || resolved.cooldown > MAX_REACTION_COOLDOWN
+                    || !resolved.transitions.valid()
                     || !resolved.channels.within(self.capabilities.overlay_channels)
                     || resolved
                         .rule_id
@@ -997,11 +1133,19 @@ impl Intentional {
         if !unchanged_walk {
             // The admitted action is not active yet, so a reaction's duration
             // comes from its own resolution.
-            let (finite, channels) = match reaction {
-                Some(resolved) => (Some(resolved.duration), resolved.channels),
-                None => (self.finite_duration(pose), self.pose_channels(pose)),
+            let performance = match reaction {
+                Some(resolved) => (
+                    Some(resolved.duration),
+                    resolved.channels,
+                    resolved.transitions,
+                ),
+                None => (
+                    self.finite_duration(pose),
+                    self.pose_channels(pose),
+                    self.capabilities.pose_transitions.get(pose),
+                ),
             };
-            self.select(pose, facing, view, phase, finite, channels)?;
+            self.select(pose, facing, view, phase, performance, false)?;
         }
         self.finish(Terminal::Cancelled("superseded"), now);
         self.restoring = false;
@@ -1244,7 +1388,18 @@ impl Intentional {
             start: None,
         });
         self.restoring = true;
-        self.front(Pose::Idle, self.submitted.facing)
+        self.select(
+            Pose::Idle,
+            self.submitted.facing,
+            View::Front,
+            Duration::ZERO,
+            (
+                None,
+                self.pose_channels(Pose::Idle),
+                self.capabilities.pose_transitions.idle,
+            ),
+            true,
+        )
     }
     pub(crate) fn reset_standing(&mut self, reason: &'static str) -> Result<(), HostError> {
         self.reject_deferred(reason);
@@ -1343,8 +1498,25 @@ impl Intentional {
         // First, so a successor selected below sees what this frame showed.
         self.overlays.returned(&selection.overlays, pose_time)?;
         let planned = selection.id == self.planned.id;
+        let visible_exit_ms = match selection
+            .transition
+            .and_then(|expr| expr.zero_weight_source())
+        {
+            Some(source) => match self.transition.filter(|_| planned) {
+                Some(blend) => blend.source_exit_ms,
+                None => self.capabilities.pose_transitions.get(source).exit_ms,
+            },
+            None if planned => self.planned_exit_ms,
+            None => {
+                self.capabilities
+                    .pose_transitions
+                    .get(selection.pose)
+                    .exit_ms
+            }
+        };
         self.committed = Some(Committed {
             pose_time,
+            visible_exit_ms,
             finite: if planned {
                 self.planned_finite
             } else {
@@ -1421,7 +1593,14 @@ impl Intentional {
                     .map(|walk| (walk.facing, walk.view))
                 {
                     let channels = self.pose_channels(Pose::Walk);
-                    self.select(Pose::Walk, facing, view, Duration::ZERO, None, channels)?;
+                    self.select(
+                        Pose::Walk,
+                        facing,
+                        view,
+                        Duration::ZERO,
+                        (None, channels, self.capabilities.pose_transitions.walk),
+                        false,
+                    )?;
                 } else {
                     self.finish(Terminal::Completed, now);
                 }
@@ -1515,6 +1694,7 @@ mod tests {
         standing_pet: false,
         transitions: false,
         overlay_channels: 0,
+        pose_transitions: crate::direct::PoseTransitions::NONE,
         pose_channels: PoseChannels::NONE,
     };
 
@@ -2024,6 +2204,7 @@ mod tests {
             rule_id: rule.map(ReactionRuleId),
             duration: FINITE,
             cooldown,
+            transitions: Default::default(),
             channels: ChannelMask::NONE,
         })
     }
@@ -2312,6 +2493,7 @@ mod tests {
                 rule_id: rule.map(ReactionRuleId),
                 duration,
                 cooldown,
+                transitions: Default::default(),
                 channels: ChannelMask::NONE,
             })]);
             assert!(intent
@@ -2332,6 +2514,7 @@ mod tests {
             rule_id: Some(ReactionRuleId(MAX_REACTION_RULES - 1)),
             duration: MAX_REACTION_DURATION,
             cooldown: MAX_REACTION_COOLDOWN,
+            transitions: Default::default(),
             channels: ChannelMask::NONE,
         })]);
         assert!(matches!(

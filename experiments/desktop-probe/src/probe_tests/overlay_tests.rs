@@ -26,6 +26,7 @@ const CAPS: Capabilities = Capabilities {
     standing_pet: true,
     transitions: true,
     overlay_channels: 2,
+    pose_transitions: crate::direct::PoseTransitions::NONE,
     pose_channels: PoseChannels {
         idle: BOTH,
         walk: ONLY_GAZE,
@@ -136,6 +137,7 @@ impl Rig {
                 duration: FINITE,
                 cooldown: Duration::ZERO,
                 channels,
+                transitions: Default::default(),
             }),
         );
         assert!(matches!(outcome, Ok(AdmitOutcome::Accepted(_))));
@@ -560,6 +562,7 @@ fn invalid_resolutions_change_nothing() {
         rule_id: None,
         duration: FINITE,
         cooldown: Duration::ZERO,
+        transitions: Default::default(),
         channels: ChannelMask(0b100),
     });
     assert!(rig
@@ -585,6 +588,7 @@ fn capabilities_bound_channels_and_a_reversed_clock_fails() {
             ..CAPS
         },
         Capabilities {
+            pose_transitions: crate::direct::PoseTransitions::NONE,
             pose_channels: masks,
             ..CAPS
         },
@@ -605,6 +609,7 @@ fn capabilities_bound_channels_and_a_reversed_clock_fails() {
     }
     Capabilities {
         overlay_channels: 8,
+        pose_transitions: crate::direct::PoseTransitions::NONE,
         pose_channels: PoseChannels {
             idle: ChannelMask(0xff),
             ..PoseChannels::NONE
@@ -666,6 +671,7 @@ fn random_sequences_only_emit_frames_the_evaluator_accepts() {
                             rule_id: None,
                             duration: FINITE,
                             cooldown: Duration::ZERO,
+                            transitions: Default::default(),
                             channels: ChannelMask::NONE,
                         }))
                     },

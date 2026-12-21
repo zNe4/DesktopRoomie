@@ -481,6 +481,317 @@ impl Replay {
 }
 #[cfg(test)]
 mod tests {
+    fn authored_release(
+        global: u64,
+        idle: (Option<u16>, Option<u16>),
+        pet: (Option<u16>, Option<u16>),
+        pet_ms: u64,
+        period_ms: u64,
+    ) -> Replay {
+        authored_release_with_walk(global, idle, pet, pet_ms, period_ms, None)
+    }
+
+    fn authored_release_with_walk(
+        global: u64,
+        idle: (Option<u16>, Option<u16>),
+        pet: (Option<u16>, Option<u16>),
+        pet_ms: u64,
+        period_ms: u64,
+        walk_entry: Option<u16>,
+    ) -> Replay {
+        use direct::{PerformanceTransitions, PoseTransitions};
+        let settings = |(entry_ms, exit_ms)| PerformanceTransitions { entry_ms, exit_ms };
+        let mut springs = [None; 8];
+        springs[0] = Some(Spring {
+            hz: 2.0,
+            damping: 0.5,
+            vertical: false,
+        });
+        let caps = direct::Capabilities {
+            springs,
+            held_pins: Some([[206, 137], [173, 137]]),
+            walk_edges_per_second: 0.5,
+            posture: None,
+            pet: Some(Duration::from_millis(pet_ms)),
+            reactions: false,
+            idle_cue_standing: false,
+            idle_cue_sitting: false,
+            seated_pet: false,
+            standing_pet: false,
+            transitions: true,
+            overlay_channels: 0,
+            pose_channels: direct::PoseChannels::NONE,
+            pose_transitions: PoseTransitions {
+                idle: settings(idle),
+                walk: settings((walk_entry, None)),
+                pet: settings(pet),
+                ..PoseTransitions::NONE
+            },
+        };
+        let mut replay = Replay::new(
+            caps,
+            direct::Selection::default(),
+            380,
+            [0, 0, 1800, 900],
+            [300, 200],
+            true,
+        )
+        .unwrap();
+        replay.intent = replay
+            .intent
+            .with_transitions(Duration::from_millis(global));
+        replay.set_period(Duration::from_millis(period_ms));
+        replay
+            .input(Duration::from_millis(1), "press", [320, 230])
+            .unwrap();
+        replay
+            .input(Duration::from_millis(2), "grab", [330, 230])
+            .unwrap();
+        replay.frame(Duration::from_millis(20)).unwrap();
+        replay
+            .input(Duration::from_millis(21), "move", [450, 230])
+            .unwrap();
+        replay.frame(Duration::from_millis(40)).unwrap();
+        replay
+            .input(Duration::from_millis(41), "release", [450, 230])
+            .unwrap();
+        replay
+    }
+
+    fn pet_during_release(replay: &mut Replay) {
+        admit_held_test_action(
+            replay,
+            intentional::Command::Pet,
+            intentional::ActionOrigin::Popup,
+        );
+    }
+
+    fn admit_held_test_action(
+        replay: &mut Replay,
+        command: intentional::Command,
+        origin: intentional::ActionOrigin,
+    ) {
+        let host = intentional::Admission {
+            origin: replay.origin,
+            bounds: replay.bounds,
+            ground: false,
+            paused: false,
+            ready: true,
+        };
+        let result = replay
+            .intent
+            .admit(command, origin, host, &mut intentional::no_reactions)
+            .unwrap();
+        assert!(
+            matches!(result, intentional::AdmitOutcome::Accepted(_)),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn authored_held_release_preserves_pose_pin_and_spring_response() {
+        let ms = Duration::from_millis;
+        let none = (None, None);
+        for global in [0, 1, 150, 250, 500] {
+            for declaration in [0, 1, 80, 500] {
+                let settings = (Some(declaration), Some(declaration));
+                let mut baseline = authored_release(global, none, none, 1000, 20);
+                let mut authored = authored_release(global, settings, settings, 1000, 20);
+                for t in (60..=340).step_by(20) {
+                    let expected = baseline.frame(ms(t)).unwrap();
+                    assert_eq!(authored.frame(ms(t)).unwrap(), expected);
+                    if t == 60 {
+                        assert_ne!(expected.0.response.samples[0], [0, 0]);
+                        assert_eq!(expected.0.response.envelope, 1_000_000);
+                    }
+                }
+            }
+            for offset in (0..=260).step_by(20) {
+                let mut baseline = authored_release(global, none, none, 1000, 20);
+                for t in (60..40 + offset + 1).step_by(20) {
+                    baseline.frame(ms(t)).unwrap();
+                }
+                pet_during_release(&mut baseline);
+                let run = |idle, pet| {
+                    let mut replay = authored_release(global, idle, pet, 1000, 20);
+                    for t in (60..40 + offset + 1).step_by(20) {
+                        replay.frame(ms(t)).unwrap();
+                    }
+                    pet_during_release(&mut replay);
+                    replay
+                };
+                for value in [1, 80, 500] {
+                    let mut authored = run((None, Some(value)), (Some(value), None));
+                    let mut legacy = authored_release(global, none, none, 1000, 20);
+                    for t in (60..40 + offset + 1).step_by(20) {
+                        legacy.frame(ms(t)).unwrap();
+                    }
+                    pet_during_release(&mut legacy);
+                    for t in (60 + offset..=320 + offset).step_by(20) {
+                        assert_eq!(authored.frame(ms(t)).unwrap(), legacy.frame(ms(t)).unwrap());
+                    }
+                }
+                let cut = |idle, pet| {
+                    let mut replay = run(idle, pet);
+                    let frame = replay.frame(ms(60 + offset)).unwrap().0;
+                    assert_eq!(frame.pose, direct::Pose::Pet);
+                    assert_eq!(frame.transition, None);
+                    assert_eq!(frame.pin_weight, None);
+                    assert_eq!(frame.response, Response::default());
+                    assert!(!replay.intent.exiting());
+                };
+                cut(none, (Some(0), None));
+                if offset >= 40 {
+                    cut((None, Some(0)), (Some(500), None));
+                } else {
+                    let mut invisible_idle = run((None, Some(0)), none);
+                    assert_eq!(
+                        invisible_idle.frame(ms(60 + offset)).unwrap(),
+                        baseline.frame(ms(60 + offset)).unwrap()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn superseded_release_cut_cannot_blend_from_detached_held() {
+        use intentional::{ActionOrigin, Command};
+        let ms = Duration::from_millis;
+        let none = (None, None);
+        for release_frames in [0, 3] {
+            let mut replay = authored_release(250, none, (Some(0), None), 1000, 20);
+            let mut now = 40;
+            for _ in 0..release_frames {
+                now += 20;
+                let frame = replay.frame(ms(now)).unwrap().0;
+                assert!(frame.transition.is_some() && frame.pin_weight.is_some());
+            }
+            let shown = replay.frame(ms(now)).unwrap().0;
+
+            pet_during_release(&mut replay);
+            // A retained redraw still shows the last committed frame.
+            assert_eq!(replay.frame(ms(now)).unwrap().0, shown);
+            assert!(!replay.intent.grip_active());
+            replay.intent.interrupt("visibility lifecycle").unwrap();
+
+            let restored = replay.frame(ms(now + 20)).unwrap().0;
+            assert_eq!(restored.pose, direct::Pose::Idle);
+            assert_eq!(restored.transition, None);
+            assert_eq!(restored.pin_weight, None);
+            assert_eq!(restored.response, Response::default());
+
+            let target = Point::new(replay.origin.x - 50, replay.origin.y);
+            admit_held_test_action(&mut replay, Command::Walk(target), ActionOrigin::Developer);
+            let walk = replay.frame(ms(now + 40)).unwrap().0;
+            assert_eq!(walk.transition.unwrap().base.pose, direct::Pose::Idle);
+            assert_eq!(walk.pin_weight, None);
+        }
+    }
+
+    #[test]
+    fn stopping_an_unseen_walk_keeps_a_release_cut_pending() {
+        use intentional::{ActionOrigin, Command};
+        let ms = Duration::from_millis;
+        for entry_ms in [None, Some(0)] {
+            let mut replay =
+                authored_release_with_walk(250, (None, None), (None, None), 1000, 20, entry_ms);
+            replay.frame(ms(60)).unwrap();
+            replay.frame(ms(80)).unwrap();
+            let target = Point::new(replay.origin.x - 50, replay.origin.y);
+            admit_held_test_action(&mut replay, Command::Walk(target), ActionOrigin::Developer);
+            admit_held_test_action(&mut replay, Command::Stop, ActionOrigin::Developer);
+            let idle = replay.frame(ms(100)).unwrap().0;
+            assert_eq!(idle.pose, direct::Pose::Idle);
+            if entry_ms == Some(0) {
+                assert_eq!(idle.transition, None);
+                assert_eq!(idle.pin_weight, None);
+                assert_eq!(idle.response, Response::default());
+            } else {
+                assert_eq!(idle.transition.unwrap().base.pose, direct::Pose::Held);
+                assert!(idle.pin_weight.is_some());
+                assert!(idle.response.envelope > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn release_exemptions_follow_the_committed_frame_and_do_not_leak() {
+        let ms = Duration::from_millis;
+        let none = (None, None);
+        for global in [0, 250] {
+            // At 3 FPS the grip still owns selection until a completion frame commits.
+            let mut slow = authored_release(global, (None, Some(80)), (Some(80), None), 1000, 333);
+            slow.frame(ms(373)).unwrap();
+            assert!(slow.intent.exiting());
+            let next = slow.intent.sample(ms(706), ms(333)).unwrap();
+            assert!(next.pin_weight.is_none());
+            assert!(slow.intent.exiting());
+            pet_during_release(&mut slow);
+            let replacement = slow.frame(ms(706)).unwrap().0;
+            assert_eq!(
+                replacement.transition.unwrap().stages[0].unwrap().duration,
+                ms(250)
+            );
+            assert_eq!(replacement.response, Response::default());
+            assert!(!slow.intent.exiting());
+
+            let mut short = authored_release(global, (Some(0), None), none, 80, 20);
+            short.frame(ms(60)).unwrap();
+            pet_during_release(&mut short);
+            short.frame(ms(80)).unwrap();
+            short.frame(ms(160)).unwrap();
+            let second_idle = short.frame(ms(180)).unwrap().0;
+            assert_eq!(second_idle.pose, direct::Pose::Idle);
+            assert_eq!(second_idle.transition, None);
+            assert_eq!(second_idle.pin_weight, None);
+            assert_eq!(second_idle.response, Response::default());
+
+            let mut interrupted = authored_release(global, (Some(500), Some(500)), none, 1000, 20);
+            interrupted.frame(ms(60)).unwrap();
+            interrupted
+                .intent
+                .interrupt("visibility lifecycle")
+                .unwrap();
+            let frame = interrupted.frame(ms(80)).unwrap().0;
+            assert_eq!(frame.transition, None);
+            assert_eq!(frame.pin_weight, None);
+            assert_eq!(frame.response, Response::default());
+
+            let mut late = authored_release(global, (Some(80), None), (Some(80), None), 80, 20);
+            late.frame(ms(60)).unwrap();
+            late.frame(ms(300)).unwrap();
+            pet_during_release(&mut late);
+            let replacement = late.frame(ms(305)).unwrap().0;
+            assert!(replacement.transition.is_some());
+            late.frame(ms(325)).unwrap();
+            assert!(!late.intent.exiting());
+            late.frame(ms(385)).unwrap();
+            let idle = late.frame(ms(405)).unwrap().0;
+            assert_eq!(idle.pose, direct::Pose::Idle);
+            assert_eq!(idle.pin_weight, None);
+            assert_eq!(
+                idle.transition
+                    .map(|blend| blend.stages[0].unwrap().duration),
+                (global != 0).then_some(ms(80))
+            );
+
+            let mut ended =
+                authored_release(global, (Some(0), Some(80)), (Some(80), None), 400, 20);
+            ended.frame(ms(60)).unwrap();
+            ended.frame(ms(310)).unwrap();
+            pet_during_release(&mut ended);
+            let pet = ended.frame(ms(330)).unwrap().0;
+            let expected = (global != 0).then_some(ms(80));
+            assert_eq!(
+                pet.transition.map(|expr| expr.stages[0].unwrap().duration),
+                expected
+            );
+            ended.frame(ms(730)).unwrap();
+            assert_eq!(ended.frame(ms(750)).unwrap().0.transition, None);
+        }
+    }
+
     #[test]
     fn release_overhang_drains_and_returns_without_frames() {
         for ground in [false, true] {
@@ -588,6 +899,7 @@ mod tests {
             standing_pet: false,
             transitions: true,
             overlay_channels: 0,
+            pose_transitions: crate::direct::PoseTransitions::NONE,
             pose_channels: direct::PoseChannels::NONE,
         };
         let mut r = ProbeRuntime::test_input_enabled();

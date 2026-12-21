@@ -1775,6 +1775,7 @@ mod held_reconciliation {
                 standing_pet: false,
                 transitions: true,
                 overlay_channels: 0,
+                pose_transitions: crate::direct::PoseTransitions::NONE,
                 pose_channels: crate::direct::PoseChannels::NONE,
             };
             let dt = Duration::from_millis(7);

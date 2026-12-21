@@ -51,6 +51,20 @@ pub struct TransitionExpr {
 }
 
 impl TransitionExpr {
+    /// The pose under a zero-weight top stage supplied the visible frame.
+    pub(crate) fn zero_weight_source(self) -> Option<Pose> {
+        let top = usize::from(self.stage_count).checked_sub(1)?;
+        let stage = self.stages.get(top).copied().flatten()?;
+        if !stage.elapsed.is_zero() {
+            return None;
+        }
+        Some(if top == 0 {
+            self.base.pose
+        } else {
+            self.stages[top - 1]?.to.pose
+        })
+    }
+
     /// The expression that blends one pose into another.
     pub fn new(base: PoseLeaf, stage: BlendStage) -> Self {
         Self {
@@ -109,6 +123,7 @@ enum Source {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Transition {
     source: Source,
+    pub(crate) source_exit_ms: Option<u16>,
     duration: Duration,
 }
 
@@ -118,6 +133,7 @@ pub(crate) struct Transition {
 pub(crate) struct Committed {
     pub pose_time: Duration,
     pub finite: Option<Duration>,
+    pub visible_exit_ms: Option<u16>,
 }
 
 impl Transition {
@@ -142,6 +158,7 @@ impl Transition {
         };
         Self {
             source,
+            source_exit_ms: committed.visible_exit_ms,
             duration: incoming_finite.map_or(configured, |end| configured.min(end)),
         }
     }

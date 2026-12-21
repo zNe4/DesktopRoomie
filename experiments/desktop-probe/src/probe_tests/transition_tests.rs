@@ -22,6 +22,7 @@ const CAPS: Capabilities = Capabilities {
     standing_pet: false,
     transitions: true,
     overlay_channels: 0,
+    pose_transitions: crate::direct::PoseTransitions::NONE,
     pose_channels: PoseChannels::NONE,
 };
 const REACT: Capabilities = Capabilities {
@@ -115,12 +116,7 @@ fn check(selection: Selection) {
         if let Some(stage) = stage {
             assert!(
                 stage.elapsed < stage.duration
-                    && stage.duration
-                        <= if selection.pin_weight.is_some() {
-                            GRIP_TIME
-                        } else {
-                            CONFIGURED
-                        }
+                    && stage.duration <= crate::transition::MAX_TRANSITION_DURATION
             );
         }
     }
@@ -255,6 +251,7 @@ fn short_reaction_bounds_its_own_blend_and_keeps_one_resolution() {
                     rule_id: None,
                     duration,
                     cooldown: Duration::ZERO,
+                    transitions: Default::default(),
                     channels: ChannelMask::NONE,
                 }))
             },
@@ -294,6 +291,7 @@ fn interrupted_reaction_clamps_its_live_phase_to_the_resolved_duration() {
                     rule_id: None,
                     duration: ms(200),
                     cooldown: Duration::ZERO,
+                    transitions: Default::default(),
                     channels: ChannelMask::NONE,
                 }))
             },
@@ -390,6 +388,7 @@ fn routine_cue_path_fits_four_leaves() {
                     rule_id: None,
                     duration: FINITE,
                     cooldown: Duration::ZERO,
+                    transitions: Default::default(),
                     channels: ChannelMask::NONE,
                 }))
             })
@@ -588,10 +587,9 @@ fn scripted_chain_has_exact_stages() {
 /// continuous even then.
 #[test]
 fn transitions_never_change_semantics_and_start_from_the_committed_pose() {
-    let mut state = 0x5eed_u64;
-    let mut next = |bound: u64| {
-        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = state;
+    let next_value = |state: &mut u64, bound: u64| {
+        *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = *state;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         (z ^ (z >> 31)) % bound
@@ -600,6 +598,29 @@ fn transitions_never_change_semantics_and_start_from_the_committed_pose() {
         transitions: false,
         ..CAPS
     };
+    let mut declaration_seed = 0xd13_u64;
+    let mut setting = || PerformanceTransitions {
+        entry_ms: [None, Some(0), Some(1), Some(80), Some(250), Some(500)]
+            [next_value(&mut declaration_seed, 6) as usize],
+        exit_ms: [None, Some(0), Some(1), Some(80), Some(250), Some(500)]
+            [next_value(&mut declaration_seed, 6) as usize],
+    };
+    let mut authored = Rig::new(
+        Capabilities {
+            pose_transitions: PoseTransitions {
+                idle: setting(),
+                walk: setting(),
+                sit_down: setting(),
+                sitting: setting(),
+                stand_up: setting(),
+                pet: setting(),
+            },
+            ..CAPS
+        },
+        CONFIGURED,
+    );
+    let mut state = 0x5eed_u64;
+    let mut next = |bound| next_value(&mut state, bound);
     let mut on = Rig::new(CAPS, CONFIGURED);
     let mut controls = [
         Rig::new(CAPS, Duration::ZERO),
@@ -644,6 +665,24 @@ fn transitions_never_change_semantics_and_start_from_the_committed_pose() {
             (outcome, selection, reset)
         };
         let (outcome, selection, reset) = step(&mut on);
+        let (declared_outcome, declared, declared_reset) = step(&mut authored);
+        assert_eq!((declared_outcome, declared_reset), (outcome, reset));
+        assert_eq!(
+            Selection {
+                transition: None,
+                ..declared
+            },
+            Selection {
+                transition: None,
+                ..selection
+            }
+        );
+        assert_eq!(
+            (authored.intent.posture, authored.intent.restoring),
+            (on.intent.posture, on.intent.restoring)
+        );
+        assert_eq!(authored.intent.cooldowns, on.intent.cooldowns);
+
         for control in &mut controls {
             let (other_outcome, other, _) = step(control);
             assert_eq!(other.transition, None);
@@ -804,5 +843,196 @@ fn absent_grip_retains_ordinary_drag_offset_and_release() {
             Point::new(1600 - edge, 1080 - edge)
         );
         assert!(!r.carry.active());
+    }
+}
+
+#[test]
+fn authored_duration_matrix_obeys_precedence_and_finite_length() {
+    let settings = [None, Some(0), Some(1), Some(80), Some(250), Some(500)];
+    for exit_ms in settings {
+        for entry_ms in settings {
+            for global in [0, 150, 250, 500] {
+                for finite in [40, 600] {
+                    let caps = Capabilities {
+                        pet: Some(ms(finite)),
+                        pose_transitions: PoseTransitions {
+                            idle: PerformanceTransitions {
+                                entry_ms: None,
+                                exit_ms,
+                            },
+                            pet: PerformanceTransitions {
+                                entry_ms,
+                                exit_ms: None,
+                            },
+                            ..PoseTransitions::NONE
+                        },
+                        ..CAPS
+                    };
+                    caps.validate().unwrap();
+                    let mut rig = Rig::new(caps, ms(global));
+                    rig.frame(PERIOD);
+                    rig.admit(Command::Pet, ActionOrigin::Popup);
+                    let frame = rig.frame(PERIOD);
+                    let expected = if global == 0 || exit_ms == Some(0) || entry_ms == Some(0) {
+                        0
+                    } else {
+                        match (exit_ms, entry_ms) {
+                            (Some(exit), Some(entry)) => u64::from(exit.min(entry)),
+                            (Some(only), None) | (None, Some(only)) => u64::from(only),
+                            (None, None) => global,
+                        }
+                        .min(finite)
+                    };
+                    if expected == 0 {
+                        assert_eq!((frame.pose, frame.transition), (Pose::Pet, None));
+                    } else {
+                        assert_eq!(top(frame).duration, ms(expected));
+                        assert_eq!(top(frame).elapsed, Duration::ZERO);
+                        assert_eq!(rig.frame(ms(expected)).transition, None);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn transit_idle_exit_only_applies_after_a_visible_idle_frame() {
+    for (stand_exit, idle_entry, idle_exit, walk_entry, displayed_idle, expected) in [
+        (None, None, Some(0), None, false, Some(250)),
+        (None, Some(0), None, None, true, Some(250)),
+        (Some(0), None, None, None, true, Some(250)),
+        (Some(400), Some(0), Some(40), None, true, Some(40)),
+        (None, None, Some(0), Some(0), false, None),
+    ] {
+        let caps = Capabilities {
+            pose_transitions: PoseTransitions {
+                idle: PerformanceTransitions {
+                    entry_ms: idle_entry,
+                    exit_ms: idle_exit,
+                },
+                stand_up: PerformanceTransitions {
+                    entry_ms: None,
+                    exit_ms: stand_exit,
+                },
+                walk: PerformanceTransitions {
+                    entry_ms: walk_entry,
+                    exit_ms: None,
+                },
+                ..PoseTransitions::NONE
+            },
+            ..CAPS
+        };
+        let mut rig = Rig::new(caps, ms(250));
+        rig.frame(PERIOD);
+        rig.admit(Command::Sit, ActionOrigin::Popup);
+        rig.frame(PERIOD);
+        rig.frame(FINITE);
+        rig.frame(PERIOD);
+        rig.frame(FINITE);
+        rig.admit(LEFT, ActionOrigin::Developer);
+        rig.frame(PERIOD);
+        rig.frame(FINITE);
+        let idle = rig.frame(PERIOD);
+        assert_eq!(idle.pose, Pose::Idle);
+        assert_eq!(idle.transition.is_none(), displayed_idle);
+        let walk = rig.frame(PERIOD);
+        assert_eq!(walk.pose, Pose::Walk);
+        assert_eq!(
+            walk.transition.map(|_| top(walk).duration),
+            expected.map(ms)
+        );
+        if expected.is_some() {
+            assert_eq!(
+                walk.transition.unwrap().base.pose,
+                if displayed_idle {
+                    Pose::Idle
+                } else {
+                    Pose::StandUp
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn host_rejects_out_of_range_durations_on_both_routes() {
+    for transitions in [
+        PerformanceTransitions {
+            entry_ms: Some(501),
+            exit_ms: None,
+        },
+        PerformanceTransitions {
+            entry_ms: None,
+            exit_ms: Some(u16::MAX),
+        },
+    ] {
+        assert!(Capabilities {
+            pose_transitions: PoseTransitions {
+                idle: transitions,
+                ..PoseTransitions::NONE
+            },
+            ..CAPS
+        }
+        .validate()
+        .is_err());
+        let mut rig = Rig::started(REACT);
+        let result = rig.intent.admit(
+            Command::Poke,
+            ActionOrigin::Click,
+            host(),
+            &mut |_, _, _, _| {
+                Ok(ReactionResolution::Resolved(ResolvedReaction {
+                    handle: ReactionHandle(1),
+                    rule_id: None,
+                    duration: FINITE,
+                    cooldown: Duration::ZERO,
+                    channels: ChannelMask::NONE,
+                    transitions,
+                }))
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(rig.frame(PERIOD).pose, Pose::Idle);
+    }
+}
+
+#[test]
+fn authored_short_blends_keep_the_first_outgoing_frame_at_each_rate() {
+    for hz in [4, 15, 30, 60, 144] {
+        let period = Duration::from_secs(1) / hz;
+        for entry in [0, 1, period.as_millis() as u16, 80, 250] {
+            let caps = Capabilities {
+                pose_transitions: PoseTransitions {
+                    pet: PerformanceTransitions {
+                        entry_ms: Some(entry),
+                        exit_ms: None,
+                    },
+                    ..PoseTransitions::NONE
+                },
+                ..CAPS
+            };
+            let mut rig = Rig::new(caps, ms(1));
+            rig.frame(period);
+            rig.admit(Command::Pet, ActionOrigin::Popup);
+            let first = rig.frame(period);
+            if entry == 0 {
+                assert!(first.transition.is_none());
+                continue;
+            }
+            assert_eq!(
+                (top(first).elapsed, top(first).duration),
+                (Duration::ZERO, ms(entry.into()))
+            );
+            let frames = (ms(entry.into()).as_nanos().div_ceil(period.as_nanos())) as usize;
+            for n in 1..=frames {
+                let sample = rig.frame(period);
+                assert_eq!(
+                    sample.transition.is_some(),
+                    n < frames,
+                    "{hz} Hz, {entry} ms, frame {n}"
+                );
+            }
+        }
     }
 }

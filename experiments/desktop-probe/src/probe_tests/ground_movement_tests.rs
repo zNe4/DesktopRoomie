@@ -896,6 +896,7 @@ fn enable_intent(runtime: &mut ProbeRuntime) {
             standing_pet: false,
             transitions: false,
             overlay_channels: 0,
+            pose_transitions: crate::direct::PoseTransitions::NONE,
             pose_channels: direct::PoseChannels::NONE,
         },
         0,
@@ -1249,6 +1250,7 @@ fn semantic_redundant_layout_retention_requires_a_walk_and_settled_obligations()
                 standing_pet: false,
                 transitions: false,
                 overlay_channels: 0,
+                pose_transitions: crate::direct::PoseTransitions::NONE,
                 pose_channels: direct::PoseChannels::NONE,
             },
             0,
@@ -1392,6 +1394,7 @@ fn daily_pause_retires_late_step_preserves_drag_allows_pet_and_resumes_fresh() {
             standing_pet: false,
             transitions: false,
             overlay_channels: 0,
+            pose_transitions: crate::direct::PoseTransitions::NONE,
             pose_channels: direct::PoseChannels::NONE,
         },
         0,
@@ -1518,3 +1521,78 @@ fn daily_developer_forced_busy_character_and_paused_walk() {
 
 #[path = "c5_tests.rs"]
 mod c5_tests;
+
+#[test]
+fn physical_fall_cuts_authored_transitions_except_an_active_held_release() {
+    use crate::direct::{PerformanceTransitions, PoseTransitions};
+    use crate::intentional::{ActionOrigin, Command, Intentional};
+    let now = Instant::now();
+    for releasing in [false, true] {
+        let (mut runtime, mut window) = setup(now);
+        let live = window.confirmed_origin();
+        let settings = PerformanceTransitions {
+            entry_ms: Some(500),
+            exit_ms: Some(500),
+        };
+        let duration = Duration::from_millis(500);
+        let caps = direct::Capabilities {
+            springs: [None; 8],
+            held_pins: Some([[206, 137], [173, 137]]),
+            walk_edges_per_second: 0.5,
+            posture: None,
+            pet: Some(duration),
+            reactions: false,
+            idle_cue_standing: false,
+            idle_cue_sitting: false,
+            seated_pet: false,
+            standing_pet: false,
+            transitions: true,
+            overlay_channels: 0,
+            pose_channels: direct::PoseChannels::NONE,
+            pose_transitions: PoseTransitions {
+                idle: settings,
+                pet: settings,
+                ..PoseTransitions::NONE
+            },
+        };
+        runtime.intent = Some(Intentional::new(100., PERIOD, caps, 0).with_transitions(duration));
+        let host = runtime.semantic_admission(&window, BOUNDS, false);
+        let commit = |intent: &mut Intentional, t| {
+            let sample = intent.sample(t, PERIOD).unwrap();
+            intent.returned(sample, t, now).unwrap();
+            sample
+        };
+        let intent = runtime.intent.as_mut().unwrap();
+        commit(intent, PERIOD);
+        if releasing {
+            intent.acquire().unwrap();
+            assert_eq!(commit(intent, PERIOD * 2).transition, None);
+            intent.release_grip().unwrap();
+            let first = commit(intent, PERIOD * 3);
+            assert_eq!(first.pin_weight, Some(1_000_000));
+        } else {
+            // Seed a visible popup pose before the ground evaluation.
+            let host = intentional::Admission {
+                ground: false,
+                ..host
+            };
+            intent
+                .admit(
+                    Command::Pet,
+                    ActionOrigin::Popup,
+                    host,
+                    &mut intentional::no_reactions,
+                )
+                .unwrap();
+            assert!(commit(intent, PERIOD * 2).transition.is_some());
+            assert!(commit(intent, PERIOD * 3).transition.is_some());
+        }
+        runtime.ground_evaluation_needed();
+        assert!(snapshot(&mut runtime, &mut window, BOUNDS, Some(live), now));
+        assert!(state(&runtime).falling());
+        let frame = commit(runtime.intent.as_mut().unwrap(), PERIOD * 4);
+        assert_eq!(frame.pose, direct::Pose::Idle);
+        assert_eq!(frame.transition.is_some(), releasing);
+        assert_eq!(frame.pin_weight.is_some(), releasing);
+    }
+}

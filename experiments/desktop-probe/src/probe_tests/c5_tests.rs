@@ -26,6 +26,7 @@ fn semantic(now: Instant) -> (ProbeRuntime, ManagedProbeWindow) {
             standing_pet: false,
             transitions: false,
             overlay_channels: 0,
+            pose_transitions: crate::direct::PoseTransitions::NONE,
             pose_channels: direct::PoseChannels::NONE,
         },
         0,
@@ -1050,6 +1051,7 @@ fn resolved(handle: u32) -> direct::ReactionResolution {
         rule_id: Some(direct::ReactionRuleId(handle)),
         duration: PERIOD * 2,
         cooldown: Duration::from_secs(1),
+        transitions: Default::default(),
         channels: direct::ChannelMask::NONE,
     })
 }
@@ -1072,6 +1074,7 @@ fn reactive(now: Instant) -> (ProbeRuntime, ManagedProbeWindow) {
         standing_pet: true,
         transitions: false,
         overlay_channels: 0,
+        pose_transitions: crate::direct::PoseTransitions::NONE,
         pose_channels: direct::PoseChannels::NONE,
     };
     runtime.intent = Some(intentional::Intentional::new(100.0, PERIOD, caps, 0));
@@ -1339,6 +1342,7 @@ fn expressive(now: Instant) -> (ProbeRuntime, ManagedProbeWindow) {
         standing_pet: true,
         transitions: false,
         overlay_channels: 1,
+        pose_transitions: crate::direct::PoseTransitions::NONE,
         pose_channels: direct::PoseChannels {
             idle: all,
             walk: all,
