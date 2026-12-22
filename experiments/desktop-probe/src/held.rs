@@ -501,6 +501,27 @@ mod tests {
     ) -> Replay {
         use direct::{PerformanceTransitions, PoseTransitions};
         let settings = |(entry_ms, exit_ms)| PerformanceTransitions { entry_ms, exit_ms };
+        release_facing(
+            direct::Facing::Left,
+            global,
+            PoseTransitions {
+                idle: settings(idle),
+                walk: settings((walk_entry, None)),
+                pet: settings(pet),
+                ..PoseTransitions::NONE
+            },
+            pet_ms,
+            period_ms,
+        )
+    }
+
+    fn release_facing(
+        facing: direct::Facing,
+        global: u64,
+        pose_transitions: direct::PoseTransitions,
+        pet_ms: u64,
+        period_ms: u64,
+    ) -> Replay {
         let mut springs = [None; 8];
         springs[0] = Some(Spring {
             hz: 2.0,
@@ -521,16 +542,14 @@ mod tests {
             transitions: true,
             overlay_channels: 0,
             pose_channels: direct::PoseChannels::NONE,
-            pose_transitions: PoseTransitions {
-                idle: settings(idle),
-                walk: settings((walk_entry, None)),
-                pet: settings(pet),
-                ..PoseTransitions::NONE
-            },
+            pose_transitions,
         };
         let mut replay = Replay::new(
             caps,
-            direct::Selection::default(),
+            direct::Selection {
+                facing,
+                ..Default::default()
+            },
             380,
             [0, 0, 1800, 900],
             [300, 200],
@@ -713,6 +732,340 @@ mod tests {
                 assert!(idle.response.envelope > 0);
             }
         }
+    }
+
+    /// A walk target relative to the facing last shown.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Heading {
+        Same,
+        Opposite,
+        /// Back view with unchanged facing.
+        Up,
+    }
+
+    fn walk(replay: &mut Replay, heading: Heading) {
+        let Point { x, y } = replay.origin;
+        let left = replay
+            .intent
+            .sample(replay.last, Duration::ZERO)
+            .unwrap()
+            .facing
+            == direct::Facing::Left;
+        let target = match heading {
+            Heading::Up => Point::new(x, y - 50),
+            _ if left == (heading == Heading::Same) => Point::new(x - 50, y),
+            _ => Point::new(x + 50, y),
+        };
+        admit_held_test_action(
+            replay,
+            intentional::Command::Walk(target),
+            intentional::ActionOrigin::Developer,
+        );
+    }
+
+    /// Turn away and back before either selection is shown.
+    fn unseen_turn(replay: &mut Replay) {
+        walk(replay, Heading::Opposite);
+        assert!(!replay.intent.grip_active());
+        replay.intent.interrupt("visibility lifecycle").unwrap();
+    }
+
+    /// Sample a frame whose submission is refused, so nothing commits.
+    fn refused(replay: &mut Replay, t: Duration) -> direct::Selection {
+        let (drag, size, period) = (replay.drag, replay.size, replay.period);
+        let dt = t - replay.last;
+        stage(&mut replay.intent, drag, size, period, t, dt, t).unwrap()
+    }
+
+    /// Exactly the pose alone from its start: no blend, pin or response.
+    fn assert_clean_cut(frame: direct::Selection, pose: direct::Pose, facing: direct::Facing) {
+        let expected = direct::Selection {
+            id: frame.id,
+            pose,
+            facing,
+            ..Default::default()
+        };
+        assert_eq!(frame, expected);
+    }
+
+    fn assert_in_release(frame: direct::Selection) {
+        assert!(frame.transition.is_some() && frame.pin_weight.is_some());
+        assert_ne!(frame.response.samples[0], [0, 0]);
+        assert!(frame.response.envelope > 0);
+    }
+
+    #[test]
+    fn superseded_turn_during_release_stays_a_cut_and_ordinary_turns_blend() {
+        use direct::{Facing, Pose, PoseTransitions};
+        let ms = Duration::from_millis;
+        for facing in [Facing::Left, Facing::Right] {
+            for heading in [Heading::Opposite, Heading::Up] {
+                for (shown_at, releasing) in [(80, true), (400, false)] {
+                    let mut replay = release_facing(facing, 250, PoseTransitions::NONE, 1000, 20);
+                    replay.frame(ms(60)).unwrap();
+                    let shown = replay.frame(ms(shown_at)).unwrap().0;
+                    assert_eq!(replay.intent.exiting(), releasing);
+                    if releasing {
+                        assert_in_release(shown);
+                    }
+                    if heading == Heading::Up {
+                        // Stopping restores the facing and view last shown.
+                        walk(&mut replay, heading);
+                        assert_eq!(refused(&mut replay, ms(shown_at + 10)).facing, facing);
+                        admit_held_test_action(
+                            &mut replay,
+                            intentional::Command::Stop,
+                            intentional::ActionOrigin::Developer,
+                        );
+                    } else {
+                        unseen_turn(&mut replay);
+                    }
+                    let restored = replay.frame(ms(shown_at + 20)).unwrap().0;
+                    assert_eq!(restored.id, shown.id + 2);
+                    if releasing {
+                        assert_clean_cut(restored, Pose::Idle, facing);
+                    } else {
+                        let blend = restored.transition.unwrap();
+                        assert_eq!(blend.base.pose, Pose::Idle);
+                        assert_eq!(blend.stages[0].unwrap().duration, ms(250));
+                    }
+
+                    // The committed cut is spent: the next join is ordinary.
+                    replay.frame(ms(shown_at + 40)).unwrap();
+                    walk(&mut replay, Heading::Same);
+                    let next = replay.frame(ms(shown_at + 60)).unwrap().0;
+                    let blend = next.transition.unwrap();
+                    assert_eq!(blend.stages[0].unwrap().duration, ms(250));
+                    if releasing {
+                        assert_eq!((blend.base.pose, blend.stage_count), (Pose::Idle, 1));
+                    }
+                    assert_eq!(next.pin_weight, None);
+                    assert_eq!(next.response, Response::default());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shown_turns_and_same_facing_replacements_during_release_are_unchanged() {
+        use direct::{Facing, Pose, PoseTransitions};
+        let ms = Duration::from_millis;
+        for (facing, other) in [(Facing::Left, Facing::Right), (Facing::Right, Facing::Left)] {
+            let released = || {
+                let mut replay = release_facing(facing, 250, PoseTransitions::NONE, 1000, 20);
+                replay.frame(ms(60)).unwrap();
+                assert_in_release(replay.frame(ms(80)).unwrap().0);
+                replay
+            };
+            let mut turned = released();
+            walk(&mut turned, Heading::Opposite);
+            assert_clean_cut(turned.frame(ms(100)).unwrap().0, Pose::Walk, other);
+            turned.intent.interrupt("visibility lifecycle").unwrap();
+            let idle = turned.frame(ms(120)).unwrap().0;
+            assert_eq!(idle.facing, other);
+            assert_eq!(idle.transition.unwrap().base.pose, Pose::Walk);
+            assert_eq!(idle.pin_weight, None);
+
+            let mut same = released();
+            walk(&mut same, Heading::Same);
+            let replaced = same.frame(ms(100)).unwrap().0;
+            assert_in_release(replaced);
+            let blend = replaced.transition.unwrap();
+            assert_eq!(blend.base.pose, Pose::Held);
+            assert_eq!(blend.stages[1].unwrap().duration, ms(250));
+            assert!(same.intent.exiting());
+        }
+    }
+
+    #[test]
+    fn superseded_turn_cut_survives_replacement_refusal_and_redraw_until_committed() {
+        use direct::{Facing, PerformanceTransitions, Pose, PoseTransitions};
+        let ms = Duration::from_millis;
+        for global in [0, 250] {
+            // Idle's declarations and the length of the join after the cut.
+            for (entry_ms, exit_ms, next_ms) in [
+                (None, None, 250),
+                (Some(0), None, 250),
+                (Some(500), Some(80), 80),
+                (None, Some(0), 0),
+            ] {
+                let settings = PoseTransitions {
+                    idle: PerformanceTransitions { entry_ms, exit_ms },
+                    ..PoseTransitions::NONE
+                };
+                let mut replay = release_facing(Facing::Left, global, settings, 1000, 20);
+                replay.frame(ms(60)).unwrap();
+                let shown = replay.frame(ms(80)).unwrap().0;
+                assert_in_release(shown);
+
+                // Walk, Idle, Pet, Idle: none of them is shown in between.
+                unseen_turn(&mut replay);
+                pet_during_release(&mut replay);
+                assert_clean_cut(refused(&mut replay, ms(90)), Pose::Pet, Facing::Left);
+                replay.intent.interrupt("visibility lifecycle").unwrap();
+                for t in [100, 200, 340, 400] {
+                    let frame = refused(&mut replay, ms(t));
+                    assert_clean_cut(frame, Pose::Idle, Facing::Left);
+                    assert_eq!(frame.id, shown.id + 4);
+                    assert_eq!(replay.frame(ms(80)).unwrap().0, shown);
+                }
+                let first = replay.frame(ms(420)).unwrap().0;
+                assert_clean_cut(first, Pose::Idle, Facing::Left);
+                assert_eq!(first.id, shown.id + 4);
+                let second = replay.frame(ms(440)).unwrap().0;
+                assert_eq!(second.phase, ms(20));
+                assert_eq!((second.transition, second.pin_weight), (None, None));
+
+                walk(&mut replay, Heading::Same);
+                let next = replay.frame(ms(460)).unwrap().0;
+                assert_eq!(
+                    next.transition.map(|blend| {
+                        assert_eq!((blend.base.pose, blend.base.phase), (Pose::Idle, ms(40)));
+                        blend.stages[0].unwrap().duration
+                    }),
+                    (global != 0 && next_ms != 0).then_some(ms(next_ms))
+                );
+                assert_eq!(next.pin_weight, None);
+                assert_eq!(next.response, Response::default());
+            }
+        }
+    }
+
+    #[test]
+    fn turns_wait_for_the_first_release_return_and_a_second_idle_stays_eligible() {
+        use direct::{Facing, Pose, PoseTransitions};
+        use intentional::{ActionOrigin, AdmitOutcome, Command, Rejection};
+        let ms = Duration::from_millis;
+        let mut replay = release_facing(Facing::Left, 250, PoseTransitions::NONE, 80, 20);
+        let refuse_turns = |replay: &mut Replay| {
+            let host = intentional::Admission {
+                origin: replay.origin,
+                bounds: replay.bounds,
+                ground: false,
+                paused: false,
+                ready: true,
+            };
+            let planned = replay.intent.sample(ms(50), ms(10)).unwrap();
+            let target = Point::new(replay.origin.x + 50, replay.origin.y);
+            for command in [Command::Walk(target), Command::Turn(Facing::Right)] {
+                let outcome = replay
+                    .intent
+                    .admit(
+                        command,
+                        ActionOrigin::Developer,
+                        host,
+                        &mut intentional::no_reactions,
+                    )
+                    .unwrap();
+                assert_eq!(outcome, AdmitOutcome::Rejected(Rejection::Busy));
+            }
+            assert_eq!(replay.intent.sample(ms(50), ms(10)).unwrap(), planned);
+            assert!(replay.intent.exiting());
+        };
+        refuse_turns(&mut replay);
+        // A popup may replace the unseen Idle, but grants no turn.
+        pet_during_release(&mut replay);
+        refuse_turns(&mut replay);
+
+        let pet = replay.frame(ms(60)).unwrap().0;
+        assert_eq!((pet.pose, pet.pin_weight), (Pose::Pet, Some(1_000_000)));
+        assert_eq!(pet.transition.unwrap().base.pose, Pose::Held);
+        // The finished Pet hands over to a second Idle, still inside the release
+        // but with no Held left in its blend.
+        replay.frame(ms(140)).unwrap();
+        replay.frame(ms(160)).unwrap();
+        let idle = replay.frame(ms(180)).unwrap().0;
+        assert_in_release(idle);
+        let blend = idle.transition.unwrap();
+        assert_eq!((blend.base.pose, blend.stage_count), (Pose::Pet, 1));
+        assert!(replay.intent.exiting());
+        unseen_turn(&mut replay);
+        assert_clean_cut(replay.frame(ms(200)).unwrap().0, Pose::Idle, Facing::Left);
+    }
+
+    #[test]
+    fn superseded_turn_cuts_a_saturated_release_blend() {
+        use direct::{Facing, Pose, PoseTransitions};
+        let ms = Duration::from_millis;
+        let mut replay = release_facing(Facing::Left, 250, PoseTransitions::NONE, 1000, 20);
+        replay.frame(ms(60)).unwrap();
+        replay.frame(ms(80)).unwrap();
+        for (t, stop) in [(100, false), (140, true), (180, false)] {
+            if stop {
+                admit_held_test_action(
+                    &mut replay,
+                    intentional::Command::Stop,
+                    intentional::ActionOrigin::Developer,
+                );
+            } else {
+                walk(&mut replay, Heading::Same);
+            }
+            replay.frame(ms(t)).unwrap();
+            assert_in_release(replay.frame(ms(t + 20)).unwrap().0);
+        }
+        let full = replay.frame(ms(200)).unwrap().0.transition.unwrap();
+        assert_eq!(
+            usize::from(full.stage_count),
+            transition::MAX_TRANSITION_STAGES
+        );
+        assert_eq!(full.base.pose, Pose::Held);
+        unseen_turn(&mut replay);
+        assert_clean_cut(replay.frame(ms(220)).unwrap().0, Pose::Idle, Facing::Left);
+    }
+
+    #[test]
+    fn regrab_reset_and_fall_after_a_superseded_turn_keep_their_own_cuts() {
+        use direct::{Facing, Pose, PoseTransitions};
+        let ms = Duration::from_millis;
+        let turned = || {
+            let mut replay = release_facing(Facing::Left, 250, PoseTransitions::NONE, 1000, 20);
+            replay.frame(ms(60)).unwrap();
+            replay.frame(ms(80)).unwrap();
+            unseen_turn(&mut replay);
+            replay
+        };
+        let grab = |replay: &mut Replay| {
+            let Point { x, y } = replay.origin;
+            replay.input(ms(90), "grab", [x + 40, y + 40]).unwrap();
+            [x + 40, y + 40]
+        };
+        let next_join_is_ordinary = |replay: &mut Replay, t| {
+            walk(replay, Heading::Same);
+            let next = replay.frame(ms(t)).unwrap().0;
+            assert_eq!(next.transition.unwrap().base.pose, Pose::Idle);
+            assert_eq!(next.pin_weight, None);
+        };
+
+        // A regrab takes the cut. Its own release is the usual 250 ms blend.
+        let mut regrab = turned();
+        let at = grab(&mut regrab);
+        let held = regrab.frame(ms(100)).unwrap().0;
+        assert_eq!((held.pose, held.transition), (Pose::Held, None));
+        assert_eq!(held.pin_weight, Some(1_000_000));
+        assert_eq!(held.response.samples, [[0; 2]; 8]);
+        regrab.input(ms(101), "release", at).unwrap();
+        let first = regrab.frame(ms(120)).unwrap().0;
+        let blend = first.transition.unwrap();
+        assert_eq!(blend.base.pose, Pose::Held);
+        assert_eq!(blend.stages[0].unwrap().duration, ms(250));
+        assert_eq!(first.pin_weight, Some(1_000_000));
+        assert!(regrab.frame(ms(360)).unwrap().0.transition.is_some());
+        let done = regrab.frame(ms(370)).unwrap().0;
+        assert_eq!((done.transition, done.pin_weight), (None, None));
+
+        // Released before Held was ever shown.
+        let mut early = turned();
+        let at = grab(&mut early);
+        early.input(ms(91), "release", at).unwrap();
+        assert_clean_cut(early.frame(ms(100)).unwrap().0, Pose::Idle, Facing::Left);
+        next_join_is_ordinary(&mut early, 120);
+
+        // The turn ended the release, so a fall resets as it does outside one.
+        let mut fallen = turned();
+        assert!(!fallen.intent.exiting());
+        fallen.intent.reset_standing("ground fall").unwrap();
+        assert_clean_cut(fallen.frame(ms(100)).unwrap().0, Pose::Idle, Facing::Left);
+        next_join_is_ordinary(&mut fallen, 120);
     }
 
     #[test]

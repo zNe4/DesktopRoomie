@@ -709,6 +709,9 @@ impl Intentional {
         let (finite, channels, transitions) = performance;
         let same_orientation = (self.submitted.view, self.submitted.facing) == (view, facing);
         if !same_orientation && pose != Pose::Held {
+            // A turn is a mandatory cut. During a release a superseding
+            // selection still has the pre-cut Held source.
+            self.pending_hard_cut |= self.exiting();
             self.clear_grip();
         }
         let outgoing_exit = self.committed.and_then(|frame| frame.visible_exit_ms);

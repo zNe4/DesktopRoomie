@@ -1527,7 +1527,8 @@ fn physical_fall_cuts_authored_transitions_except_an_active_held_release() {
     use crate::direct::{PerformanceTransitions, PoseTransitions};
     use crate::intentional::{ActionOrigin, Command, Intentional};
     let now = Instant::now();
-    for releasing in [false, true] {
+    // An unseen turn ends the release, so the fall then cuts as usual.
+    for (releasing, turned) in [(false, false), (true, false), (true, true)] {
         let (mut runtime, mut window) = setup(now);
         let live = window.confirmed_origin();
         let settings = PerformanceTransitions {
@@ -1570,6 +1571,21 @@ fn physical_fall_cuts_authored_transitions_except_an_active_held_release() {
             intent.release_grip().unwrap();
             let first = commit(intent, PERIOD * 3);
             assert_eq!(first.pin_weight, Some(1_000_000));
+            if turned {
+                let host = intentional::Admission {
+                    ground: false,
+                    ..host
+                };
+                intent
+                    .admit(
+                        Command::Turn(direct::Facing::Right),
+                        ActionOrigin::Developer,
+                        host,
+                        &mut intentional::no_reactions,
+                    )
+                    .unwrap();
+                assert!(!intent.exiting());
+            }
         } else {
             // Seed a visible popup pose before the ground evaluation.
             let host = intentional::Admission {
@@ -1592,7 +1608,8 @@ fn physical_fall_cuts_authored_transitions_except_an_active_held_release() {
         assert!(state(&runtime).falling());
         let frame = commit(runtime.intent.as_mut().unwrap(), PERIOD * 4);
         assert_eq!(frame.pose, direct::Pose::Idle);
-        assert_eq!(frame.transition.is_some(), releasing);
-        assert_eq!(frame.pin_weight.is_some(), releasing);
+        assert_eq!(frame.facing, direct::Facing::Left);
+        assert_eq!(frame.transition.is_some(), releasing && !turned);
+        assert_eq!(frame.pin_weight.is_some(), releasing && !turned);
     }
 }
