@@ -17,6 +17,8 @@ x11rb = { version = "0.14.0", features = ["render", "shape", "randr", "screensav
 rustix = { version = "1", features = ["time"] }
 
 [features]
+# Qualification only: read the launch curve constant from the environment.
+flight-tuning = []
 managed-supervisor-fixture = [
     "dep:roomie-worker-supervisor",
     "dep:roomie-worker-protocol",

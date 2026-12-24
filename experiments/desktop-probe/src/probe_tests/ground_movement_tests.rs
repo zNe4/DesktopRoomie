@@ -898,6 +898,7 @@ fn enable_intent(runtime: &mut ProbeRuntime) {
             overlay_channels: 0,
             pose_transitions: crate::direct::PoseTransitions::NONE,
             pose_channels: direct::PoseChannels::NONE,
+            physical: crate::direct::Physical::NONE,
         },
         0,
     ));
@@ -1252,6 +1253,7 @@ fn semantic_redundant_layout_retention_requires_a_walk_and_settled_obligations()
                 overlay_channels: 0,
                 pose_transitions: crate::direct::PoseTransitions::NONE,
                 pose_channels: direct::PoseChannels::NONE,
+                physical: crate::direct::Physical::NONE,
             },
             0,
         ));
@@ -1396,6 +1398,7 @@ fn daily_pause_retires_late_step_preserves_drag_allows_pet_and_resumes_fresh() {
             overlay_channels: 0,
             pose_transitions: crate::direct::PoseTransitions::NONE,
             pose_channels: direct::PoseChannels::NONE,
+            physical: crate::direct::Physical::NONE,
         },
         0,
     );
@@ -1555,6 +1558,7 @@ fn physical_fall_cuts_authored_transitions_except_an_active_held_release() {
                 pet: settings,
                 ..PoseTransitions::NONE
             },
+            physical: crate::direct::Physical::NONE,
         };
         runtime.intent = Some(Intentional::new(100., PERIOD, caps, 0).with_transitions(duration));
         let host = runtime.semantic_admission(&window, BOUNDS, false);

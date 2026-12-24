@@ -35,6 +35,7 @@ const CAPS: Capabilities = Capabilities {
         stand_up: ONLY_GAZE,
         pet: ChannelMask::NONE,
     },
+    physical: crate::direct::Physical::NONE,
 };
 const LEFT: Command = Command::Walk(Point::new(-90, 0));
 

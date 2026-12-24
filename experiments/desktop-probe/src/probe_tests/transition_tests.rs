@@ -24,6 +24,7 @@ const CAPS: Capabilities = Capabilities {
     overlay_channels: 0,
     pose_transitions: crate::direct::PoseTransitions::NONE,
     pose_channels: PoseChannels::NONE,
+    physical: crate::direct::Physical::NONE,
 };
 const REACT: Capabilities = Capabilities {
     reactions: true,
@@ -154,6 +155,8 @@ fn evaluate(selection: Selection) -> (f64, Pose) {
         Pose::Sitting => -50.0,
         Pose::StandUp => 12.0,
         Pose::Pet => 71.0,
+        Pose::Airborne => 140.0,
+        Pose::Land => -80.0,
         Pose::Reaction(handle) => 200.0 + f64::from(handle.0),
     };
     let Some(expression) = selection.transition else {

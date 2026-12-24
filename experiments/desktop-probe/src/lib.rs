@@ -5,6 +5,7 @@ mod body_presentation;
 mod cli;
 mod control;
 pub mod direct;
+mod flight;
 mod geometry;
 pub mod held;
 mod interaction;
@@ -786,6 +787,7 @@ fn start_body(
             runtime.routine = Some(autonomy::QuietRoutine::new(seed));
         }
         runtime.movement_period = launch.movement.period();
+        runtime.gravity = launch.movement.gravity();
         runtime.developer_input = launch.controller.take();
     } else {
         let renderer = renderer_resource.insert(Renderer::new(conn, probe_window.window, extent)?);
@@ -1113,6 +1115,12 @@ struct ProbeRuntime {
     ground: Option<movement::GroundMovement>,
     carry: held::Carry,
     movement_owner: runtime_movement::MovementOwner,
+    throw: Option<runtime_flight::Throw>,
+    flight: Option<runtime_flight::ActiveFlight>,
+    gravity: u32,
+    /// The confirmed and the last requested origin when a flight ended early.
+    /// Quitting at either saves nothing.
+    unplaced: Option<[Point; 2]>,
     intent: Option<intentional::Intentional>,
     pet_stroke: Option<pet_gesture::PetStroke>,
     pending_pet: Option<(u64, u64)>, // Active routine Walk ID and its outstanding step number.
@@ -1264,6 +1272,7 @@ mod developer_input;
 mod intentional;
 mod overlay;
 mod pet_gesture;
+mod runtime_flight;
 mod runtime_input;
 mod runtime_presentation;
 mod transition;
@@ -1286,6 +1295,10 @@ impl ProbeRuntime {
             ground: None,
             carry: held::Carry::default(),
             movement_owner: runtime_movement::MovementOwner::None,
+            throw: None,
+            flight: None,
+            gravity: movement::MovementSettings::default().gravity(),
+            unplaced: None,
             intent: None,
             pet_stroke: None,
             pending_pet: None,
@@ -1519,6 +1532,8 @@ impl ProbeRuntime {
     ) -> Result<(), HostError> {
         self.reset_pet_stroke();
         self.invalidate_routine();
+        self.throw = None;
+        let flight = self.end_flight(window, "cancelled");
         let interruption = if self.carry.active()
             || self
                 .intent
@@ -1538,7 +1553,7 @@ impl ProbeRuntime {
         if let Some(ground) = &mut self.ground {
             ground.retire_fall();
         }
-        release(&mut self.pointer).and(interruption)
+        release(&mut self.pointer).and(flight).and(interruption)
     }
 
     fn cancel(
@@ -1786,7 +1801,7 @@ impl ProbeRuntime {
     }
 
     fn accepts_input(&self) -> bool {
-        if self.carry.returning() || self.carry.reopen || self.carry.repair {
+        if self.placement_closes_input() {
             return false;
         }
         self.startup.is_none()
@@ -5910,6 +5925,7 @@ fn route_owner_request<C: Connection>(
                 // Keep native tracking for the control's existing placement
                 // admission and fence, but retire the trajectory's clock.
                 host.runtime.ground_evaluation_needed();
+                host.runtime.end_flight(host.window, "owner operation")?;
                 host.runtime.interrupt_intent("owner operation")?;
             }
             service_owner_operation(owner, host)
@@ -6724,7 +6740,12 @@ fn run_probe(
             runtime.carry.repair = false;
             if runtime.body == BodyAvailability::Ready && runtime.correction.is_none() {
                 if window.verified_visible(conn, current_desktop, atoms.wm_desktop)? {
+                    let in_flight = runtime.left_in_flight(window);
                     runtime.placement(conn, root, window, &bounds)?;
+                    if in_flight {
+                        // Correcting an interrupted flight does not place her.
+                        runtime.unplaced = Some([window.requested_origin(); 2]);
+                    }
                 } else {
                     runtime.native_unavailable(conn, window)?;
                 }
@@ -6796,6 +6817,9 @@ fn run_probe(
         )?;
         if runtime.body == BodyAvailability::Destroyed {
             return Ok(None);
+        }
+        if runtime.flight_superseded(owner.active().is_some()) {
+            runtime.end_flight(window, "superseded")?;
         }
         runtime.refresh_frame_eligibility(Instant::now(), window, owner.active().is_some())?;
         if local_layer_service_allowed(owner.active())
@@ -6927,6 +6951,7 @@ fn run_probe(
         })?;
         let mut batch = batch.into_iter().peekable();
         while let Some((event, sequence)) = batch.next() {
+            runtime.offer_motion(&event);
             if let Some(point) = runtime.drag_save.take() {
                 NativeVisibility {
                     recover_owner: None,
@@ -7221,7 +7246,7 @@ fn run_probe(
             }
             let right_cancelled = matches!(&event, Event::ButtonPress(ev) if ev.event == window.window && ev.detail == 3)
                 && runtime.interaction.has_left_gesture();
-            if (runtime.carry.returning() || runtime.carry.reopen || runtime.carry.repair)
+            if runtime.placement_closes_input()
                 && matches!(&event,Event::ButtonPress(e)|Event::ButtonRelease(e) if e.event==window.window)
             {
                 continue;
@@ -7232,13 +7257,13 @@ fn run_probe(
             }
             let layout_event = relevant_layout_event(&event, root, window.window, atoms);
             let ground_motion = runtime.ground_owns_motion();
-            if !(layout_event && runtime.carry.active()) {
+            if !(layout_event && (runtime.carry.active() || runtime.flight.is_some())) {
                 match runtime_movement::movement_interruption(
                     &event,
                     window.window,
                     right_cancelled,
                     layout_event,
-                    ground_motion,
+                    ground_motion || runtime.flight.is_some(),
                     interrupts_pending_movement(&event, root, window.window, atoms),
                 ) {
                     runtime_movement::MovementInterruption::CancelGesture => {
@@ -7290,6 +7315,7 @@ fn run_probe(
                     if runtime.layers.observed.is_some()
                         && runtime.layers.observed != previous_layer
                     {
+                        runtime.end_flight(window, "layer changed")?;
                         runtime.interrupt_intent("layer changed")?;
                         runtime.interrupt_ground(window);
                     }
@@ -7493,7 +7519,10 @@ fn run_probe(
                         root,
                         runtime.committed_size()?,
                         &ev,
-                        runtime.carry.active() || runtime.carry.released,
+                        runtime.carry.active()
+                            || runtime.carry.released
+                            || runtime.flight.is_some()
+                            || runtime.unplaced.is_some(),
                     )? {
                         ConfigureReconciliation::UnexpectedSizeChange { expected, actual } => {
                             runtime.invalidate_frame_and_fence(conn, window);
@@ -7535,6 +7564,7 @@ fn run_probe(
                     if !runtime.accepts_input() {
                         continue;
                     }
+                    runtime.accept_motion(&ev);
                     let was_dragging = runtime.interaction.is_dragging();
                     let pointer = Point::new(ev.root_x.into(), ev.root_y.into());
                     if was_dragging
@@ -7578,6 +7608,14 @@ fn run_probe(
                         |_, window| window.query_actual_root_origin(conn, root),
                         |window, time| grab_pointer(conn, window.window, time),
                     )?;
+                    if runtime.wants_throw() {
+                        let extent = x11rb::protocol::xproto::get_geometry(conn, root)?.reply()?;
+                        runtime.begin_throw(
+                            ev.time,
+                            Point::new(ev.root_x.into(), ev.root_y.into()),
+                            Size::new(extent.width.into(), extent.height.into()),
+                        );
+                    }
                 }
                 Event::ButtonRelease(ev) if ev.event == window.window => {
                     if ev.response_type & 0x80 != 0 {
@@ -7627,6 +7665,7 @@ fn run_probe(
                     })?;
                     let on_body = ev.same_screen
                         && runtime.body_hit(Point::new(ev.event_x.into(), ev.event_y.into()));
+                    let displacement = runtime.finish_throw(&ev);
                     let action = runtime.interaction.handle_left_release_on_body(
                         Point::new(ev.root_x.into(), ev.root_y.into()),
                         on_body,
@@ -7635,9 +7674,10 @@ fn run_probe(
                     );
                     match action {
                         HostAction::ReleaseGrabAndMoveWindow { time, target } => {
-                            let target = runtime.release_target(
+                            let target = runtime.release_or_launch(
                                 Point::new(ev.root_x.into(), ev.root_y.into()),
                                 target,
+                                displacement,
                             )?;
                             if target != window.requested_origin() {
                                 window.configure_position(conn, target)?;
@@ -7778,6 +7818,7 @@ fn run_probe(
                 continue;
             }
             if runtime.rejects_body_event(&event, window.window, sequence) {
+                runtime.offer_motion(&event);
                 continue;
             }
             if runtime.apply_safety(Instant::now(), Some(sequence)) {
@@ -8030,6 +8071,20 @@ fn run_probe(
                     }
                     movement_deadline = runtime.return_due();
                 }
+                if runtime.flight.is_some()
+                    && runtime.movement_owner == runtime_movement::MovementOwner::None
+                    && !owner.is_starting()
+                    && runtime.direct_interaction_admitted(window, owner_busy, false)
+                {
+                    if runtime
+                        .flight_step(window, Instant::now(), |w, p| w.configure_position(conn, p))?
+                    {
+                        conn.flush()?;
+                        buffered_event = conn.poll_for_event_with_sequence()?;
+                        continue;
+                    }
+                    movement_deadline = runtime.flight_due();
+                }
                 let movement_ready =
                     runtime.settled_movement_ready(window, !owner.is_starting(), owner_busy);
                 if runtime.ground_eligible(window, !owner.is_starting(), owner_busy) {
@@ -8254,6 +8309,7 @@ fn run_probe(
         && owner.active().is_none()
         && runtime.startup.is_none()
         && runtime.body != BodyAvailability::Destroyed
+        && !runtime.left_in_flight(window)
     {
         if let Err(e) = (NativeVisibility {
             recover_owner: None,

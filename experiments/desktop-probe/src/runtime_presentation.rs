@@ -188,7 +188,9 @@ impl ProbeRuntime {
                 let desktop = match query_desktop_layout(conn, root, atoms, Some(selected_monitor))
                 {
                     Ok(layout) => {
-                        if self.carry.layout(&layout) && self.carry.active() {
+                        if self.carry.layout(&layout)
+                            && (self.carry.active() || self.flight.is_some())
+                        {
                             self.cancel(conn, window, "changed layout during redraw")?;
                             return Ok(());
                         }
@@ -207,12 +209,21 @@ impl ProbeRuntime {
                     self.native_unavailable(conn, window)?;
                     return Ok(());
                 }
+                let confirmed = window.confirmed_origin();
                 let actual = window.query_actual_root_geometry(conn, root)?;
                 if actual.size() != state.extent.size() {
                     self.invalidate_frame_and_fence(conn, window);
                     return Err("Direct presentation body resized".into());
                 }
-                if !bounds.contains(actual.origin()) && !self.carry.owns(window, actual.origin()) {
+                if self.flight.is_some() {
+                    if !self.flight_expects(window, confirmed, actual.origin()) {
+                        self.cancel(conn, window, "unexpected flight position")?;
+                        self.placement(conn, root, window, bounds)?;
+                        return Ok(());
+                    }
+                } else if !bounds.contains(actual.origin())
+                    && !self.carry.owns(window, actual.origin())
+                {
                     if self.carry.active() {
                         self.cancel(conn, window, "unexpected overhang")?;
                     }
@@ -382,7 +393,7 @@ impl ProbeRuntime {
         {
             return false;
         }
-        if self.carry.returning() {
+        if self.carry.returning() || self.flight.is_some() {
             return self.return_ready(window);
         }
         if self.final_target.is_some() || self.movement_owner != MovementOwner::None {

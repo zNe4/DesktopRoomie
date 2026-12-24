@@ -28,6 +28,7 @@ fn semantic(now: Instant) -> (ProbeRuntime, ManagedProbeWindow) {
             overlay_channels: 0,
             pose_transitions: crate::direct::PoseTransitions::NONE,
             pose_channels: direct::PoseChannels::NONE,
+            physical: crate::direct::Physical::NONE,
         },
         0,
     ));
@@ -1076,6 +1077,7 @@ fn reactive(now: Instant) -> (ProbeRuntime, ManagedProbeWindow) {
         overlay_channels: 0,
         pose_transitions: crate::direct::PoseTransitions::NONE,
         pose_channels: direct::PoseChannels::NONE,
+        physical: crate::direct::Physical::NONE,
     };
     runtime.intent = Some(intentional::Intentional::new(100.0, PERIOD, caps, 0));
     (runtime, window)
@@ -1351,6 +1353,7 @@ fn expressive(now: Instant) -> (ProbeRuntime, ManagedProbeWindow) {
             stand_up: all,
             pet: all,
         },
+        physical: crate::direct::Physical::NONE,
     };
     runtime.intent = Some(intentional::Intentional::new(100.0, PERIOD, caps, 0));
     (runtime, window)

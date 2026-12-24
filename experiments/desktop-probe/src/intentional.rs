@@ -35,6 +35,10 @@ pub enum Pose {
     Sitting,
     StandUp,
     Pet,
+    /// In the air after a throw, until landing or interruption.
+    Airborne,
+    /// Once, after a confirmed landing.
+    Land,
     /// An admitted finite reaction performance, named by its presenter handle.
     Reaction(ReactionHandle),
 }
@@ -163,9 +167,33 @@ impl PoseTransitions {
             Pose::Sitting => self.sitting,
             Pose::StandUp => self.stand_up,
             Pose::Pet => self.pet,
-            Pose::Held | Pose::Reaction(_) => PerformanceTransitions::default(),
+            Pose::Held | Pose::Airborne | Pose::Land | Pose::Reaction(_) => {
+                PerformanceTransitions::default()
+            }
         }
     }
+}
+
+/// Performances of physical events. Without `airborne` a release never flies.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Physical {
+    /// A front loop, played from launch until landing or interruption.
+    pub airborne: Option<PerformanceTransitions>,
+    pub land: Option<Landing>,
+}
+
+impl Physical {
+    pub const NONE: Self = Self {
+        airborne: None,
+        land: None,
+    };
+}
+
+/// A finite front performance played once after a confirmed landing.
+#[derive(Clone, Copy, Debug)]
+pub struct Landing {
+    pub duration: Duration,
+    pub transitions: PerformanceTransitions,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -257,6 +285,7 @@ pub struct Capabilities {
     pub overlay_channels: u8,
     pub pose_channels: PoseChannels,
     pub pose_transitions: PoseTransitions,
+    pub physical: Physical,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -312,7 +341,32 @@ impl Capabilities {
         {
             return Err("Invalid direct performance transition duration".into());
         }
+        let Physical { airborne, land } = self.physical;
+        if airborne.is_some() && self.held_pins.is_none() || land.is_some() && airborne.is_none() {
+            return Err("Airborne requires Held and Land requires Airborne".into());
+        }
+        if !airborne.is_none_or(PerformanceTransitions::valid)
+            || !land.is_none_or(|land| {
+                land.transitions.valid()
+                    && valid(land.duration)
+                    // A shorter blend would lift and clip the body (D7).
+                    && (land.duration >= GRIP_TIME || land.transitions.entry_ms == Some(0))
+            })
+        {
+            return Err("Invalid physical performance".into());
+        }
         Ok(())
+    }
+
+    fn transitions_of(&self, pose: Pose) -> PerformanceTransitions {
+        match pose {
+            Pose::Airborne => self.physical.airborne.unwrap_or_default(),
+            Pose::Land => self
+                .physical
+                .land
+                .map_or_else(Default::default, |l| l.transitions),
+            _ => self.pose_transitions.get(pose),
+        }
     }
 
     pub(crate) fn speed(
@@ -638,7 +692,7 @@ impl Intentional {
     pub(crate) fn replay_source(&mut self, source: Selection) -> Result<(), HostError> {
         self.planned = source;
         self.planned_finite = self.finite_duration(source.pose);
-        self.planned_exit_ms = self.capabilities.pose_transitions.get(source.pose).exit_ms;
+        self.planned_exit_ms = self.capabilities.transitions_of(source.pose).exit_ms;
         self.returned(source, Duration::ZERO, Instant::now())
     }
 }
@@ -782,11 +836,7 @@ impl Intentional {
             facing,
             View::Front,
             Duration::ZERO,
-            (
-                finite,
-                channels,
-                self.capabilities.pose_transitions.get(pose),
-            ),
+            (finite, channels, self.capabilities.transitions_of(pose)),
             false,
         )
     }
@@ -801,7 +851,7 @@ impl Intentional {
             Pose::Sitting => poses.sitting,
             Pose::StandUp => poses.stand_up,
             Pose::Pet => poses.pet,
-            Pose::Held | Pose::Reaction(_) => ChannelMask::NONE,
+            Pose::Held | Pose::Airborne | Pose::Land | Pose::Reaction(_) => ChannelMask::NONE,
         }
     }
 
@@ -1216,8 +1266,14 @@ impl Intentional {
         matches!(self.current_action(), Some(Action::Walk(_)))
     }
 
+    /// A performance of a flight or its landing, planned or playing.
+    pub(crate) fn physical(&self) -> bool {
+        matches!(self.planned.pose, Pose::Airborne | Pose::Land)
+    }
+
     pub(crate) fn press_interrupts(&self) -> bool {
         self.walking()
+            || self.physical()
             || self
                 .active
                 .as_ref()
@@ -1330,6 +1386,8 @@ impl Intentional {
         if self.active.is_some() {
             self.finish(Terminal::Cancelled(reason), Instant::now());
             self.restore(self.posture)?;
+        } else if self.physical() {
+            self.restore(Posture::Standing)?;
         }
         Ok(())
     }
@@ -1385,6 +1443,10 @@ impl Intentional {
         if !self.attached() {
             return self.reset_standing("early release");
         }
+        self.release_into(Pose::Idle)
+    }
+    /// The fixed release out of Held, whatever `pose` declares.
+    fn release_into(&mut self, pose: Pose) -> Result<(), HostError> {
         self.motion.restart();
         self.grip = Some(GripBlend {
             enter: false,
@@ -1392,17 +1454,56 @@ impl Intentional {
         });
         self.restoring = true;
         self.select(
-            Pose::Idle,
+            pose,
             self.submitted.facing,
             View::Front,
             Duration::ZERO,
             (
                 None,
-                self.pose_channels(Pose::Idle),
-                self.capabilities.pose_transitions.idle,
+                self.pose_channels(pose),
+                self.capabilities.transitions_of(pose),
             ),
             true,
         )
+    }
+    pub(crate) fn can_fly(&self) -> bool {
+        self.capabilities.physical.airborne.is_some()
+    }
+    /// Held still belongs to this gesture and the presenter can fly. Neither a
+    /// carry nor an entering grip alone proves it: a reset can end one of them.
+    pub(crate) fn throwable(&self) -> bool {
+        self.can_fly()
+            && self.grip.is_some_and(|grip| grip.enter)
+            && self.planned.pose == Pose::Held
+    }
+    /// Replace Held with Airborne. Like an early release, a throw before any
+    /// submitted Held frame is one combined cut.
+    pub(crate) fn launch(&mut self) -> Result<(), HostError> {
+        debug_assert!(self.throwable());
+        self.overlays.clear();
+        self.posture = Posture::Standing;
+        self.seated_by_routine = false;
+        if self.attached() {
+            return self.release_into(Pose::Airborne);
+        }
+        self.clear_grip();
+        self.pending_hard_cut = true;
+        self.transition = None;
+        self.front(Pose::Airborne, self.submitted.facing)?;
+        self.restoring = true;
+        Ok(())
+    }
+    /// The flight landed. `restoring` stays set, so nothing but a press can
+    /// replace Land before Idle has returned.
+    pub(crate) fn land(&mut self) -> Result<(), HostError> {
+        let pose = if self.capabilities.physical.land.is_some() {
+            Pose::Land
+        } else {
+            Pose::Idle
+        };
+        self.front(pose, self.submitted.facing)?;
+        self.restoring = true;
+        Ok(())
     }
     pub(crate) fn reset_standing(&mut self, reason: &'static str) -> Result<(), HostError> {
         self.reject_deferred(reason);
@@ -1429,6 +1530,7 @@ impl Intentional {
             Pose::SitDown => self.capabilities.posture.map(|posture| posture.sit_down),
             Pose::StandUp => self.capabilities.posture.map(|posture| posture.stand_up),
             Pose::Pet => self.capabilities.pet,
+            Pose::Land => self.capabilities.physical.land.map(|land| land.duration),
             Pose::Reaction(handle) => match self.current_action() {
                 Some(&Action::Reaction {
                     handle: active,
@@ -1507,15 +1609,10 @@ impl Intentional {
         {
             Some(source) => match self.transition.filter(|_| planned) {
                 Some(blend) => blend.source_exit_ms,
-                None => self.capabilities.pose_transitions.get(source).exit_ms,
+                None => self.capabilities.transitions_of(source).exit_ms,
             },
             None if planned => self.planned_exit_ms,
-            None => {
-                self.capabilities
-                    .pose_transitions
-                    .get(selection.pose)
-                    .exit_ms
-            }
+            None => self.capabilities.transitions_of(selection.pose).exit_ms,
         };
         self.committed = Some(Committed {
             pose_time,
@@ -1546,7 +1643,12 @@ impl Intentional {
             }
         }
         match selection.pose {
-            Pose::Held => {}
+            Pose::Held | Pose::Airborne => {}
+            Pose::Land => {
+                if planned && self.finite_duration(Pose::Land) == Some(selection.phase) {
+                    self.front(Pose::Idle, selection.facing)?;
+                }
+            }
             Pose::Walk => {
                 if let Some(walk) = self.walk() {
                     if walk.eligible_since.is_none() && !walk.arrived {
@@ -1699,6 +1801,7 @@ mod tests {
         overlay_channels: 0,
         pose_transitions: crate::direct::PoseTransitions::NONE,
         pose_channels: PoseChannels::NONE,
+        physical: crate::direct::Physical::NONE,
     };
 
     fn host(origin: Point) -> Admission {

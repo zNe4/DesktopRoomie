@@ -1,17 +1,22 @@
 //! Fixed-canvas grip placement. All mutable native state belongs to ProbeRuntime.
 mod response;
 use super::*;
+use crate::flight::{Flight, Gesture};
 use geometry::{GrabOffset, Rect, ValidOriginBounds as Bounds};
 pub(crate) use response::Motion;
 pub use response::{Response, Spring};
 use runtime_movement::MovementOwner;
-const RETURN: Duration = Duration::from_millis(200);
+pub(crate) const RETURN: Duration = Duration::from_millis(200);
+/// Smoothstep progress of the return after `h`.
+pub(crate) fn ease(h: Duration) -> f64 {
+    let t = (h.as_secs_f64() / RETURN.as_secs_f64()).min(1.);
+    t * t * (3. - 2. * t)
+}
 fn mix(x: i32, y: i32, q: f64) -> f64 {
     f64::from(x) * (1. - q) + f64::from(y) * q
 }
 fn interpolate(a: Point, b: Point, h: Duration) -> Point {
-    let t = (h.as_secs_f64() / RETURN.as_secs_f64()).min(1.);
-    let s = t * t * (3. - 2. * t);
+    let s = ease(h);
     Point::new(
         mix(a.x, b.x, s).round() as i32,
         mix(a.y, b.y, s).round() as i32,
@@ -129,6 +134,15 @@ impl Carry {
         self.layout_key = key;
         self.others.clone_from(&layout.others);
         changed
+    }
+    /// Where releasing now would leave her, and the placement bounds frozen
+    /// for this gesture.
+    pub fn release_origin(&self, pointer: Point, attached: bool) -> Option<(Point, Bounds)> {
+        let drag = Drag {
+            pointer,
+            ..self.drag?
+        };
+        Some((drag.at(attached), drag.base))
     }
     pub fn active(&self) -> bool {
         self.drag.is_some() || self.returning()
@@ -262,7 +276,7 @@ impl ProbeRuntime {
         }
     }
     pub(super) fn return_ready(&self, w: &ManagedProbeWindow) -> bool {
-        self.carry.returning()
+        (self.carry.returning() || self.flight.is_some())
             && self.startup.is_none()
             && self.menu.is_none()
             && !self.pointer.is_grabbed()
@@ -279,7 +293,7 @@ impl ProbeRuntime {
                         && self.confirmation_deadline.is_none()
                         && w.in_flight_moves.is_empty()
                 }
-                MovementOwner::HeldReturn | MovementOwner::Drag => {
+                MovementOwner::HeldReturn | MovementOwner::Drag | MovementOwner::Flight => {
                     self.final_target == Some(w.requested_origin())
                         && self
                             .confirmation_deadline
@@ -344,6 +358,11 @@ pub struct Replay {
     origin: Point,
     drag: Option<Drag>,
     ease: Option<(Point, Point, Duration)>,
+    /// The far corner of the area stands in for the desktop edge.
+    root: Size,
+    gravity: u32,
+    gesture: Option<Gesture>,
+    flight: Option<(Flight, Duration)>,
     period: Duration,
     press: Option<Point>,
     last: Duration,
@@ -376,11 +395,44 @@ impl Replay {
             origin,
             drag: None,
             ease: None,
+            root: Size::new(
+                x.saturating_add(w).try_into()?,
+                y.saturating_add(h).try_into()?,
+            ),
+            gravity: movement::MovementSettings::default().gravity(),
+            gesture: None,
+            flight: None,
             period: Duration::from_millis(16),
             press: None,
             last: Duration::ZERO,
             isolated,
         })
+    }
+    /// Confirmations are immediate here, so flight time starts at release.
+    fn fly(&mut self, t: Duration) -> Result<bool, HostError> {
+        let Some((flight, start)) = &mut self.flight else {
+            return Ok(true);
+        };
+        let step = flight.at(t.saturating_sub(*start));
+        self.origin = step.target;
+        if step.landed {
+            self.flight = None;
+            self.intent.land()?;
+        }
+        Ok(step.clear)
+    }
+    /// A press catches her where she is.
+    fn catch(&mut self, t: Duration) -> Result<(), HostError> {
+        if self.flight.is_some() {
+            if !self.fly(t)? {
+                return Err("Invalid Held event".into());
+            }
+            self.flight = None;
+        }
+        if self.intent.physical() {
+            self.intent.interrupt("press")?;
+        }
+        Ok(())
     }
     fn advance(&mut self, t: Duration) {
         if let Some((a, b, start)) = self.ease {
@@ -396,11 +448,21 @@ impl Replay {
     pub fn input(&mut self, t: Duration, kind: &str, p: [i32; 2]) -> Result<(), HostError> {
         self.advance(t);
         let pointer = Point::new(p[0], p[1]);
+        let time = t.as_millis() as u32;
+        if let Some(gesture) = &mut self.gesture {
+            if matches!(kind, "grab" | "move") {
+                gesture.motion(time, pointer);
+            }
+        } else if matches!(kind, "press" | "grab") && self.intent.can_fly() {
+            self.gesture = Some(Gesture::press(time, pointer, self.root));
+        }
         match kind {
             "press" if self.drag.is_none() && self.ease.is_none() && self.press.is_none() => {
+                self.catch(t)?;
                 self.press = Some(pointer);
             }
             "grab" if self.drag.is_none() && self.ease.is_none() => {
+                self.catch(t)?;
                 let pressed = self.press.take().unwrap_or(pointer);
                 let grab = GrabOffset::new(
                     pressed
@@ -439,6 +501,24 @@ impl Replay {
                 self.advance(t);
                 if kind == "release" {
                     self.drag = None;
+                    let thrown = (self.gesture.take())
+                        .filter(|_| self.intent.throwable())
+                        .and_then(|gesture| gesture.release(time, pointer))
+                        .and_then(|displacement| {
+                            let curve = crate::flight::curve();
+                            Flight::launch(
+                                self.origin,
+                                displacement,
+                                curve,
+                                self.gravity,
+                                self.bounds,
+                            )
+                        });
+                    if let Some(flight) = thrown {
+                        self.intent.launch()?;
+                        self.flight = Some((flight, t));
+                        return Ok(());
+                    }
                     self.intent.release_grip()?;
                     let dest = self.bounds.clamp(self.origin);
                     if dest != self.origin {
@@ -448,6 +528,8 @@ impl Replay {
             }
             "cancel" => {
                 self.press = None;
+                self.gesture = None;
+                self.flight = None;
                 self.intent.reset_standing("cancel")?;
                 self.drag = None;
                 self.ease = None;
@@ -462,6 +544,7 @@ impl Replay {
     }
     pub fn frame(&mut self, t: Duration) -> Result<(direct::Selection, [i32; 2]), HostError> {
         let dt = t.checked_sub(self.last).ok_or("reversed frame")?;
+        self.fly(t)?;
         let selection = stage(
             &mut self.intent,
             self.drag,
@@ -543,6 +626,7 @@ mod tests {
             overlay_channels: 0,
             pose_channels: direct::PoseChannels::NONE,
             pose_transitions,
+            physical: crate::direct::Physical::NONE,
         };
         let mut replay = Replay::new(
             caps,
@@ -1254,6 +1338,7 @@ mod tests {
             overlay_channels: 0,
             pose_transitions: crate::direct::PoseTransitions::NONE,
             pose_channels: direct::PoseChannels::NONE,
+            physical: crate::direct::Physical::NONE,
         };
         let mut r = ProbeRuntime::test_input_enabled();
         r.intent = Some(crate::intentional::Intentional::new(1., dt, caps, 0));

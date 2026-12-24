@@ -13,11 +13,18 @@ pub(super) enum MovementOwner {
     HeldReturn,
     Gravity,
     Directed,
+    /// A flight step, or the release position that starts its clock.
+    Flight,
 }
 
 impl MovementOwner {
     fn periodic(self) -> bool {
         matches!(self, Self::Gravity | Self::Directed)
+    }
+
+    /// One request at a time, confirmed within a deadline nothing renews.
+    fn fixed_deadline(self) -> bool {
+        self.periodic() || self == Self::Flight
     }
 }
 
@@ -72,15 +79,20 @@ impl ProbeRuntime {
     ) -> Result<(), HostError> {
         let layout = query_desktop_layout(conn, root, atoms, Some(selected_monitor))?;
         let topology_changed = self.carry.layout(&layout);
-        if self.carry.active() {
+        if self.carry.active() || self.flight.is_some() {
             if !topology_changed
                 && *placement.area == layout.usable_area
                 && *placement.current_desktop == layout.current_desktop
                 && window.verified_visible(conn, layout.current_desktop, atoms.wm_desktop)?
             {
+                let confirmed = window.confirmed_origin();
                 let actual = window.query_actual_root_geometry(conn, root)?;
                 if actual.size() == self.committed_size()?
-                    && self.carry.owns(window, actual.origin())
+                    && if self.flight.is_some() {
+                        self.flight_expects(window, confirmed, actual.origin())
+                    } else {
+                        self.carry.owns(window, actual.origin())
+                    }
                 {
                     return Ok(());
                 }
@@ -163,6 +175,7 @@ impl ProbeRuntime {
     /// Retire gravity before an admitted press or external placement
     /// interruption without cancelling any gesture, capture or safety state.
     pub(super) fn interrupt_ground(&mut self, window: &mut ManagedProbeWindow) {
+        debug_assert!(self.flight.is_none(), "end_flight comes first");
         self.ground_evaluation_needed();
         if self.movement_owner.periodic() {
             self.retire_ordinary_movement(window);
@@ -175,9 +188,24 @@ impl ProbeRuntime {
             || !window.in_flight_moves.is_empty()
     }
 
+    /// An owner placement confirmed at its exact target: saved, and her home.
+    pub(super) fn placed(&mut self, origin: Point) {
+        self.unplaced = None;
+        if self.preferences.is_some() {
+            self.drag_save = Some(origin);
+        }
+        if let Some(routine) = &mut self.routine {
+            routine.placed(origin);
+        }
+    }
+
     /// Shared success join for immediate, notified and live-confirmed release
     /// placement, as well as autonomous confirmation.
-    pub(super) fn confirm_ordinary_movement(&mut self, origin: Point, now: Instant) {
+    pub(super) fn confirm_ordinary_movement(
+        &mut self,
+        origin: Point,
+        now: Instant,
+    ) -> Result<(), HostError> {
         let target = self.final_target.take();
         self.confirmation_deadline = None;
         let owner = std::mem::take(&mut self.movement_owner);
@@ -188,12 +216,7 @@ impl ProbeRuntime {
         match owner {
             MovementOwner::Drag if target.is_some() => {
                 if target == Some(origin) {
-                    if self.preferences.is_some() {
-                        self.drag_save = Some(origin);
-                    }
-                    if let Some(routine) = &mut self.routine {
-                        routine.placed(origin);
-                    }
+                    self.placed(origin);
                 }
                 if let Some(ground) = &mut self.ground {
                     ground.drag_completed();
@@ -211,8 +234,10 @@ impl ProbeRuntime {
                     .expect("directed owner")
                     .confirmed(origin, now);
             }
+            MovementOwner::Flight => self.flight_confirmed(origin, now)?,
             _ => {}
         }
+        Ok(())
     }
 
     pub(super) fn finish_drag_placement(
@@ -221,14 +246,18 @@ impl ProbeRuntime {
         target: Point,
         now: Instant,
     ) {
-        self.movement_owner = if self.carry.draining() {
+        self.movement_owner = if self.flight.is_some() {
+            MovementOwner::Flight
+        } else if self.carry.draining() {
             MovementOwner::HeldReturn
         } else {
             MovementOwner::Drag
         };
         self.final_target = Some(target);
         if window.in_flight_moves.is_empty() && window.confirmed_origin() == target {
-            self.confirm_ordinary_movement(target, now);
+            // Only a landing can fail, and the release only starts a flight.
+            self.confirm_ordinary_movement(target, now)
+                .expect("a release selects no pose");
         } else {
             self.confirmation_deadline = Some(now + CONFIRMATION_TIMEOUT);
         }
@@ -273,7 +302,7 @@ impl ProbeRuntime {
                     self.ordinary_movement_mismatch(target_was_pending, reason)?;
                     return Ok(Some(reason));
                 }
-                self.confirm_ordinary_movement(origin, now);
+                self.confirm_ordinary_movement(origin, now)?;
             }
             ConfigureReconciliation::GenuineMismatch {
                 requested,
@@ -289,7 +318,7 @@ impl ProbeRuntime {
             // Keep manual coalescing. A gravity step has a fixed ordinary
             // confirmation deadline and no further in-flight requests.
             ConfigureReconciliation::InFlightCatchUp { .. }
-                if !self.movement_owner.periodic() && !self.carry.returning() =>
+                if !self.movement_owner.fixed_deadline() && !self.carry.returning() =>
             {
                 self.confirmation_deadline = Some(now + CONFIRMATION_TIMEOUT);
             }
@@ -316,7 +345,7 @@ impl ProbeRuntime {
         if matches!(rec, ConfigureReconciliation::Confirmed { .. })
             && self.final_target.is_none_or(|target| target == live)
         {
-            self.confirm_ordinary_movement(live, now());
+            self.confirm_ordinary_movement(live, now())?;
         } else {
             eprintln!(
                 "[WARN] Movement confirmation mismatch: requested {}, confirmed {live}; cancelling",
@@ -345,6 +374,7 @@ impl ProbeRuntime {
     ) -> bool {
         owner_ready
             && !self.paused
+            && self.flight.is_none()
             && self.startup.is_none()
             && !owner_busy
             && self.layers.pending().is_none()
@@ -365,6 +395,7 @@ impl ProbeRuntime {
     ) -> Result<bool, HostError> {
         if self.paused
             || self.startup.is_some()
+            || self.flight.is_some()
             || !self
                 .ground
                 .as_ref()
@@ -404,7 +435,11 @@ impl ProbeRuntime {
         now: impl Fn() -> Instant,
         request: impl FnOnce(&mut ManagedProbeWindow, Point) -> Result<(), HostError>,
     ) -> Result<bool, HostError> {
-        if self.paused || self.startup.is_some() || self.ordinary_target_pending(window) {
+        if self.paused
+            || self.startup.is_some()
+            || self.flight.is_some()
+            || self.ordinary_target_pending(window)
+        {
             return Ok(false);
         }
         let Some(target) = self
@@ -454,6 +489,7 @@ impl ProbeRuntime {
     ) -> Result<bool, HostError> {
         if self.paused
             || self.startup.is_some()
+            || self.flight.is_some()
             || self.ordinary_target_pending(window)
             || self
                 .intent
@@ -509,6 +545,7 @@ impl ProbeRuntime {
             ground: self.ground.is_some(),
             paused: self.paused,
             ready: self.startup.is_none()
+                && self.flight.is_none()
                 && !owner_busy
                 && self.layers.pending().is_none()
                 && self.accepts_input()
@@ -627,6 +664,7 @@ impl ProbeRuntime {
     ) -> Result<(), HostError> {
         self.reset_pet_stroke();
         self.invalidate_routine();
+        self.end_flight(window, "movement pause")?;
         if self
             .intent
             .as_ref()

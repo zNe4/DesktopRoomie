@@ -29,7 +29,8 @@ pub(super) const MAX_POKE_HOLD_MS: u32 = 300;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct LeftClick {
     pub(super) press_time: u32,
-    /// The press interrupted a walk or routine action and consumes the click.
+    /// The press interrupted a walk, routine action, flight or landing and
+    /// consumes the click.
     pub(super) interrupted_action: bool,
 }
 
@@ -97,15 +98,24 @@ impl ProbeRuntime {
         let interrupted_action = self
             .intent
             .as_ref()
-            .is_some_and(intentional::Intentional::press_interrupts);
+            .is_some_and(intentional::Intentional::press_interrupts)
+            || self.flight.is_some();
         self.left_click = None;
+        self.throw = None;
+        // Caught with a step still outstanding, she is about to be there.
+        let caught = (self.flight.is_some() && !window.in_flight_moves.is_empty())
+            .then(|| window.requested_origin());
+        self.end_flight(window, "caught")?;
         if interrupted_action {
             self.interrupt_intent("body press")?;
         }
         self.interrupt_ground(window);
         match press {
             NewBodyPress::Left => {
-                let origin = query_origin(self, window)?;
+                let origin = match caught {
+                    Some(origin) => origin,
+                    None => query_origin(self, window)?,
+                };
                 let pointer = Point::new(event.root_x.into(), event.root_y.into());
                 if let HostAction::AcquireGrab { time } = self
                     .interaction

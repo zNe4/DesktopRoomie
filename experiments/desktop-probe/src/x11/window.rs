@@ -685,6 +685,17 @@ impl ManagedProbeWindow {
         }
     }
 
+    #[cfg(test)]
+    pub fn verify_configure_notify(
+        &mut self,
+        ev: &ConfigureNotifyEvent,
+        live: Point,
+    ) -> ConfigureReconciliation {
+        let expected = Size::new(self.width.into(), self.height.into());
+        self.reconcile_configure_with(expected, ev, true, || Ok(live))
+            .expect("live fixture")
+    }
+
     /// Reconciles actual root geometry upon receiving a ConfigureNotify event.
     ///
     /// Distinguishes ICCCM synthetic events from the WM (where `response_type & 0x80 != 0`
@@ -1777,6 +1788,7 @@ mod held_reconciliation {
                 overlay_channels: 0,
                 pose_transitions: crate::direct::PoseTransitions::NONE,
                 pose_channels: crate::direct::PoseChannels::NONE,
+                physical: crate::direct::Physical::NONE,
             };
             let dt = Duration::from_millis(7);
             runtime.intent = Some(crate::intentional::Intentional::new(1., dt, caps, 0));

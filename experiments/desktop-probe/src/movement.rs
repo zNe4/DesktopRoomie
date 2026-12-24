@@ -82,6 +82,11 @@ impl MovementSettings {
         self.period
     }
 
+    /// Root px/s², configured alike in both modes.
+    pub(crate) fn gravity(self) -> u32 {
+        self.gravity
+    }
+
     pub(crate) fn ground(self) -> Option<GroundMovement> {
         (self.mode == MovementMode::Ground).then_some(GroundMovement {
             settings: self,
