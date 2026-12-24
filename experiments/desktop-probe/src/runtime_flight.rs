@@ -20,6 +20,27 @@ pub(super) struct Throw {
     offered: bool,
 }
 
+/// Why a completed drag did not throw her. Checked in this order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Refusal {
+    /// The estimator saw no throw, or could not trust the gesture.
+    Gentle,
+    NotHeld,
+    Paused,
+    NoMovement,
+}
+
+impl Refusal {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Gentle => "gentle",
+            Self::NotHeld => "not-held",
+            Self::Paused => "paused",
+            Self::NoMovement => "no-movement",
+        }
+    }
+}
+
 pub(super) struct ActiveFlight {
     flight: Flight,
     /// Flight time 0: the confirmation of the release position.
@@ -121,18 +142,20 @@ impl ProbeRuntime {
     }
 
     /// The release decision, before the carry is consumed or anything moves:
-    /// a flight, or `None` for today's recovery or placement.
+    /// a flight, or why it is today's recovery or placement.
     pub(super) fn decide_flight(
         &self,
         pointer: Point,
         displacement: Option<[i32; 2]>,
-    ) -> Option<Flight> {
-        let displacement = displacement?;
-        let intent = self.intent.as_ref().filter(|intent| intent.throwable())?;
+    ) -> Result<Flight, Refusal> {
+        let displacement = displacement.ok_or(Refusal::Gentle)?;
+        let held = self.intent.as_ref().filter(|intent| intent.throwable());
+        let (release, bounds) = held
+            .and_then(|intent| self.carry.release_origin(pointer, intent.attached()))
+            .ok_or(Refusal::NotHeld)?;
         if self.paused {
-            return None;
+            return Err(Refusal::Paused);
         }
-        let (release, bounds) = self.carry.release_origin(pointer, intent.attached())?;
         Flight::launch(
             release,
             displacement,
@@ -140,17 +163,47 @@ impl ProbeRuntime {
             self.gravity,
             bounds,
         )
+        .ok_or(Refusal::NoMovement)
     }
 
-    /// The origin to request for a completed drag. A flight exists from here;
-    /// only its clock waits for the release position.
+    /// The facts behind the decision, so that a throw refused by a rule can be
+    /// told from one that went missing.
+    fn trace_decision(&self, pointer: Point, decision: &Result<Flight, Refusal>) {
+        let Some(intent) = self.intent.as_ref().filter(|intent| intent.can_fly()) else {
+            return;
+        };
+        let place = self.carry.release_origin(pointer, intent.attached());
+        eprintln!(
+            "[Flight] decision={} held={} paused={} gravity={} release={}",
+            decision
+                .as_ref()
+                .map_or_else(|why| why.name(), |_| "launch"),
+            intent.throwable() && place.is_some(),
+            self.paused,
+            self.gravity,
+            place.map_or_else(
+                || "none".into(),
+                |(at, b)| format!("{at} x={}..{} y={}..{}", b.min_x, b.max_x, b.min_y, b.max_y)
+            )
+        );
+    }
+
+    /// The origin to request for a completed drag, and the only handoff from
+    /// the carry. A flight exists from here; only its clock waits for the
+    /// release position.
     pub(super) fn release_or_launch(
         &mut self,
         pointer: Point,
         legacy: Point,
         displacement: Option<[i32; 2]>,
     ) -> Result<Point, HostError> {
-        let Some(flight) = self.decide_flight(pointer, displacement) else {
+        // The release position replaces a drag move that is still queued.
+        self.pending_move = None;
+        let decision = self.decide_flight(pointer, displacement);
+        if traced() {
+            self.trace_decision(pointer, &decision);
+        }
+        let Ok(flight) = decision else {
             return self.release_target(pointer, legacy);
         };
         let intent = self.intent.as_mut().expect("throwable Held");
@@ -162,7 +215,7 @@ impl ProbeRuntime {
         intent.launch()?;
         self.carry.drag = None;
         self.carry.released = true;
-        self.unplaced = None;
+        self.unplaced = true;
         eprintln!(
             "[Flight] launched at={release} displacement={:?} velocity={:?} gravity={} curve={} outside={} held_shown={attached}",
             flight.displacement,
@@ -230,7 +283,6 @@ impl ProbeRuntime {
             return Ok(());
         };
         active.log_end(reason, window.requested_origin());
-        self.unplaced = Some([window.confirmed_origin(), window.requested_origin()]);
         self.ground_evaluation_needed();
         if active.outside {
             self.retire_ordinary_movement(window);
@@ -241,13 +293,6 @@ impl ProbeRuntime {
         let reset = self.reset_intent_standing(reason);
         self.carry.repair |= active.outside;
         reset
-    }
-
-    /// Quitting saves a settled position, but catching or interrupting her in
-    /// the air is not a placement.
-    pub(super) fn left_in_flight(&self, window: &ManagedProbeWindow) -> bool {
-        self.flight.is_some()
-            || (self.unplaced).is_some_and(|ends| ends.contains(&window.confirmed_origin()))
     }
 
     pub(super) fn flight_due(&self) -> Option<Instant> {

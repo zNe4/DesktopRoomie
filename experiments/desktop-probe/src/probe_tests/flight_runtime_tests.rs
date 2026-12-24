@@ -128,11 +128,10 @@ impl Rig {
 
     /// `flush_move` and an immediate confirmation.
     fn flush(&mut self) {
-        if let Some(target) = self.r.pending_move.take() {
-            if target != self.w.requested_origin() {
-                send(&mut self.w, target).unwrap();
-                self.confirm(self.time);
-            }
+        let before = self.w.requested_origin();
+        self.r.flush_move_with(&mut self.w, send).unwrap();
+        if self.w.requested_origin() != before {
+            self.confirm(self.time);
         }
     }
 
@@ -194,8 +193,14 @@ impl Rig {
         }
     }
 
-    /// The owner loop's motion arm.
+    /// A motion that ends its event batch.
     fn motion(&mut self, to: Point) {
+        self.queue(to);
+        self.flush();
+    }
+
+    /// The owner loop's motion arm. More events of the batch may follow.
+    fn queue(&mut self, to: Point) {
         self.time += 2;
         self.pointer = to;
         let event = self.motion_event();
@@ -212,7 +217,6 @@ impl Rig {
                 self.r.pending_move = Some(target);
             }
         }
-        self.flush();
     }
 
     /// The owner loop's left release arm. The release position stays
@@ -293,7 +297,7 @@ impl Rig {
     /// A synthetic notice verified against the live origin, as the owner loop
     /// asks for while `unplaced` is set, and the cancellation it may cause.
     fn live(&mut self, origin: Point) {
-        assert!(self.r.unplaced.is_some());
+        assert!(self.r.unplaced);
         let pending = self.r.ordinary_target_pending(&self.w);
         let event = x11rb::protocol::xproto::ConfigureNotifyEvent {
             response_type: 0x80 | 22,
@@ -343,6 +347,69 @@ impl Rig {
         }
         self.time = time;
         path
+    }
+
+    /// Let ground mode finish its ordinary fall. Plane mode does nothing.
+    fn fall(&mut self) {
+        for _ in 0..1000 {
+            self.time += 16;
+            let (now, at) = (self.now(), self.w.confirmed_origin());
+            let size = self.r.committed_size().unwrap();
+            self.r
+                .evaluate_ground_with(
+                    &mut self.w,
+                    &BOUNDS,
+                    || {
+                        Ok(Some(geometry::Rect::new(
+                            at.x,
+                            at.y,
+                            size.width,
+                            size.height,
+                        )))
+                    },
+                    |_, _, _| Ok(()),
+                    || now,
+                )
+                .unwrap();
+            if self
+                .r
+                .service_ground_step_with(&mut self.w, || now, send)
+                .unwrap()
+            {
+                self.confirm(self.time + 1);
+            }
+        }
+    }
+
+    /// One complete autonomous walk, at this fixture's 1 px/s.
+    fn walk(&mut self, to: Point) {
+        self.frame();
+        let host = self.r.semantic_admission(&self.w, BOUNDS, false);
+        let outcome = self.r.intent.as_mut().unwrap().admit(
+            intentional::Command::Walk(to),
+            intentional::ActionOrigin::Developer,
+            host,
+            &mut crate::intentional::no_reactions,
+        );
+        assert!(
+            matches!(outcome, Ok(intentional::AdmitOutcome::Accepted(_))),
+            "walk refused"
+        );
+        for _ in 0..1000 {
+            self.frame();
+            let now = self.now();
+            if self
+                .r
+                .service_directed_step_with(&mut self.w, || now, send)
+                .unwrap()
+            {
+                self.confirm(self.time);
+            }
+            if self.w.confirmed_origin() == to {
+                return;
+            }
+        }
+        panic!("the walk never arrived");
     }
 
     fn cancel(&mut self) {
@@ -422,7 +489,7 @@ fn an_outstanding_release_position_delays_the_flight_and_can_refuse_it() {
                 rig.cancel();
                 assert!(rig.r.flight.is_none() && !rig.r.carry.repair);
                 assert_eq!(rig.home(), Some(START));
-                assert!(rig.r.left_in_flight(&rig.w));
+                assert!(rig.r.unplaced);
                 assert_eq!(rig.intent().planned_pose(), Pose::Idle);
             } else {
                 let clock = rig.time + 120;
@@ -434,6 +501,136 @@ fn an_outstanding_release_position_delays_the_flight_and_can_refuse_it() {
             assert_eq!(rig.r.drag_save, None);
         }
     }
+}
+
+/// The owner loop drains a batch before `flush_move`, so the last drag move can
+/// still be queued when the release from the same batch is handled.
+#[test]
+fn a_queued_drag_move_never_outlives_the_release() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Release {
+        Flight,
+        /// A flight that starts with a release offset.
+        Outside,
+        Placement,
+        Recovery,
+        /// An ordinary drag of a presenter without Held.
+        Plain,
+    }
+    use Release::*;
+    for ground in [false, true] {
+        for kind in [Flight, Outside, Placement, Recovery, Plain] {
+            // The release is at the last sent position, or at a third one.
+            // Then it is confirmed before the flush, or this long after it.
+            for wait in [
+                None,
+                Some(None),
+                Some(Some(0)),
+                Some(Some(50)),
+                Some(Some(149)),
+            ] {
+                let case = (kind, ground, wait);
+                let mut rig = Rig::new(ground, FLYING);
+                if kind == Plain {
+                    let caps = Capabilities {
+                        held_pins: None,
+                        ..caps(Physical::NONE)
+                    };
+                    rig.r.intent = Some(intentional::Intentional::new(1.0, ms(8), caps, 0));
+                }
+                let (from, step) = match kind {
+                    Flight => (FROM, THROW),
+                    Outside => (Point::new(860, 300), (-3, -3)),
+                    Recovery => (Point::new(860, 300), (0, 0)),
+                    Placement | Plain => (FROM, (0, 0)),
+                };
+                if kind == Plain {
+                    rig.press(1);
+                    rig.motion(rig.pointer + (120, 120));
+                } else {
+                    rig.carry(from + (-40 * step.0, -40 * step.1), true);
+                }
+                for _ in 0..40 {
+                    rig.motion(rig.pointer + step);
+                }
+                let sent = (rig.pointer, rig.w.confirmed_origin());
+                rig.queue(rig.pointer + (7, -4));
+                let queued = rig.r.pending_move.expect("a queued drag move");
+                rig.pointer = match wait {
+                    None => sent.0,
+                    Some(_) => rig.pointer + (5, -6),
+                };
+                let target = rig.release();
+                assert!(target != queued && queued != sent.1, "{case:?}");
+                assert_eq!(target == sent.1, wait.is_none(), "{case:?}");
+                assert_eq!(BOUNDS.contains(target), !matches!(kind, Outside | Recovery));
+                assert_eq!(rig.r.flight.is_some(), matches!(kind, Flight | Outside));
+
+                let released = rig.time;
+                if let Some(None) = wait {
+                    assert_eq!(rig.confirm(released), None);
+                }
+                let deadline = rig.r.confirmation_deadline;
+                let outstanding = matches!(wait, Some(Some(_)));
+                assert_eq!(
+                    deadline,
+                    outstanding.then(|| rig.at(released) + CONFIRMATION_TIMEOUT)
+                );
+                rig.r
+                    .flush_move_with(&mut rig.w, |_, p| panic!("{case:?} sent {p}"))
+                    .unwrap();
+                assert_eq!(rig.w.requested_origin(), target);
+                assert_eq!(rig.r.confirmation_deadline, deadline);
+                let clock = released + wait.flatten().unwrap_or(0);
+                if outstanding {
+                    assert_eq!(rig.w.in_flight_moves, [target]);
+                    assert_eq!(rig.confirm(clock), None);
+                }
+                assert_eq!(rig.w.confirmed_origin(), target);
+                assert!(!rig.r.ordinary_target_pending(&rig.w));
+                match kind {
+                    Flight | Outside => {
+                        let started = rig.r.flight.as_ref().unwrap().clock;
+                        assert_eq!(started, Some(rig.at(clock)), "{case:?}");
+                        assert_eq!((rig.r.drag_save, rig.home()), (None, Some(START)));
+                        assert_eq!(rig.land(clock, &|_| 0, 1)[0].0, 16);
+                        assert_eq!(rig.r.drag_save, Some(rig.w.confirmed_origin()));
+                    }
+                    Recovery => {
+                        assert!(rig.r.carry.returning());
+                        assert_eq!(rig.r.return_due(), Some(rig.at(clock)));
+                        assert_eq!((rig.r.drag_save, rig.home()), (None, Some(START)));
+                    }
+                    Placement | Plain => {
+                        assert_eq!((rig.r.drag_save, rig.home()), (Some(target), Some(target)));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_earlier_drag_move_confirmed_late_never_extends_the_release_deadline() {
+    let mut rig = Rig::new(false, FLYING);
+    rig.carry(Point::new(180, 420), true);
+    for _ in 0..39 {
+        rig.motion(rig.pointer + THROW);
+    }
+    // This drag move was really sent, and is still unconfirmed at the release.
+    rig.queue(rig.pointer + THROW);
+    rig.r.flush_move_with(&mut rig.w, send).unwrap();
+    let earlier = rig.w.requested_origin();
+    rig.pointer = rig.pointer + (5, -5);
+    let release = rig.release();
+    let deadline = Some(rig.now() + CONFIRMATION_TIMEOUT);
+    assert_eq!(rig.w.in_flight_moves, [earlier, release]);
+    assert_eq!(rig.notify(earlier, rig.time + 60), None);
+    assert_eq!(rig.r.confirmation_deadline, deadline);
+    assert!(rig.r.flight.as_ref().unwrap().clock.is_none());
+    assert_eq!(rig.confirm(rig.time + 90), None);
+    let clock = rig.r.flight.as_ref().unwrap().clock;
+    assert_eq!(clock, Some(rig.at(rig.time + 90)));
 }
 
 #[test]
@@ -533,7 +730,7 @@ fn every_failed_throw_condition_is_todays_placement() {
             }
             let origin = rig.release();
             assert!(rig.r.flight.is_none());
-            assert_eq!(rig.r.unplaced, None);
+            assert!(!rig.r.unplaced);
             assert_eq!(rig.intent().planned_pose(), Pose::Idle);
             if matches!(case, Down) {
                 // Below the floor: today's recovery, not a flight.
@@ -707,7 +904,7 @@ fn an_interruption_repairs_only_outside_and_never_saves() {
                     assert!(rig.r.flight.is_none() && rig.r.flight_due().is_none());
                     assert_eq!(rig.r.carry.repair, past_edge);
                     assert_eq!(rig.intent().planned_pose(), Pose::Idle);
-                    assert!(rig.r.left_in_flight(&rig.w));
+                    assert!(rig.r.unplaced);
                     // A late confirmation, even repeated, only settles her.
                     // Retired steps are checked against the live position.
                     for time in [40, 41] {
@@ -717,7 +914,7 @@ fn an_interruption_repairs_only_outside_and_never_saves() {
                             rig.notify(step, clock + time);
                         }
                     }
-                    assert!(rig.r.left_in_flight(&rig.w));
+                    assert!(rig.r.unplaced);
                     assert!(!rig.r.ordinary_target_pending(&rig.w));
                     assert!(rig.r.flight.is_none());
                     assert_eq!((rig.r.drag_save, rig.home()), (None, Some(START)));
@@ -780,7 +977,7 @@ fn a_catch_is_no_placement_and_a_tap_after_it_is_no_poke() {
                 rig.r.pointer.release_with(|| Ok(())).unwrap();
                 rig.r.safety.clear();
                 rig.r.left_click = None;
-                assert!(rig.r.left_in_flight(&rig.w));
+                assert!(rig.r.unplaced);
                 assert_eq!((rig.r.drag_save, rig.home()), (None, Some(START)));
                 assert_eq!(rig.r.ground_eligible(&rig.w, true, false), ground);
 
@@ -788,10 +985,10 @@ fn a_catch_is_no_placement_and_a_tap_after_it_is_no_poke() {
                 rig.pointer = there + (80, 80);
                 rig.time += 100;
                 rig.throw(FROM, THROW, true);
-                assert!(rig.r.flight.is_some() && rig.r.unplaced.is_none());
+                assert!(rig.r.flight.is_some() && rig.r.unplaced);
                 rig.land(rig.time, &|_| 0, 1);
                 assert_eq!(rig.home(), Some(rig.w.confirmed_origin()));
-                assert!(!rig.r.left_in_flight(&rig.w));
+                assert!(!rig.r.unplaced);
             }
         }
     }
@@ -827,6 +1024,125 @@ fn a_catch_then_a_gentle_drag_places_and_a_press_during_land_is_no_poke() {
     assert_eq!(rig.intent().planned_pose(), Pose::Idle);
 }
 
+/// After a flight ends early she can fall, be corrected or walk anywhere. None
+/// of it is a placement, so quitting saves nothing and her home stays.
+#[test]
+fn only_a_landing_or_a_completed_drag_restores_saving() {
+    for ground in [false, true] {
+        for how in ["tap", "layout", "paused"] {
+            for restore in ["drag", "landing"] {
+                let mut rig = Rig::new(ground, FLYING);
+                rig.throw(FROM, THROW, true);
+                let clock = rig.time;
+                assert!(rig.r.unplaced, "from the launch on");
+                for i in 1..=10 {
+                    rig.step(clock + 16 * i);
+                    rig.confirm(clock + 16 * i + 1);
+                }
+                rig.time = clock + 170;
+                let caught = rig.w.confirmed_origin();
+                match how {
+                    "tap" => {
+                        rig.pointer = caught + (80, 80);
+                        rig.press(1);
+                        let event = rig.event(1);
+                        rig.r.finish_throw(&event);
+                        rig.r.interaction.handle_left_release_on_body(
+                            rig.pointer,
+                            true,
+                            event.time,
+                            &BOUNDS,
+                        );
+                        rig.r.pointer.release_with(|| Ok(())).unwrap();
+                        rig.r.safety.clear();
+                        rig.r.left_click = None;
+                    }
+                    "layout" => rig.cancel(),
+                    _ => {
+                        rig.r.pause_movement(&mut rig.w, true).unwrap();
+                        rig.r.pause_movement(&mut rig.w, false).unwrap();
+                    }
+                }
+                let unsaved = |rig: &mut Rig, moved: bool| {
+                    assert_eq!(rig.w.confirmed_origin() != caught, moved, "{how}");
+                    let now = rig.now();
+                    rig.r
+                        .routine_turn(&rig.w, BOUNDS, 0, false, now, None)
+                        .unwrap();
+                    assert!(rig.r.unplaced);
+                    assert_eq!((rig.r.drag_save, rig.home()), (None, Some(START)));
+                };
+                unsaved(&mut rig, false);
+                rig.fall();
+                assert_eq!(rig.w.confirmed_origin().y == BOUNDS.max_y, ground);
+                unsaved(&mut rig, ground);
+
+                // A smaller work area pushes her somewhere new, then she walks.
+                let narrow = ValidOriginBounds::new(0, 200, 0, 640);
+                let at = rig.w.confirmed_origin();
+                let size = rig.r.committed_size().unwrap();
+                let actual = geometry::Rect::new(at.x, at.y, size.width, size.height);
+                rig.r
+                    .placement_with(&mut rig.w, actual, &narrow, send)
+                    .unwrap();
+                let target = Point::new(200, at.y);
+                assert_eq!(rig.confirm(rig.time), None);
+                let later = Instant::now() + CONFIRMATION_TIMEOUT;
+                assert!(rig.r.check_correction(later, target, &narrow).unwrap());
+                assert_eq!(rig.w.confirmed_origin(), target);
+                unsaved(&mut rig, true);
+                rig.walk(target + (-5, 0));
+                unsaved(&mut rig, true);
+
+                rig.pointer = rig.w.confirmed_origin() + (80, 80);
+                rig.time += 100;
+                let origin = if restore == "drag" {
+                    rig.carry(Point::new(200, 200), true);
+                    assert!(rig.r.unplaced, "a drag in progress is no placement");
+                    let origin = rig.release();
+                    if !rig.w.in_flight_moves.is_empty() {
+                        assert!(rig.r.unplaced);
+                        rig.confirm(rig.time);
+                    }
+                    origin
+                } else {
+                    rig.throw(FROM, THROW, true);
+                    assert!(rig.r.unplaced);
+                    rig.land(rig.time, &|_| 0, 1);
+                    rig.w.confirmed_origin()
+                };
+                assert!(!rig.r.unplaced);
+                assert_eq!(
+                    (rig.r.drag_save.take(), rig.home()),
+                    (Some(origin), Some(origin))
+                );
+                // What follows a placement is saved at Quit as always.
+                rig.fall();
+                assert!(!rig.r.unplaced && rig.r.drag_save.is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_refused_throw_names_the_rule_that_refused_it() {
+    let mut rig = Rig::new(false, FLYING);
+    rig.carry(FROM, true);
+    let (pointer, up) = (rig.pointer, Some([200, -200]));
+    let why = |rig: &Rig, d| rig.r.decide_flight(pointer, d).err();
+    assert_eq!(why(&rig, up), None);
+    assert_eq!(why(&rig, None), Some(Refusal::Gentle));
+    rig.r.paused = true;
+    assert_eq!(why(&rig, up), Some(Refusal::Paused));
+    rig.r.reset_intent_standing("layer changed").unwrap();
+    assert_eq!(why(&rig, up), Some(Refusal::NotHeld));
+
+    let mut rig = Rig::new(false, FLYING);
+    rig.carry(Point::new(400, BOUNDS.max_y), true);
+    let floor = rig.r.decide_flight(rig.pointer, Some([200, 0]));
+    assert_eq!(floor.err(), Some(Refusal::NoMovement));
+}
+
 #[test]
 fn a_moved_or_unconfirmed_step_ends_the_flight_through_the_mismatch_path() {
     for ground in [false, true] {
@@ -853,7 +1169,7 @@ fn a_moved_or_unconfirmed_step_ends_the_flight_through_the_mismatch_path() {
             assert!(rig.r.flight.is_none());
             assert_eq!((rig.r.drag_save, rig.home()), (None, Some(START)));
             assert_eq!(rig.w.confirmed_origin(), elsewhere);
-            assert!(rig.r.left_in_flight(&rig.w));
+            assert!(rig.r.unplaced);
             if let Some(ground) = &rig.r.ground {
                 assert!(!ground.needs_evaluation(), "gravity stays inhibited");
             }
@@ -883,7 +1199,13 @@ fn the_owner_loop_wires_every_flight_boundary_in_order() {
     let superseded = find("if runtime.flight_superseded(owner.active().is_some())");
     assert!(superseded < offer);
     assert!(find("runtime.end_flight(window, \"layer changed\")?;") > offer);
-    assert!(owner.contains("&& !runtime.left_in_flight(window)"));
+    // Quitting asks for a placement, not for coordinates.
+    let quit = owner.rfind(".snapshot_position(owner, None)").unwrap();
+    let guard = owner.rfind("&& !runtime.unplaced").unwrap();
+    assert!(guard < quit && owner[guard..quit].lines().count() < 20);
+    // One handoff from the carry, which drops a move that is still queued.
+    assert_eq!(owner.matches("release_or_launch(").count(), 1);
+    assert!(!owner.contains("release_target("));
 }
 
 #[test]

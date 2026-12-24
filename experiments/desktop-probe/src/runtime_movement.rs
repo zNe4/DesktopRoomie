@@ -189,8 +189,9 @@ impl ProbeRuntime {
     }
 
     /// An owner placement confirmed at its exact target: saved, and her home.
+    /// Only a completed drag and a landing call this.
     pub(super) fn placed(&mut self, origin: Point) {
-        self.unplaced = None;
+        self.unplaced = false;
         if self.preferences.is_some() {
             self.drag_save = Some(origin);
         }

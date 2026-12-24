@@ -1118,9 +1118,10 @@ struct ProbeRuntime {
     throw: Option<runtime_flight::Throw>,
     flight: Option<runtime_flight::ActiveFlight>,
     gravity: u32,
-    /// The confirmed and the last requested origin when a flight ended early.
-    /// Quitting at either saves nothing.
-    unplaced: Option<[Point; 2]>,
+    /// A throw left her last placement and none has been confirmed since, so
+    /// quitting saves nothing. Set at launch. Only `placed` clears it: where
+    /// she is, or what moved her there, never does.
+    unplaced: bool,
     intent: Option<intentional::Intentional>,
     pet_stroke: Option<pet_gesture::PetStroke>,
     pending_pet: Option<(u64, u64)>, // Active routine Walk ID and its outstanding step number.
@@ -1298,7 +1299,7 @@ impl ProbeRuntime {
             throw: None,
             flight: None,
             gravity: movement::MovementSettings::default().gravity(),
-            unplaced: None,
+            unplaced: false,
             intent: None,
             pet_stroke: None,
             pending_pet: None,
@@ -1715,9 +1716,18 @@ impl ProbeRuntime {
         conn: &impl Connection,
         window: &mut ManagedProbeWindow,
     ) -> Result<(), HostError> {
+        self.flush_move_with(window, |window, target| {
+            window.configure_position(conn, target)
+        })
+    }
+    fn flush_move_with(
+        &mut self,
+        window: &mut ManagedProbeWindow,
+        send: impl FnOnce(&mut ManagedProbeWindow, Point) -> Result<(), HostError>,
+    ) -> Result<(), HostError> {
         if let Some(target) = self.pending_move.take() {
             if target != window.requested_origin() {
-                window.configure_position(conn, target)?;
+                send(window, target)?;
                 if self.carry.active() {
                     self.carry.trace_request(target);
                 }
@@ -6740,12 +6750,7 @@ fn run_probe(
             runtime.carry.repair = false;
             if runtime.body == BodyAvailability::Ready && runtime.correction.is_none() {
                 if window.verified_visible(conn, current_desktop, atoms.wm_desktop)? {
-                    let in_flight = runtime.left_in_flight(window);
                     runtime.placement(conn, root, window, &bounds)?;
-                    if in_flight {
-                        // Correcting an interrupted flight does not place her.
-                        runtime.unplaced = Some([window.requested_origin(); 2]);
-                    }
                 } else {
                     runtime.native_unavailable(conn, window)?;
                 }
@@ -7522,7 +7527,7 @@ fn run_probe(
                         runtime.carry.active()
                             || runtime.carry.released
                             || runtime.flight.is_some()
-                            || runtime.unplaced.is_some(),
+                            || runtime.unplaced,
                     )? {
                         ConfigureReconciliation::UnexpectedSizeChange { expected, actual } => {
                             runtime.invalidate_frame_and_fence(conn, window);
@@ -8309,7 +8314,7 @@ fn run_probe(
         && owner.active().is_none()
         && runtime.startup.is_none()
         && runtime.body != BodyAvailability::Destroyed
-        && !runtime.left_in_flight(window)
+        && !runtime.unplaced
     {
         if let Err(e) = (NativeVisibility {
             recover_owner: None,
