@@ -29,7 +29,7 @@ fn caps(physical: Physical) -> Capabilities {
     Capabilities {
         springs: [None; 8],
         held_pins: Some([[PIN.x, PIN.y], [99, 50]]),
-        walk_edges_per_second: 0.5,
+        walk_edges_per_second: Some(0.5),
         posture: None,
         pet: None,
         reactions: true,
@@ -37,6 +37,7 @@ fn caps(physical: Physical) -> Capabilities {
         idle_cue_sitting: false,
         seated_pet: false,
         standing_pet: false,
+        stroke_pet: false,
         transitions: true,
         overlay_channels: 0,
         pose_channels: direct::PoseChannels::NONE,
@@ -105,7 +106,8 @@ impl Rig {
         }
         r.movement_period = PERIOD;
         r.intent = Some(
-            intentional::Intentional::new(1.0, ms(8), caps(physical), 0).with_transitions(ms(250)),
+            intentional::Intentional::new(Some(1.0), ms(8), caps(physical), 0)
+                .with_transitions(ms(250)),
         );
         let mut routine = autonomy::QuietRoutine::new(1);
         routine.settled(0, START);
@@ -573,7 +575,7 @@ fn a_queued_drag_move_never_outlives_the_release() {
                         held_pins: None,
                         ..caps(Physical::NONE)
                     };
-                    rig.r.intent = Some(intentional::Intentional::new(1.0, ms(8), caps, 0));
+                    rig.r.intent = Some(intentional::Intentional::new(Some(1.0), ms(8), caps, 0));
                 }
                 let (from, step) = match kind {
                     Flight => (FROM, THROW),
@@ -1280,8 +1282,8 @@ fn the_release_into_airborne_equals_the_release_into_idle() {
                     },
                     ..caps(physical)
                 };
-                let mut intent =
-                    intentional::Intentional::new(1.0, ms(8), caps, 0).with_transitions(ms(global));
+                let mut intent = intentional::Intentional::new(Some(1.0), ms(8), caps, 0)
+                    .with_transitions(ms(global));
                 let mut frames = Vec::new();
                 for time in (8..=600).step_by(8) {
                     match time {

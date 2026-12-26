@@ -9,10 +9,10 @@ const FINITE: Duration = Duration::from_millis(400);
 const CAPS: Capabilities = Capabilities {
     springs: [None; 8],
     held_pins: None,
-    walk_edges_per_second: 0.5,
+    walk_edges_per_second: Some(0.5),
     posture: Some(PostureDurations {
-        sit_down: FINITE,
-        stand_up: FINITE,
+        sit_down: Some(FINITE),
+        stand_up: Some(FINITE),
     }),
     pet: Some(FINITE),
     reactions: false,
@@ -20,6 +20,7 @@ const CAPS: Capabilities = Capabilities {
     idle_cue_sitting: false,
     seated_pet: false,
     standing_pet: false,
+    stroke_pet: false,
     transitions: true,
     overlay_channels: 0,
     pose_transitions: crate::direct::PoseTransitions::NONE,
@@ -32,6 +33,7 @@ const REACT: Capabilities = Capabilities {
     idle_cue_sitting: true,
     seated_pet: true,
     standing_pet: true,
+    stroke_pet: true,
     ..CAPS
 };
 /// Keeps the default pose's view and facing.
@@ -60,7 +62,8 @@ struct Rig {
 impl Rig {
     fn new(capabilities: Capabilities, duration: Duration) -> Self {
         Self {
-            intent: Intentional::new(100.0, PERIOD, capabilities, 0).with_transitions(duration),
+            intent: Intentional::new(Some(100.0), PERIOD, capabilities, 0)
+                .with_transitions(duration),
             now: Duration::ZERO,
         }
     }

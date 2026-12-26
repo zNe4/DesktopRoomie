@@ -8,15 +8,15 @@ fn semantic(now: Instant) -> (ProbeRuntime, ManagedProbeWindow) {
     runtime.ground = None;
     runtime.pet_stroke = Some(pet_gesture::PetStroke::new(380));
     runtime.intent = Some(intentional::Intentional::new(
-        100.0,
+        Some(100.0),
         PERIOD,
         direct::Capabilities {
             springs: [None; 8],
             held_pins: None,
-            walk_edges_per_second: 0.5,
+            walk_edges_per_second: Some(0.5),
             posture: Some(direct::PostureDurations {
-                sit_down: PERIOD,
-                stand_up: PERIOD,
+                sit_down: Some(PERIOD),
+                stand_up: Some(PERIOD),
             }),
             pet: Some(PERIOD),
             reactions: false,
@@ -24,6 +24,7 @@ fn semantic(now: Instant) -> (ProbeRuntime, ManagedProbeWindow) {
             idle_cue_sitting: false,
             seated_pet: false,
             standing_pet: false,
+            stroke_pet: false,
             transitions: false,
             overlay_channels: 0,
             pose_transitions: crate::direct::PoseTransitions::NONE,
@@ -1062,10 +1063,10 @@ fn reactive(now: Instant) -> (ProbeRuntime, ManagedProbeWindow) {
     let caps = direct::Capabilities {
         springs: [None; 8],
         held_pins: None,
-        walk_edges_per_second: 0.5,
+        walk_edges_per_second: Some(0.5),
         posture: Some(direct::PostureDurations {
-            sit_down: PERIOD,
-            stand_up: PERIOD,
+            sit_down: Some(PERIOD),
+            stand_up: Some(PERIOD),
         }),
         pet: Some(PERIOD),
         reactions: true,
@@ -1073,13 +1074,14 @@ fn reactive(now: Instant) -> (ProbeRuntime, ManagedProbeWindow) {
         idle_cue_sitting: true,
         seated_pet: true,
         standing_pet: true,
+        stroke_pet: true,
         transitions: false,
         overlay_channels: 0,
         pose_transitions: crate::direct::PoseTransitions::NONE,
         pose_channels: direct::PoseChannels::NONE,
         physical: crate::direct::Physical::NONE,
     };
-    runtime.intent = Some(intentional::Intentional::new(100.0, PERIOD, caps, 0));
+    runtime.intent = Some(intentional::Intentional::new(Some(100.0), PERIOD, caps, 0));
     (runtime, window)
 }
 
@@ -1331,10 +1333,10 @@ fn expressive(now: Instant) -> (ProbeRuntime, ManagedProbeWindow) {
     let caps = direct::Capabilities {
         springs: [None; 8],
         held_pins: None,
-        walk_edges_per_second: 0.5,
+        walk_edges_per_second: Some(0.5),
         posture: Some(direct::PostureDurations {
-            sit_down: PERIOD,
-            stand_up: PERIOD,
+            sit_down: Some(PERIOD),
+            stand_up: Some(PERIOD),
         }),
         pet: Some(PERIOD),
         reactions: true,
@@ -1342,6 +1344,7 @@ fn expressive(now: Instant) -> (ProbeRuntime, ManagedProbeWindow) {
         idle_cue_sitting: true,
         seated_pet: true,
         standing_pet: true,
+        stroke_pet: true,
         transitions: false,
         overlay_channels: 1,
         pose_transitions: crate::direct::PoseTransitions::NONE,
@@ -1355,7 +1358,7 @@ fn expressive(now: Instant) -> (ProbeRuntime, ManagedProbeWindow) {
         },
         physical: crate::direct::Physical::NONE,
     };
-    runtime.intent = Some(intentional::Intentional::new(100.0, PERIOD, caps, 0));
+    runtime.intent = Some(intentional::Intentional::new(Some(100.0), PERIOD, caps, 0));
     (runtime, window)
 }
 
@@ -1520,4 +1523,35 @@ fn an_expressed_idle_cue_uses_one_routine_opportunity() {
         assert!(overlaid(&runtime, PERIOD));
     }
     assert!(expressed > 0);
+}
+
+#[test]
+fn without_a_stroke_answer_no_part_of_the_gesture_runs() {
+    let now = Instant::now();
+    let (mut runtime, window) = reactive(now);
+    runtime.pet_stroke = None;
+    let AdmitOutcome::Accepted(id) = ({
+        let host = runtime.settled_semantic_admission(&window, BOUNDS, false);
+        let command = Command::Walk(Point::new(200, 100));
+        (runtime.intent.as_mut().unwrap())
+            .admit(
+                command,
+                ActionOrigin::Routine,
+                host,
+                &mut crate::intentional::no_reactions,
+            )
+            .unwrap()
+    }) else {
+        panic!("walk")
+    };
+    // It would panic if the presenter were ever asked.
+    let presenter = Reactor::new(&[]);
+    stroke_with(&mut runtime, &window, 10, now, Some(&presenter));
+    assert_eq!(runtime.pending_pet, None);
+    assert!(!runtime
+        .service_pending_pet(&window, BOUNDS, false, now, Some(&presenter))
+        .unwrap());
+    let intent = runtime.intent.as_ref().unwrap();
+    assert_eq!(intent.routine_walk_step().unwrap().0, id);
+    assert_eq!(intent.pet_terminal(), None);
 }

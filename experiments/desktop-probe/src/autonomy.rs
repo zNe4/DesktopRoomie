@@ -12,7 +12,7 @@ pub(super) struct RoutineFacts {
     pub(super) ground: bool,
     pub(super) standing: bool,
     pub(super) can_change_posture: bool,
-    pub(super) speed: f64,
+    pub(super) speed: Option<f64>,
     /// Structural `IdleCue` availability for standing and routine-seated posture.
     pub(super) idle_cue_standing: bool,
     pub(super) idle_cue_sitting: bool,
@@ -141,7 +141,10 @@ impl QuietRoutine {
         if facts.is_some_and(|f| f.standing || !f.can_change_posture) {
             self.end_episode();
         }
-        let available = facts.is_some_and(|f| f.standing || f.can_change_posture);
+        // Nothing to choose from: no timer at all.
+        let available = facts.is_some_and(|f| {
+            f.can_change_posture || f.standing && (f.speed.is_some() || f.idle_cue_standing)
+        });
         if !available || self.action.is_some() {
             self.disarm();
             return None;
@@ -215,6 +218,7 @@ impl QuietRoutine {
     }
 
     fn target(&mut self, facts: &RoutineFacts) -> Option<Point> {
+        let speed = facts.speed?;
         let bounds = facts.bounds;
         if facts.ground && facts.origin.y != bounds.max_y {
             return None;
@@ -226,8 +230,8 @@ impl QuietRoutine {
         let edge = f64::from(facts.edge);
         let radius_x = (1.25 * edge).round().clamp(64.0, 640.0) as i32;
         let radius_y = (0.6 * edge).round().clamp(32.0, 320.0) as i32;
-        let min_walk = (0.2 * edge).round().max(24.0).max(facts.speed);
-        let max_walk = facts.speed * 3.0;
+        let min_walk = (0.2 * edge).round().max(24.0).max(speed);
+        let max_walk = speed * 3.0;
         if min_walk > max_walk {
             return None;
         }
@@ -330,7 +334,7 @@ mod tests {
             ground: false,
             standing: true,
             can_change_posture: true,
-            speed: 105.0,
+            speed: Some(105.0),
             idle_cue_standing: false,
             idle_cue_sitting: false,
         }
@@ -726,5 +730,37 @@ mod tests {
         routine.settled(2, other);
         routine.settled(2, home);
         assert_eq!(routine.anchor, Some(other));
+    }
+
+    #[test]
+    fn the_routine_offers_only_what_she_can_do() {
+        for bits in 0..8 {
+            let [walks, sits, cues] = [1, 2, 4].map(|bit| bits & bit != 0);
+            let facts = RoutineFacts {
+                speed: walks.then_some(105.0),
+                can_change_posture: sits,
+                idle_cue_standing: cues,
+                ..facts()
+            };
+            let mut now = Instant::now();
+            let mut routine = QuietRoutine::new(1);
+            if bits == 0 {
+                // Nothing to choose from, so nothing wakes the host.
+                assert_eq!(routine.deadline(Some(&facts), now), None);
+                continue;
+            }
+            let mut seen = [false; 3];
+            for _ in 0..500 {
+                now = routine.deadline(Some(&facts), now).unwrap();
+                match routine.decide(&facts, now) {
+                    None => {}
+                    Some(Command::Walk(_)) => seen[0] = true,
+                    Some(Command::Sit) => seen[1] = true,
+                    Some(Command::IdleCue) => seen[2] = true,
+                    other => panic!("{other:?}"),
+                }
+            }
+            assert_eq!(seen, [walks, sits, cues]);
+        }
     }
 }

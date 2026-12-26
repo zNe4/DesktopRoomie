@@ -290,7 +290,9 @@ pub struct Capabilities {
     /// Client pixel indices, left then right.
     pub springs: [Option<crate::held::Spring>; 8],
     pub held_pins: Option<[[i32; 2]; 2]>,
-    pub walk_edges_per_second: f64,
+    /// Absent: this character does not walk.
+    pub walk_edges_per_second: Option<f64>,
+    /// Absent: this character does not sit.
     pub posture: Option<PostureDurations>,
     pub pet: Option<Duration>,
     /// The presenter implements data-driven reaction resolution (package v3).
@@ -304,6 +306,9 @@ pub struct Capabilities {
     /// Standing popup `Pet` is structurally available: zero `pet` rules (the
     /// bound pet performance), or a `pet` rule admitting standing popup context.
     pub standing_pet: bool,
+    /// With `reactions`: a stroke can structurally select something, the bound
+    /// pet performance or a `pet` rule. Otherwise the host never looks for one.
+    pub stroke_pet: bool,
     /// The presenter evaluates `Selection::transition`.
     pub transitions: bool,
     /// Declared overlay channels, at most eight. Zero disables overlays.
@@ -313,10 +318,12 @@ pub struct Capabilities {
     pub physical: Physical,
 }
 
+/// The optional animations between standing and sitting. Without one, that
+/// change is direct.
 #[derive(Clone, Copy, Debug)]
 pub struct PostureDurations {
-    pub sit_down: Duration,
-    pub stand_up: Duration,
+    pub sit_down: Option<Duration>,
+    pub stand_up: Option<Duration>,
 }
 
 impl Capabilities {
@@ -333,7 +340,7 @@ impl Capabilities {
         let valid = |duration: Duration| !duration.is_zero() && duration <= MAX_FINITE_POSE;
         if !self
             .posture
-            .is_none_or(|posture| valid(posture.sit_down) && valid(posture.stand_up))
+            .is_none_or(|p| p.sit_down.is_none_or(valid) && p.stand_up.is_none_or(valid))
             || !self.pet.is_none_or(valid)
         {
             return Err("Invalid direct finite pose duration".into());
@@ -342,9 +349,13 @@ impl Capabilities {
             && (self.idle_cue_standing
                 || self.idle_cue_sitting
                 || self.seated_pet
-                || self.standing_pet)
+                || self.standing_pet
+                || self.stroke_pet)
         {
             return Err("Reaction capabilities require reaction resolution".into());
+        }
+        if self.posture.is_none() && (self.idle_cue_sitting || self.seated_pet) {
+            return Err("Seated reactions require sitting".into());
         }
         if usize::from(self.overlay_channels) > MAX_OVERLAY_CHANNELS
             || !self.pose_channels.within(self.overlay_channels)
@@ -383,6 +394,15 @@ impl Capabilities {
         Ok(())
     }
 
+    /// Whether a stroke can ever be answered, in some posture she can take.
+    pub(crate) fn strokes(&self) -> bool {
+        if self.reactions {
+            self.stroke_pet
+        } else {
+            self.pet.is_some()
+        }
+    }
+
     fn transitions_of(&self, pose: Pose) -> PerformanceTransitions {
         match pose {
             Pose::Airborne => self
@@ -402,20 +422,25 @@ impl Capabilities {
         edge: u32,
         multiplier: f64,
         period: Duration,
-    ) -> Result<f64, HostError> {
-        let speed = self.walk_edges_per_second * f64::from(edge) * multiplier;
+    ) -> Result<Option<f64>, HostError> {
+        const INVALID: &str = "Invalid size-relative walking speed";
+        if !multiplier.is_finite() || multiplier <= 0.0 {
+            return Err(INVALID.into());
+        }
+        let Some(edges) = self.walk_edges_per_second else {
+            return Ok(None);
+        };
+        let speed = edges * f64::from(edge) * multiplier;
         let progress = speed * period.as_secs_f64();
         if !speed.is_finite()
             || speed <= 0.0
-            || !multiplier.is_finite()
-            || multiplier <= 0.0
-            || !self.walk_edges_per_second.is_finite()
-            || self.walk_edges_per_second <= 0.0
+            || !edges.is_finite()
+            || edges <= 0.0
             || !progress.is_normal()
         {
-            return Err("Invalid size-relative walking speed".into());
+            return Err(INVALID.into());
         }
-        Ok(speed)
+        Ok(Some(speed))
     }
 }
 
@@ -681,7 +706,7 @@ impl GripBlend {
 pub(crate) struct Intentional {
     pub(crate) motion: crate::held::Motion,
     grip: Option<GripBlend>,
-    speed: f64,
+    speed: Option<f64>,
     capabilities: Capabilities,
     posture: Posture,
     seated_by_routine: bool,
@@ -699,6 +724,9 @@ pub(crate) struct Intentional {
     submitted: Selection,
     /// Facts of `submitted`; absent until the first positive frame returns.
     committed: Option<Committed>,
+    /// `submitted` still draws something seated: a pose or reaction of the
+    /// seated posture, or a blend that began while one was visible.
+    shows_seated: bool,
     started_at: Option<Duration>,
     restoring: bool,
     /// Default ordinary transition length; zero disables ordinary blends.
@@ -730,7 +758,7 @@ impl Intentional {
 
 impl Intentional {
     pub(crate) fn new(
-        speed: f64,
+        speed: Option<f64>,
         period: Duration,
         capabilities: Capabilities,
         reaction_seed: u64,
@@ -754,6 +782,7 @@ impl Intentional {
             overlays: Overlays::default(),
             submitted: Selection::default(),
             committed: None,
+            shows_seated: false,
             started_at: Some(Duration::ZERO),
             restoring: false,
             transition_duration: Duration::ZERO,
@@ -808,6 +837,8 @@ impl Intentional {
             || !same_orientation
             || self.pending_hard_cut
             || pose == Pose::Held
+            // She would slide while still drawn seated.
+            || pose == Pose::Walk && self.shows_seated
         {
             Duration::ZERO
         } else if release_selection {
@@ -951,6 +982,17 @@ impl Intentional {
         }
     }
 
+    /// The pose that begins a change of posture: its animation, or without
+    /// one the new posture itself.
+    fn toward(&self, posture: Posture) -> Pose {
+        let durations = self.capabilities.posture;
+        match posture {
+            Posture::Standing if durations.is_some_and(|p| p.stand_up.is_some()) => Pose::StandUp,
+            Posture::Sitting if durations.is_some_and(|p| p.sit_down.is_some()) => Pose::SitDown,
+            _ => posture.pose(),
+        }
+    }
+
     fn walk_prerequisite(&self) -> bool {
         self.walking() && self.posture == Posture::Sitting
     }
@@ -961,7 +1003,8 @@ impl Intentional {
         use crate::interaction::MenuItem;
         let caps = self.capabilities;
         let pet = match self.posture {
-            Posture::Standing => caps.pet.is_some() && (!caps.reactions || caps.standing_pet),
+            Posture::Standing if caps.reactions => caps.standing_pet,
+            Posture::Standing => caps.pet.is_some(),
             Posture::Sitting => caps.reactions && caps.seated_pet,
         };
         [
@@ -1022,6 +1065,7 @@ impl Intentional {
                 return Err(Rejection::Unsupported);
             }
             Command::Poke if !reactions => return Err(Rejection::Unsupported),
+            Command::Walk(_) if self.speed.is_none() => return Err(Rejection::Unsupported),
             _ => {}
         }
         if let Command::Walk(target) = command {
@@ -1129,7 +1173,7 @@ impl Intentional {
                 let walk = Walk::new(host.origin, target, next_facing, next_view);
                 if self.posture == Posture::Sitting {
                     (
-                        Pose::StandUp,
+                        self.toward(Posture::Standing),
                         facing,
                         View::Front,
                         Duration::ZERO,
@@ -1165,7 +1209,7 @@ impl Intentional {
                 Action::Turn,
             ),
             Command::Sit if self.posture == Posture::Standing => (
-                Pose::SitDown,
+                self.toward(Posture::Sitting),
                 facing,
                 View::Front,
                 Duration::ZERO,
@@ -1179,7 +1223,7 @@ impl Intentional {
                 Action::StandAfterWalk,
             ),
             Command::Stand if self.posture == Posture::Sitting => (
-                Pose::StandUp,
+                self.toward(Posture::Standing),
                 facing,
                 View::Front,
                 Duration::ZERO,
@@ -1336,7 +1380,7 @@ impl Intentional {
         )
     }
 
-    pub(crate) fn walk_speed(&self) -> f64 {
+    pub(crate) fn walk_speed(&self) -> Option<f64> {
         self.speed
     }
 
@@ -1577,8 +1621,14 @@ impl Intentional {
 
     fn finite_duration(&self, pose: Pose) -> Option<Duration> {
         match pose {
-            Pose::SitDown => self.capabilities.posture.map(|posture| posture.sit_down),
-            Pose::StandUp => self.capabilities.posture.map(|posture| posture.stand_up),
+            Pose::SitDown => self
+                .capabilities
+                .posture
+                .and_then(|posture| posture.sit_down),
+            Pose::StandUp => self
+                .capabilities
+                .posture
+                .and_then(|posture| posture.stand_up),
             Pose::Pet => self.capabilities.pet,
             Pose::Land => self.capabilities.physical.land.map(|land| land.duration),
             Pose::Reaction(handle) => match self.current_action() {
@@ -1673,6 +1723,12 @@ impl Intentional {
                 self.finite_duration(selection.pose)
             },
         });
+        // Posture changes only below, so a reaction played in this one.
+        self.shows_seated = match selection.pose {
+            Pose::Sitting => true,
+            Pose::Reaction(_) if self.posture == Posture::Sitting => true,
+            _ => self.shows_seated && selection.transition.is_some(),
+        };
         self.submitted = selection;
         // An older frame that shows another facing leaves the launch pending.
         self.launch_facing = self
@@ -1797,7 +1853,7 @@ impl Intentional {
     }
 
     pub(crate) fn step(&mut self, origin: Point, now: Instant) -> Option<Point> {
-        let (period, speed) = (self.period, self.speed);
+        let (period, speed) = (self.period, self.speed?);
         let walk = self.walk()?;
         let target = walk.step(origin, now, period, speed)?;
         walk.requests += 1;
@@ -1832,6 +1888,10 @@ mod transition_tests;
 mod overlay_tests;
 
 #[cfg(test)]
+#[path = "probe_tests/capability_tests.rs"]
+mod capability_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1840,10 +1900,10 @@ mod tests {
     const CAPS: Capabilities = Capabilities {
         springs: [None; 8],
         held_pins: None,
-        walk_edges_per_second: 0.5,
+        walk_edges_per_second: Some(0.5),
         posture: Some(PostureDurations {
-            sit_down: FINITE,
-            stand_up: FINITE,
+            sit_down: Some(FINITE),
+            stand_up: Some(FINITE),
         }),
         pet: Some(FINITE),
         reactions: false,
@@ -1851,6 +1911,7 @@ mod tests {
         idle_cue_sitting: false,
         seated_pet: false,
         standing_pet: false,
+        stroke_pet: false,
         transitions: false,
         overlay_channels: 0,
         pose_transitions: crate::direct::PoseTransitions::NONE,
@@ -1903,7 +1964,7 @@ mod tests {
         // An interrupted walk or turn that no frame has shown returns to the
         // submitted facing, exactly as before flights.
         for command in [right, Command::Turn(Facing::Right)] {
-            let mut intent = Intentional::new(100.0, PERIOD, CAPS, 0);
+            let mut intent = Intentional::new(Some(100.0), PERIOD, CAPS, 0);
             assert_eq!(returned(&mut intent, PERIOD).facing, Facing::Left);
             admit(&mut intent, command);
             assert_eq!(intent.planned.facing, Facing::Right);
@@ -1912,7 +1973,7 @@ mod tests {
         }
         // A facing chosen after a launch replaces the launch's own, even where
         // it equals the submitted one.
-        let mut intent = Intentional::new(100.0, PERIOD, CAPS, 0);
+        let mut intent = Intentional::new(Some(100.0), PERIOD, CAPS, 0);
         returned(&mut intent, PERIOD);
         intent.launch_facing = Some(Facing::Right);
         assert_eq!(intent.facing(), Facing::Right);
@@ -1925,7 +1986,7 @@ mod tests {
     #[test]
     fn popup_noop_and_rejection_leave_restoration_and_routine_terminal_intact() {
         let host = host(Point::new(0, 0));
-        let mut intent = Intentional::new(100.0, PERIOD, CAPS, 0);
+        let mut intent = Intentional::new(Some(100.0), PERIOD, CAPS, 0);
         let AdmitOutcome::Accepted(id) = intent
             .admit(Command::Sit, ActionOrigin::Routine, host, &mut no_reactions)
             .unwrap()
@@ -1967,7 +2028,7 @@ mod tests {
     #[test]
     fn routine_sitting_survives_unreturned_stand_and_unsafe_physical_reset_stays_busy() {
         let host = host(Point::new(0, 0));
-        let mut intent = Intentional::new(100.0, PERIOD, CAPS, 0);
+        let mut intent = Intentional::new(Some(100.0), PERIOD, CAPS, 0);
         intent
             .admit(Command::Sit, ActionOrigin::Routine, host, &mut no_reactions)
             .unwrap();
@@ -2016,7 +2077,7 @@ mod tests {
     #[test]
     fn failed_prerequisite_or_interrupted_endpoint_preserves_committed_posture() {
         let host = host(Point::new(0, 0));
-        let mut intent = Intentional::new(100.0, PERIOD, CAPS, 0);
+        let mut intent = Intentional::new(Some(100.0), PERIOD, CAPS, 0);
         intent
             .admit(
                 Command::Sit,
@@ -2051,7 +2112,7 @@ mod tests {
         assert_eq!(returned(&mut intent, FINITE + PERIOD * 2).pose, Pose::Idle);
         assert_eq!(intent.posture, Posture::Standing);
 
-        let mut intent = Intentional::new(100.0, PERIOD, CAPS, 0);
+        let mut intent = Intentional::new(Some(100.0), PERIOD, CAPS, 0);
         sit(&mut intent, host);
         let walk = Command::Walk(Point::new(15, -40));
         intent
@@ -2091,7 +2152,7 @@ mod tests {
     #[test]
     fn seated_walk_commits_standing_before_returning_walk_and_arming_motion() {
         let host = host(Point::new(0, 0));
-        let mut intent = Intentional::new(100.0, PERIOD, CAPS, 0);
+        let mut intent = Intentional::new(Some(100.0), PERIOD, CAPS, 0);
         sit(&mut intent, host);
         let zero = Command::Walk(host.origin);
         intent
@@ -2131,7 +2192,7 @@ mod tests {
     #[test]
     fn retained_sample_and_retry_leave_reaction_pending_until_endpoint_and_idle_return() {
         let host = host(Point::new(0, 0));
-        let mut intent = Intentional::new(100.0, PERIOD, CAPS, 0);
+        let mut intent = Intentional::new(Some(100.0), PERIOD, CAPS, 0);
         intent
             .admit(
                 Command::Pet,
@@ -2176,7 +2237,7 @@ mod tests {
     #[test]
     fn physical_standing_reset_overrides_seated_posture_and_waits_for_pose_and_geometry() {
         let host = host(Point::new(0, 0));
-        let mut intent = Intentional::new(100.0, PERIOD, CAPS, 0);
+        let mut intent = Intentional::new(Some(100.0), PERIOD, CAPS, 0);
         sit(&mut intent, host);
         intent.reset_standing("ground fall").unwrap();
         intent.interrupt("hidden").unwrap();
@@ -2206,7 +2267,7 @@ mod tests {
     #[test]
     fn invalid_retarget_preserves_action_and_valid_retarget_recomputes_leg_from_confirmed_origin() {
         let start = host(Point::new(0, 0));
-        let mut intent = Intentional::new(100.0, PERIOD, CAPS, 0);
+        let mut intent = Intentional::new(Some(100.0), PERIOD, CAPS, 0);
         intent
             .admit(
                 Command::Walk(Point::new(60, -1)),
@@ -2334,6 +2395,7 @@ mod tests {
         idle_cue_sitting: true,
         seated_pet: true,
         standing_pet: true,
+        stroke_pet: true,
         ..CAPS
     };
     const COOLDOWN: Duration = Duration::from_secs(5);
@@ -2426,7 +2488,7 @@ mod tests {
     fn q1_two_phase_resolution_commits_cooldown_only_at_admission_and_never_refunds() {
         let host = host(Point::new(0, 0));
         let t0 = Instant::now();
-        let mut intent = Intentional::new(100.0, PERIOD, REACT, 7);
+        let mut intent = Intentional::new(Some(100.0), PERIOD, REACT, 7);
         let script = Script::new([
             reaction(4, Some(3), COOLDOWN),
             ReactionResolution::OnCooldown,
@@ -2565,7 +2627,7 @@ mod tests {
     fn q1_f01_v3_pet_on_cooldown_or_unmatched_never_plays_the_legacy_pet() {
         let host = host(Point::new(0, 0));
         let now = Instant::now();
-        let mut intent = Intentional::new(100.0, PERIOD, REACT, 1);
+        let mut intent = Intentional::new(Some(100.0), PERIOD, REACT, 1);
         let script = Script::new([
             ReactionResolution::OnCooldown,
             ReactionResolution::NoMatch,
@@ -2607,7 +2669,7 @@ mod tests {
     #[test]
     fn q1_legacy_presenters_keep_c5_pet_and_never_resolve() {
         let host = host(Point::new(0, 0));
-        let mut intent = Intentional::new(100.0, PERIOD, CAPS, 1);
+        let mut intent = Intentional::new(Some(100.0), PERIOD, CAPS, 1);
         let seed = intent.reaction_seed;
         assert_eq!(
             intent
@@ -2661,7 +2723,7 @@ mod tests {
             // A presenter cannot select a rule the host is cooling down.
             (FINITE, Duration::ZERO, Some(9)),
         ];
-        let mut intent = Intentional::new(100.0, PERIOD, REACT, 3);
+        let mut intent = Intentional::new(Some(100.0), PERIOD, REACT, 3);
         intent.cooldowns.insert(ReactionRuleId(9), now + COOLDOWN);
         let before = (intent.planned, intent.cooldowns.clone());
         let failing = Script {
@@ -2730,7 +2792,7 @@ mod tests {
         let host = host(Point::new(0, 0));
         let now = Instant::now();
         let seeds = |busy_first: bool| {
-            let mut intent = Intentional::new(100.0, PERIOD, REACT, 42);
+            let mut intent = Intentional::new(Some(100.0), PERIOD, REACT, 42);
             let script = Script::new([
                 ReactionResolution::NoMatch,
                 ReactionResolution::NoMatch,
@@ -2771,7 +2833,7 @@ mod tests {
         assert_eq!(reference, seeds(true));
         assert_eq!(reference.len(), 3);
         assert!(reference[0] != reference[1] && reference[1] != reference[2]);
-        let mut other = Intentional::new(100.0, PERIOD, REACT, 43);
+        let mut other = Intentional::new(Some(100.0), PERIOD, REACT, 43);
         assert_ne!(other.next_reaction_seed(), reference[0]);
     }
 
@@ -2779,7 +2841,7 @@ mod tests {
     fn q1_f05_f09_manual_reaction_supersedes_idle_cue_and_a_stale_cue_frame_cannot_complete_it() {
         let host = host(Point::new(0, 0));
         let now = Instant::now();
-        let mut intent = Intentional::new(100.0, PERIOD, REACT, 5);
+        let mut intent = Intentional::new(Some(100.0), PERIOD, REACT, 5);
         // Both reactions use the same handle and duration: only identity differs.
         let script = Script::new([
             reaction(1, Some(0), Duration::ZERO),
@@ -2871,7 +2933,7 @@ mod tests {
             }
         };
         let start = |reactions: &[ReactionResolution]| {
-            let mut intent = Intentional::new(100.0, PERIOD, REACT, 9);
+            let mut intent = Intentional::new(Some(100.0), PERIOD, REACT, 9);
             let script = Script::new(reactions.iter().copied());
             (intent.capabilities.reactions, script, {
                 intent.planned.facing = Facing::Left;
@@ -2970,7 +3032,7 @@ mod tests {
     fn q1_seated_reaction_returns_to_the_committed_seated_posture() {
         let host = host(Point::new(0, 0));
         let now = Instant::now();
-        let mut intent = Intentional::new(100.0, PERIOD, REACT, 2);
+        let mut intent = Intentional::new(Some(100.0), PERIOD, REACT, 2);
         intent
             .admit(Command::Sit, ActionOrigin::Routine, host, &mut refuse)
             .unwrap();
@@ -3016,7 +3078,8 @@ mod tests {
         for (standing_pet, seated_pet) in
             [(false, false), (true, false), (false, true), (true, true)]
         {
-            let mut intent = Intentional::new(100.0, PERIOD, caps(standing_pet, seated_pet), 8);
+            let mut intent =
+                Intentional::new(Some(100.0), PERIOD, caps(standing_pet, seated_pet), 8);
             let seed = intent.reaction_seed;
             assert_eq!(
                 intent.menu_items(),
@@ -3031,13 +3094,13 @@ mod tests {
         }
         // Legacy menus are unchanged: standing Pet only, bound to `pet`.
         assert_eq!(
-            Intentional::new(100.0, PERIOD, CAPS, 0).menu_items(),
+            Intentional::new(Some(100.0), PERIOD, CAPS, 0).menu_items(),
             [Some(MenuItem::Pet), Some(MenuItem::Sit)]
         );
         let unbound = Capabilities { pet: None, ..REACT };
         assert_eq!(
-            Intentional::new(100.0, PERIOD, unbound, 0).menu_items()[0],
-            None
+            Intentional::new(Some(100.0), PERIOD, unbound, 0).menu_items()[0],
+            Some(MenuItem::Pet)
         );
         // Reaction capabilities without resolution are inconsistent.
         assert!(Capabilities {
@@ -3052,7 +3115,7 @@ mod tests {
     #[test]
     fn pack_speed_capabilities_and_parser_reject_inconsistent_input() {
         CAPS.validate().unwrap();
-        assert_eq!(CAPS.speed(380, 0.5, PERIOD).unwrap(), 95.0);
+        assert_eq!(CAPS.speed(380, 0.5, PERIOD).unwrap(), Some(95.0));
         for multiplier in [
             0.0,
             -1.0,
@@ -3084,7 +3147,7 @@ mod tests {
             Some(Command::Walk(Point::new(-20, 0)))
         );
         let origin = Point::new(10, 10);
-        let intent = Intentional::new(100.0, PERIOD, CAPS, 0);
+        let intent = Intentional::new(Some(100.0), PERIOD, CAPS, 0);
         let exact = Admission {
             bounds: ValidOriginBounds::new(10, 10, 10, 10),
             ..host(origin)

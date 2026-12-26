@@ -385,7 +385,8 @@ impl Replay {
         if !bounds.contains(origin) || caps.held_pins.is_none() {
             return Err("Unqualified Held replay geometry".into());
         }
-        let mut intent = intentional::Intentional::new(1., Duration::from_millis(10), caps, 0);
+        let speed = caps.walk_edges_per_second.map(|_| 1.);
+        let mut intent = intentional::Intentional::new(speed, Duration::from_millis(10), caps, 0);
         intent.replay_source(source)?;
         Ok(Self {
             intent,
@@ -604,7 +605,7 @@ mod tests {
         let caps = direct::Capabilities {
             springs,
             held_pins: Some([[206, 137], [173, 137]]),
-            walk_edges_per_second: 0.5,
+            walk_edges_per_second: Some(0.5),
             posture: None,
             pet: Some(Duration::from_millis(pet_ms)),
             reactions: false,
@@ -612,6 +613,7 @@ mod tests {
             idle_cue_sitting: false,
             seated_pet: false,
             standing_pet: false,
+            stroke_pet: false,
             transitions: true,
             overlay_channels: 0,
             pose_channels: direct::PoseChannels::NONE,
@@ -1316,7 +1318,7 @@ mod tests {
         let caps = direct::Capabilities {
             held_pins: Some([[60, 50], [99, 50]]),
             springs: [None; 8],
-            walk_edges_per_second: 0.5,
+            walk_edges_per_second: Some(0.5),
             posture: None,
             pet: None,
             reactions: false,
@@ -1324,6 +1326,7 @@ mod tests {
             idle_cue_sitting: false,
             seated_pet: false,
             standing_pet: false,
+            stroke_pet: false,
             transitions: true,
             overlay_channels: 0,
             pose_transitions: crate::direct::PoseTransitions::NONE,
@@ -1331,7 +1334,7 @@ mod tests {
             physical: crate::direct::Physical::NONE,
         };
         let mut r = ProbeRuntime::test_input_enabled();
-        r.intent = Some(crate::intentional::Intentional::new(1., dt, caps, 0));
+        r.intent = Some(crate::intentional::Intentional::new(Some(1.), dt, caps, 0));
         let origin = Point::new(200, 100);
         r.pointer.set_grabbed(true);
         r.interaction

@@ -101,6 +101,9 @@ impl ProbeRuntime {
                         .ok_or_else(|| "Presenter does not support requested semantics".into())
                 })?;
                 capabilities.validate()?;
+                if !capabilities.strokes() {
+                    self.pet_stroke = None;
+                }
                 let size = target.extent.size();
                 if let Some(pins) = capabilities.held_pins {
                     if !capabilities.transitions

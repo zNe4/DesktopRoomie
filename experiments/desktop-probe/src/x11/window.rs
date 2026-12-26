@@ -1776,7 +1776,7 @@ mod held_reconciliation {
             let caps = crate::direct::Capabilities {
                 held_pins: Some([[60, 50], [99, 50]]),
                 springs: [None; 8],
-                walk_edges_per_second: 0.5,
+                walk_edges_per_second: Some(0.5),
                 posture: None,
                 pet: None,
                 reactions: false,
@@ -1784,6 +1784,7 @@ mod held_reconciliation {
                 idle_cue_sitting: false,
                 seated_pet: false,
                 standing_pet: false,
+                stroke_pet: false,
                 transitions: true,
                 overlay_channels: 0,
                 pose_transitions: crate::direct::PoseTransitions::NONE,
@@ -1791,7 +1792,7 @@ mod held_reconciliation {
                 physical: crate::direct::Physical::NONE,
             };
             let dt = Duration::from_millis(7);
-            runtime.intent = Some(crate::intentional::Intentional::new(1., dt, caps, 0));
+            runtime.intent = Some(crate::intentional::Intentional::new(Some(1.), dt, caps, 0));
 
             let origin = Point::new(200, 100);
             let mut w = window(origin, &[origin]);

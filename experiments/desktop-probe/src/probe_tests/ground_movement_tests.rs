@@ -881,12 +881,12 @@ fn owner_dispatch_keeps_press_retirement_and_layout_order() {
 
 fn enable_intent(runtime: &mut ProbeRuntime) {
     runtime.intent = Some(intentional::Intentional::new(
-        100.0,
+        Some(100.0),
         PERIOD,
         direct::Capabilities {
             springs: [None; 8],
             held_pins: None,
-            walk_edges_per_second: 0.5,
+            walk_edges_per_second: Some(0.5),
             posture: None,
             pet: None,
             reactions: false,
@@ -894,6 +894,7 @@ fn enable_intent(runtime: &mut ProbeRuntime) {
             idle_cue_sitting: false,
             seated_pet: false,
             standing_pet: false,
+            stroke_pet: false,
             transitions: false,
             overlay_channels: 0,
             pose_transitions: crate::direct::PoseTransitions::NONE,
@@ -1236,12 +1237,12 @@ fn semantic_redundant_layout_retention_requires_a_walk_and_settled_obligations()
 
     let enable = |runtime: &mut ProbeRuntime| {
         runtime.intent = Some(intentional::Intentional::new(
-            100.0,
+            Some(100.0),
             PERIOD,
             direct::Capabilities {
                 springs: [None; 8],
                 held_pins: None,
-                walk_edges_per_second: 0.5,
+                walk_edges_per_second: Some(0.5),
                 posture: None,
                 pet: Some(PERIOD),
                 reactions: false,
@@ -1249,6 +1250,7 @@ fn semantic_redundant_layout_retention_requires_a_walk_and_settled_obligations()
                 idle_cue_sitting: false,
                 seated_pet: false,
                 standing_pet: false,
+                stroke_pet: false,
                 transitions: false,
                 overlay_channels: 0,
                 pose_transitions: crate::direct::PoseTransitions::NONE,
@@ -1381,12 +1383,12 @@ fn daily_pause_retires_late_step_preserves_drag_allows_pet_and_resumes_fresh() {
     assert_eq!(r.drag_save, None);
     let admission = r.semantic_admission(&w, BOUNDS, false);
     let intent = intentional::Intentional::new(
-        100.,
+        Some(100.),
         PERIOD,
         direct::Capabilities {
             springs: [None; 8],
             held_pins: None,
-            walk_edges_per_second: 0.5,
+            walk_edges_per_second: Some(0.5),
             posture: None,
             pet: Some(PERIOD),
             reactions: false,
@@ -1394,6 +1396,7 @@ fn daily_pause_retires_late_step_preserves_drag_allows_pet_and_resumes_fresh() {
             idle_cue_sitting: false,
             seated_pet: false,
             standing_pet: false,
+            stroke_pet: false,
             transitions: false,
             overlay_channels: 0,
             pose_transitions: crate::direct::PoseTransitions::NONE,
@@ -1542,7 +1545,7 @@ fn physical_fall_cuts_authored_transitions_except_an_active_held_release() {
         let caps = direct::Capabilities {
             springs: [None; 8],
             held_pins: Some([[206, 137], [173, 137]]),
-            walk_edges_per_second: 0.5,
+            walk_edges_per_second: Some(0.5),
             posture: None,
             pet: Some(duration),
             reactions: false,
@@ -1550,6 +1553,7 @@ fn physical_fall_cuts_authored_transitions_except_an_active_held_release() {
             idle_cue_sitting: false,
             seated_pet: false,
             standing_pet: false,
+            stroke_pet: false,
             transitions: true,
             overlay_channels: 0,
             pose_channels: direct::PoseChannels::NONE,
@@ -1560,7 +1564,8 @@ fn physical_fall_cuts_authored_transitions_except_an_active_held_release() {
             },
             physical: crate::direct::Physical::NONE,
         };
-        runtime.intent = Some(Intentional::new(100., PERIOD, caps, 0).with_transitions(duration));
+        runtime.intent =
+            Some(Intentional::new(Some(100.), PERIOD, caps, 0).with_transitions(duration));
         let host = runtime.semantic_admission(&window, BOUNDS, false);
         let commit = |intent: &mut Intentional, t| {
             let sample = intent.sample(t, PERIOD).unwrap();
