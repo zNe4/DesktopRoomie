@@ -360,7 +360,6 @@ pub struct Replay {
     ease: Option<(Point, Point, Duration)>,
     /// The far corner of the area stands in for the desktop edge.
     root: Size,
-    gravity: u32,
     gesture: Option<Gesture>,
     flight: Option<(Flight, Duration)>,
     period: Duration,
@@ -399,7 +398,6 @@ impl Replay {
                 x.saturating_add(w).try_into()?,
                 y.saturating_add(h).try_into()?,
             ),
-            gravity: movement::MovementSettings::default().gravity(),
             gesture: None,
             flight: None,
             period: Duration::from_millis(16),
@@ -501,21 +499,13 @@ impl Replay {
                 self.advance(t);
                 if kind == "release" {
                     self.drag = None;
-                    let thrown = (self.gesture.take())
-                        .filter(|_| self.intent.throwable())
-                        .and_then(|gesture| gesture.release(time, pointer))
-                        .and_then(|displacement| {
-                            let curve = crate::flight::curve();
-                            Flight::launch(
-                                self.origin,
-                                displacement,
-                                curve,
-                                self.gravity,
-                                self.bounds,
-                            )
-                        });
+                    let throw = self.intent.throw().filter(|_| self.intent.throwable());
+                    let thrown = (self.gesture.take().zip(throw)).and_then(|(gesture, throw)| {
+                        let displacement = gesture.release(time, pointer)?;
+                        Flight::launch(self.origin, displacement, throw, self.bounds)
+                    });
                     if let Some(flight) = thrown {
-                        self.intent.launch()?;
+                        self.intent.launch(flight.displacement[0])?;
                         self.flight = Some((flight, t));
                         return Ok(());
                     }

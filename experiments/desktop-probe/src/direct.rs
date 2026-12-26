@@ -74,9 +74,10 @@ pub trait Presenter {
 }
 
 pub use crate::intentional::{
-    Capabilities, Facing, Landing, PerformanceTransitions, Physical, Pose, PoseTransitions,
-    PostureDurations, ReactionContext, ReactionHandle, ReactionOrigin, ReactionPosture,
-    ReactionResolution, ReactionRuleId, ReactionTrigger, ResolvedReaction, Selection, View,
+    Airborne, Capabilities, Facing, Landing, PerformanceTransitions, Physical, Pose,
+    PoseTransitions, PostureDurations, ReactionContext, ReactionHandle, ReactionOrigin,
+    ReactionPosture, ReactionResolution, ReactionRuleId, ReactionTrigger, ResolvedReaction,
+    Selection, Throw, View,
 };
 pub use crate::overlay::{
     ChannelMask, OverlayHandle, OverlaySample, OverlaySamples, OverlayTiming, PoseChannels,

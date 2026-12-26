@@ -4,6 +4,15 @@ use super::*;
 const ROOT: Size = Size::new(3840, 1080);
 const BOUNDS: Bounds = Bounds::new(10, 1540, 48, 692);
 const G: u32 = 1200;
+const C: u32 = 3000;
+
+fn fly(release: Point, displacement: [i32; 2], gravity: u32, bounds: Bounds) -> Option<Flight> {
+    let throw = Throw {
+        gravity,
+        launch_strength: C,
+    };
+    Flight::launch(release, displacement, throw, bounds)
+}
 
 type Event = (u32, i32, i32);
 
@@ -128,15 +137,15 @@ fn any_skipped_motion_makes_the_release_gentle_and_samples_stay_bounded() {
 fn curve_keeps_direction_and_order_and_never_reaches_its_limit() {
     let mut previous = 0.0;
     for length in 96..4000 {
-        let [x, y] = launch_velocity([length * 3, -length * 4], CURVE);
+        let [x, y] = launch_velocity([length * 3, -length * 4], C);
         let speed = x.hypot(y);
-        assert!(speed > previous && speed < CURVE);
+        assert!(speed > previous && speed < f64::from(C));
         let turn = (y.atan2(x) - (-4f64).atan2(3.0)).abs().to_degrees();
         assert!(turn < 1e-9);
         previous = speed;
     }
     // The design's table: raw 1200 px/s launches at 857.
-    let [x, _] = launch_velocity([96, 0], 3000.0);
+    let [x, _] = launch_velocity([96, 0], C);
     assert_eq!(x.round(), 857.0);
 }
 
@@ -162,8 +171,8 @@ fn path_contacts_place_and_duration_are_the_same_at_any_rate_and_stall() {
             whole(&mut seed, BOUNDS.min_y - 130, BOUNDS.max_y + 240),
         );
         let displacement = [whole(&mut seed, -900, 900), whole(&mut seed, -900, 900)];
-        let gravity = [300, 1200, 2400, 9000][whole(&mut seed, 0, 3) as usize];
-        let Some(flight) = Flight::launch(release, displacement, CURVE, gravity, BOUNDS) else {
+        let gravity = [600, 1200, 3600, 9600][whole(&mut seed, 0, 3) as usize];
+        let Some(flight) = fly(release, displacement, gravity, BOUNDS) else {
             continue;
         };
         let end = flight.duration();
@@ -207,9 +216,9 @@ fn trajectory_agrees_with_small_step_integration() {
     for _ in 0..12 {
         let start = Point::new(whole(&mut seed, 10, 1540), whole(&mut seed, 48, 692));
         let displacement = [whole(&mut seed, -500, 500), whole(&mut seed, -500, 500)];
-        let mut path = Trajectory::new(start, launch_velocity(displacement, CURVE), G, BOUNDS);
+        let mut path = Trajectory::new(start, launch_velocity(displacement, C), G, BOUNDS);
         let (mut x, mut y) = (f64::from(start.x), f64::from(start.y));
-        let [mut vx, mut vy] = launch_velocity(displacement, CURVE);
+        let [mut vx, mut vy] = launch_velocity(displacement, C);
         let h = 2e-5;
         let mut t = 0.0;
         while y < f64::from(BOUNDS.max_y) || vy < 0.0 {
@@ -240,8 +249,8 @@ fn launch_velocity_and_a_contact_at_the_start_are_separate() {
     for x in xs {
         for y in ys {
             for displacement in [[200, -200], [-200, -200], [200, 200], [-200, 200]] {
-                let flight = Flight::launch(Point::new(x, y), displacement, CURVE, G, b).unwrap();
-                let launch = launch_velocity(displacement, CURVE);
+                let flight = fly(Point::new(x, y), displacement, G, b).unwrap();
+                let launch = launch_velocity(displacement, C);
                 assert_eq!(flight.launch, launch);
                 assert_eq!(flight.displacement, displacement);
                 let start = b.clamp(Point::new(x, y));
@@ -265,7 +274,7 @@ fn launch_velocity_and_a_contact_at_the_start_are_separate() {
 #[test]
 fn a_throw_that_never_leaves_its_pixel_is_no_flight() {
     let b = BOUNDS;
-    let launch = |x, y, d| Flight::launch(Point::new(x, y), d, CURVE, G, b);
+    let launch = |x, y, d| fly(Point::new(x, y), d, G, b);
     // Resting on the floor, or released below it: level and downward.
     for y in [b.max_y, b.max_y + 100] {
         for d in [[200, 0], [-200, 0], [0, 200], [200, 200]] {
@@ -293,7 +302,7 @@ fn the_no_movement_rule_agrees_with_fine_sampling() {
             [b.max_y, b.max_y, b.max_y - 1, b.min_y][case % 4],
         );
         let displacement = [whole(&mut seed, -900, 900), whole(&mut seed, -45, 45)];
-        let velocity = launch_velocity(displacement, CURVE);
+        let velocity = launch_velocity(displacement, C);
         let mut path = Trajectory::new(start, velocity, G, b);
         let moves = path.moves(start);
         let mut time = 0.0;
@@ -313,8 +322,8 @@ fn the_no_movement_rule_agrees_with_fine_sampling() {
 fn the_release_offset_starts_exactly_there_and_ends_after_200_ms() {
     let b = BOUNDS;
     let release = Point::new(b.max_x + 160, b.min_y - 120);
-    let mut flight = Flight::launch(release, [-300, -40], CURVE, G, b).unwrap();
-    let mut plain = Flight::launch(b.clamp(release), [-300, -40], CURVE, G, b).unwrap();
+    let mut flight = fly(release, [-300, -40], G, b).unwrap();
+    let mut plain = fly(b.clamp(release), [-300, -40], G, b).unwrap();
     assert!(flight.starts_outside() && !plain.starts_outside());
     let start = flight.at(Duration::ZERO);
     assert_eq!(start.target, release);
@@ -328,7 +337,7 @@ fn the_release_offset_starts_exactly_there_and_ends_after_200_ms() {
 
     // Touching down before the offset has finished does not land her early.
     let low = Point::new(700, b.max_y + 150);
-    let mut skim = Flight::launch(low, [400, -7], CURVE, G, b).unwrap();
+    let mut skim = fly(low, [400, -7], G, b).unwrap();
     assert!(skim.path.landed || skim.duration() == RETURN);
     assert!(!skim.at(ms(199)).landed);
     let end = skim.at(ms(200));
@@ -341,7 +350,7 @@ fn extreme_gravity_and_bounds_stay_finite() {
     for gravity in [1, u32::MAX] {
         for displacement in [[96, 0], [-32000, -32000], [0, -96], [32000, 1]] {
             let start = Point::new(0, 0);
-            let mut flight = Flight::launch(start, displacement, CURVE, gravity, wide).unwrap();
+            let mut flight = fly(start, displacement, gravity, wide).unwrap();
             let end = flight.duration();
             assert!(end < Duration::from_secs(10_000));
             let landing = flight.at(end);

@@ -787,7 +787,6 @@ fn start_body(
             runtime.routine = Some(autonomy::QuietRoutine::new(seed));
         }
         runtime.movement_period = launch.movement.period();
-        runtime.gravity = launch.movement.gravity();
         runtime.developer_input = launch.controller.take();
     } else {
         let renderer = renderer_resource.insert(Renderer::new(conn, probe_window.window, extent)?);
@@ -1117,7 +1116,6 @@ struct ProbeRuntime {
     movement_owner: runtime_movement::MovementOwner,
     throw: Option<runtime_flight::Throw>,
     flight: Option<runtime_flight::ActiveFlight>,
-    gravity: u32,
     /// A throw left her last placement and none has been confirmed since, so
     /// quitting saves nothing. Set at launch. Only `placed` clears it: where
     /// she is, or what moved her there, never does.
@@ -1298,7 +1296,6 @@ impl ProbeRuntime {
             movement_owner: runtime_movement::MovementOwner::None,
             throw: None,
             flight: None,
-            gravity: movement::MovementSettings::default().gravity(),
             unplaced: false,
             intent: None,
             pet_stroke: None,
@@ -6956,7 +6953,7 @@ fn run_probe(
         })?;
         let mut batch = batch.into_iter().peekable();
         while let Some((event, sequence)) = batch.next() {
-            runtime.offer_motion(&event);
+            runtime.offer_event(&event, root);
             if let Some(point) = runtime.drag_save.take() {
                 NativeVisibility {
                     recover_owner: None,
@@ -7614,11 +7611,11 @@ fn run_probe(
                         |window, time| grab_pointer(conn, window.window, time),
                     )?;
                     if runtime.wants_throw() {
-                        let extent = x11rb::protocol::xproto::get_geometry(conn, root)?.reply()?;
+                        let layout = x11::monitors::query_throw_layout(conn, root)?;
                         runtime.begin_throw(
                             ev.time,
                             Point::new(ev.root_x.into(), ev.root_y.into()),
-                            Size::new(extent.width.into(), extent.height.into()),
+                            layout,
                         );
                     }
                 }
@@ -7670,7 +7667,7 @@ fn run_probe(
                     })?;
                     let on_body = ev.same_screen
                         && runtime.body_hit(Point::new(ev.event_x.into(), ev.event_y.into()));
-                    let displacement = runtime.finish_throw(&ev);
+                    let throw = runtime.finish_throw(&ev);
                     let action = runtime.interaction.handle_left_release_on_body(
                         Point::new(ev.root_x.into(), ev.root_y.into()),
                         on_body,
@@ -7679,10 +7676,15 @@ fn run_probe(
                     );
                     match action {
                         HostAction::ReleaseGrabAndMoveWindow { time, target } => {
+                            let query = || x11::monitors::query_throw_layout(conn, root);
+                            let measured = throw.map_or_else(
+                                || Ok(Err(runtime_flight::Refusal::Gentle)),
+                                |throw| throw.measure(&ev, query),
+                            )?;
                             let target = runtime.release_or_launch(
                                 Point::new(ev.root_x.into(), ev.root_y.into()),
                                 target,
-                                displacement,
+                                measured,
                             )?;
                             if target != window.requested_origin() {
                                 window.configure_position(conn, target)?;
@@ -7823,7 +7825,7 @@ fn run_probe(
                 continue;
             }
             if runtime.rejects_body_event(&event, window.window, sequence) {
-                runtime.offer_motion(&event);
+                runtime.offer_event(&event, root);
                 continue;
             }
             if runtime.apply_safety(Instant::now(), Some(sequence)) {

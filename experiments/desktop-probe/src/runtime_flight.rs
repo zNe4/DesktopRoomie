@@ -7,22 +7,65 @@
 use super::*;
 use crate::flight::{Flight, Gesture, Step};
 use crate::runtime_movement::MovementOwner;
+use crate::x11::monitors::ThrowLayout;
+use x11rb::protocol::randr::Notify;
 use x11rb::protocol::xproto::{ButtonReleaseEvent, MotionNotifyEvent};
 
 fn traced() -> bool {
     std::env::var_os("DESKTOPROOMIE_HELD_TRACE").is_some()
 }
 
-/// The estimator of the captured left gesture. Any motion taken from the queue
-/// must be accepted before the next event, or the release becomes gentle.
+/// The captured left gesture. Any motion taken from the queue must be accepted
+/// before the next event, or the release becomes gentle.
 pub(super) struct Throw {
-    gesture: Gesture,
+    /// `None` once the gesture is marked: the monitors did not fill the desktop
+    /// at the press, or something reported a change since, even one undone.
+    estimate: Option<(Gesture, ThrowLayout)>,
     offered: bool,
+}
+
+/// A measured displacement and the layout that it was measured on.
+pub(super) type Measured = Result<([i32; 2], ThrowLayout), Refusal>;
+
+impl Throw {
+    /// The measured displacement of a drag that `event` ends. The layout comes
+    /// first: a marked gesture needs no `query`, and only an unchanged layout
+    /// lets the estimator answer.
+    pub(super) fn measure(
+        self,
+        event: &ButtonReleaseEvent,
+        query: impl FnOnce() -> Result<Option<ThrowLayout>, HostError>,
+    ) -> Result<Measured, HostError> {
+        let Some((gesture, layout)) = self.estimate else {
+            return Ok(Err(Refusal::Layout));
+        };
+        if query()?.as_ref() != Some(&layout) {
+            return Ok(Err(Refusal::Layout));
+        }
+        let at = Point::new(event.root_x.into(), event.root_y.into());
+        Ok((event.same_screen)
+            .then(|| gesture.release(event.time, at))
+            .flatten()
+            .map(|displacement| (displacement, layout))
+            .ok_or(Refusal::Gentle))
+    }
+}
+
+/// Reports of an output property, such as brightness, change no geometry.
+fn changes_layout(event: &Event, root: u32) -> bool {
+    match event {
+        Event::RandrScreenChangeNotify(_) => true,
+        Event::RandrNotify(ev) => ev.sub_code != Notify::OUTPUT_PROPERTY,
+        Event::ConfigureNotify(ev) => ev.window == root,
+        _ => false,
+    }
 }
 
 /// Why a completed drag did not throw her. Checked in this order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Refusal {
+    /// The monitors do not exactly fill the desktop, or something changed.
+    Layout,
     /// The estimator saw no throw, or could not trust the gesture.
     Gentle,
     NotHeld,
@@ -33,6 +76,7 @@ pub(super) enum Refusal {
 impl Refusal {
     fn name(self) -> &'static str {
         match self {
+            Self::Layout => "layout",
             Self::Gentle => "gentle",
             Self::NotHeld => "not-held",
             Self::Paused => "paused",
@@ -43,6 +87,8 @@ impl Refusal {
 
 pub(super) struct ActiveFlight {
     flight: Flight,
+    /// She flies only while this stays the layout.
+    layout: ThrowLayout,
     /// Flight time 0: the confirmation of the release position.
     clock: Option<Instant>,
     due: Option<Instant>,
@@ -56,6 +102,10 @@ pub(super) struct ActiveFlight {
 }
 
 impl ActiveFlight {
+    pub(super) fn monitors_changed(&self, monitors: &[geometry::Rect]) -> bool {
+        self.layout.monitors() != monitors
+    }
+
     fn log_end(&self, reason: &str, at: Point) {
         let clock = self.clock.map(|clock| clock.elapsed());
         eprintln!(
@@ -68,14 +118,17 @@ impl ActiveFlight {
 }
 
 impl ProbeRuntime {
-    /// Start estimating a captured left press. The root extent is read fresh by
-    /// the caller, because the pointer stops at the desktop edge.
-    pub(super) fn begin_throw(&mut self, time: u32, at: Point, root: Size) {
+    /// Start estimating a captured left press on its fresh layout. Without an
+    /// eligible one the estimator never starts.
+    pub(super) fn begin_throw(&mut self, time: u32, at: Point, layout: Option<ThrowLayout>) {
         if traced() {
+            let root = layout
+                .as_ref()
+                .map_or_else(|| "unsupported".into(), |l| l.root().to_string());
             eprintln!("[Flight] press t={time} at={at} root={root}");
         }
         self.throw = Some(Throw {
-            gesture: Gesture::press(time, at, root),
+            estimate: layout.map(|layout| (Gesture::press(time, at, layout.root()), layout)),
             offered: false,
         });
     }
@@ -95,10 +148,15 @@ impl ProbeRuntime {
     }
 
     /// Called for every event as it leaves the queue, before any filter.
-    pub(super) fn offer_motion(&mut self, event: &Event) {
+    pub(super) fn offer_event(&mut self, event: &Event, root: u32) {
         if let Some(throw) = &mut self.throw {
+            if changes_layout(event, root) && throw.estimate.take().is_some() && traced() {
+                eprintln!("[Flight] layout reported");
+            }
             if std::mem::replace(&mut throw.offered, matches!(event, Event::MotionNotify(_))) {
-                throw.gesture.spoil();
+                if let Some((gesture, _)) = &mut throw.estimate {
+                    gesture.spoil();
+                }
                 if traced() {
                     eprintln!("[Flight] skipped motion");
                 }
@@ -118,27 +176,23 @@ impl ProbeRuntime {
         if let Some(throw) = &mut self.throw {
             throw.offered = false;
             let at = Point::new(event.root_x.into(), event.root_y.into());
-            throw.gesture.motion(event.time, at);
+            if let Some((gesture, _)) = &mut throw.estimate {
+                gesture.motion(event.time, at);
+            }
             if traced() {
                 eprintln!("[Flight] motion t={} at={at}", event.time);
             }
         }
     }
 
-    /// The measured displacement of the gesture this release ends.
-    pub(super) fn finish_throw(&mut self, event: &ButtonReleaseEvent) -> Option<[i32; 2]> {
+    /// Any left release ends its gesture. A tap decides and reads nothing more.
+    pub(super) fn finish_throw(&mut self, event: &ButtonReleaseEvent) -> Option<Throw> {
         let throw = self.throw.take()?;
-        let at = Point::new(event.root_x.into(), event.root_y.into());
-        let displacement = (event.same_screen)
-            .then(|| throw.gesture.release(event.time, at))
-            .flatten();
         if traced() {
-            eprintln!(
-                "[Flight] release t={} at={at} displacement={displacement:?}",
-                event.time
-            );
+            let at = Point::new(event.root_x.into(), event.root_y.into());
+            eprintln!("[Flight] release t={} at={at}", event.time);
         }
-        displacement
+        Some(throw)
     }
 
     /// The release decision, before the carry is consumed or anything moves:
@@ -146,41 +200,44 @@ impl ProbeRuntime {
     pub(super) fn decide_flight(
         &self,
         pointer: Point,
-        displacement: Option<[i32; 2]>,
+        measured: &Measured,
     ) -> Result<Flight, Refusal> {
-        let displacement = displacement.ok_or(Refusal::Gentle)?;
+        let &(displacement, _) = measured.as_ref().map_err(|&why| why)?;
         let held = self.intent.as_ref().filter(|intent| intent.throwable());
-        let (release, bounds) = held
-            .and_then(|intent| self.carry.release_origin(pointer, intent.attached()))
+        let ((release, bounds), throw) = held
+            .and_then(|intent| {
+                let place = self.carry.release_origin(pointer, intent.attached());
+                place.zip(intent.throw())
+            })
             .ok_or(Refusal::NotHeld)?;
         if self.paused {
             return Err(Refusal::Paused);
         }
-        Flight::launch(
-            release,
-            displacement,
-            crate::flight::curve(),
-            self.gravity,
-            bounds,
-        )
-        .ok_or(Refusal::NoMovement)
+        Flight::launch(release, displacement, throw, bounds).ok_or(Refusal::NoMovement)
     }
 
     /// The facts behind the decision, so that a throw refused by a rule can be
     /// told from one that went missing.
-    fn trace_decision(&self, pointer: Point, decision: &Result<Flight, Refusal>) {
-        let Some(intent) = self.intent.as_ref().filter(|intent| intent.can_fly()) else {
+    fn trace_decision(
+        &self,
+        pointer: Point,
+        measured: &Measured,
+        decision: &Result<Flight, Refusal>,
+    ) {
+        let Some((intent, throw)) = (self.intent.as_ref()).and_then(|i| Some((i, i.throw()?)))
+        else {
             return;
         };
         let place = self.carry.release_origin(pointer, intent.attached());
         eprintln!(
-            "[Flight] decision={} held={} paused={} gravity={} release={}",
+            "[Flight] decision={} displacement={:?} held={} paused={} gravity={} release={}",
             decision
                 .as_ref()
                 .map_or_else(|why| why.name(), |_| "launch"),
+            measured.as_ref().ok().map(|(displacement, _)| displacement),
             intent.throwable() && place.is_some(),
             self.paused,
-            self.gravity,
+            throw.gravity,
             place.map_or_else(
                 || "none".into(),
                 |(at, b)| format!("{at} x={}..{} y={}..{}", b.min_x, b.max_x, b.min_y, b.max_y)
@@ -195,15 +252,15 @@ impl ProbeRuntime {
         &mut self,
         pointer: Point,
         legacy: Point,
-        displacement: Option<[i32; 2]>,
+        measured: Measured,
     ) -> Result<Point, HostError> {
         // The release position replaces a drag move that is still queued.
         self.pending_move = None;
-        let decision = self.decide_flight(pointer, displacement);
+        let decision = self.decide_flight(pointer, &measured);
         if traced() {
-            self.trace_decision(pointer, &decision);
+            self.trace_decision(pointer, &measured, &decision);
         }
-        let Ok(flight) = decision else {
+        let (Ok(flight), Ok((_, layout))) = (decision, measured) else {
             return self.release_target(pointer, legacy);
         };
         let intent = self.intent.as_mut().expect("throwable Held");
@@ -212,21 +269,25 @@ impl ProbeRuntime {
             .carry
             .release_origin(pointer, attached)
             .expect("active carry");
-        intent.launch()?;
+        let throw = intent.throw().expect("throwable Held");
+        let before = intent.facing();
+        let facing = intent.launch(flight.displacement[0])?;
         self.carry.drag = None;
         self.carry.released = true;
         self.unplaced = true;
         eprintln!(
-            "[Flight] launched at={release} displacement={:?} velocity={:?} gravity={} curve={} outside={} held_shown={attached}",
+            "[Flight] launched at={release} displacement={:?} velocity={:?} gravity={} strength={} facing={facing:?} turned={} outside={} held_shown={attached}",
             flight.displacement,
             flight.launch,
-            self.gravity,
-            crate::flight::curve(),
+            throw.gravity,
+            throw.launch_strength,
+            facing != before,
             flight.starts_outside()
         );
         self.flight = Some(ActiveFlight {
             outside: flight.starts_outside(),
             flight,
+            layout,
             clock: None,
             due: None,
             sent: None,
@@ -255,6 +316,19 @@ impl ProbeRuntime {
         actual: Point,
     ) -> bool {
         actual == confirmed || window.in_flight_moves.contains(&actual)
+    }
+
+    /// Whether a flight lost the layout it was launched on. The root extent is
+    /// read only where the monitors alone do not already say so.
+    pub(super) fn flight_layout_changed(
+        &self,
+        monitors: &[geometry::Rect],
+        root: impl FnOnce() -> Result<Option<Size>, HostError>,
+    ) -> Result<bool, HostError> {
+        let Some(active) = &self.flight else {
+            return Ok(false);
+        };
+        Ok(active.monitors_changed(monitors) || root()? != Some(active.layout.root()))
     }
 
     /// Another owner has taken over, or the body can no longer be shown moving.

@@ -1,28 +1,13 @@
 //! Release estimator, launch speed curve and exact ballistic trajectory.
 //!
-//! Pure values. The host supplies event stamps, bounds, gravity and elapsed
-//! time, and owns every clock, native request, confirmation and save.
+//! Pure values. The host supplies event stamps, bounds, the character's throw
+//! and elapsed time, and owns every clock, native request, confirmation and save.
 use std::collections::VecDeque;
 use std::time::Duration;
 
 use crate::geometry::{Point, Size, ValidOriginBounds as Bounds};
 use crate::held::{ease, RETURN};
-
-/// Speed the launch curve approaches, in root px/s.
-const CURVE: f64 = 3000.0;
-
-/// The curve constant. Only the opt-in tuning build reads the environment.
-pub(crate) fn curve() -> f64 {
-    #[cfg(feature = "flight-tuning")]
-    if let Some(tuned) = std::env::var("DESKTOPROOMIE_FLIGHT_CURVE")
-        .ok()
-        .and_then(|value| value.parse::<u32>().ok())
-        .filter(|value| (500..=20_000).contains(value))
-    {
-        return tuned.into();
-    }
-    CURVE
-}
+use crate::intentional::Throw;
 
 // The frozen DEC-039 estimator. Integer arithmetic only: changing a value or a
 // rule here ends its adoption.
@@ -138,10 +123,11 @@ impl Gesture {
 
 /// Scale only the length of the measured velocity by `v·C/(v+C)`: the
 /// direction is untouched and a faster throw is always faster.
-fn launch_velocity([dx, dy]: [i32; 2], curve: f64) -> [f64; 2] {
+fn launch_velocity([dx, dy]: [i32; 2], strength: u32) -> [f64; 2] {
+    let strength = f64::from(strength);
     let window = f64::from(WINDOW) / 1000.0;
     let velocity = [f64::from(dx) / window, f64::from(dy) / window];
-    let factor = curve / (velocity[0].hypot(velocity[1]) + curve);
+    let factor = strength / (velocity[0].hypot(velocity[1]) + strength);
     velocity.map(|v| v * factor)
 }
 
@@ -306,13 +292,12 @@ impl Flight {
     pub(crate) fn launch(
         release: Point,
         displacement: [i32; 2],
-        curve: f64,
-        gravity: u32,
+        throw: Throw,
         bounds: Bounds,
     ) -> Option<Self> {
         let start = bounds.clamp(release);
-        let launch = launch_velocity(displacement, curve);
-        let path = Trajectory::new(start, launch, gravity, bounds);
+        let launch = launch_velocity(displacement, throw.launch_strength);
+        let path = Trajectory::new(start, launch, throw.gravity, bounds);
         path.moves(start).then_some(Self {
             path,
             offset: [

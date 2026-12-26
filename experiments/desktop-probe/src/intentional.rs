@@ -177,8 +177,7 @@ impl PoseTransitions {
 /// Performances of physical events. Without `airborne` a release never flies.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Physical {
-    /// A front loop, played from launch until landing or interruption.
-    pub airborne: Option<PerformanceTransitions>,
+    pub airborne: Option<Airborne>,
     pub land: Option<Landing>,
 }
 
@@ -187,6 +186,32 @@ impl Physical {
         airborne: None,
         land: None,
     };
+}
+
+/// What makes a character throwable: the front loop played from launch until
+/// landing or interruption, and how she flies.
+#[derive(Clone, Copy, Debug)]
+pub struct Airborne {
+    pub transitions: PerformanceTransitions,
+    pub throw: Throw,
+}
+
+/// How a thrown character flies, in root pixels. It applies to flight only:
+/// ground falls keep the configured gravity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Throw {
+    /// px/s².
+    pub gravity: u32,
+    /// Speed in px/s that the launch curve approaches and never reaches.
+    pub launch_strength: u32,
+}
+
+impl Throw {
+    /// Engine limits, not taste: they bound the flight time and the length of
+    /// one step.
+    fn valid(self) -> bool {
+        (600..=9600).contains(&self.gravity) && (500..=12_000).contains(&self.launch_strength)
+    }
 }
 
 /// A finite front performance played once after a confirmed landing.
@@ -345,7 +370,7 @@ impl Capabilities {
         if airborne.is_some() && self.held_pins.is_none() || land.is_some() && airborne.is_none() {
             return Err("Airborne requires Held and Land requires Airborne".into());
         }
-        if !airborne.is_none_or(PerformanceTransitions::valid)
+        if !airborne.is_none_or(|a| a.transitions.valid() && a.throw.valid())
             || !land.is_none_or(|land| {
                 land.transitions.valid()
                     && valid(land.duration)
@@ -360,7 +385,10 @@ impl Capabilities {
 
     fn transitions_of(&self, pose: Pose) -> PerformanceTransitions {
         match pose {
-            Pose::Airborne => self.physical.airborne.unwrap_or_default(),
+            Pose::Airborne => self
+                .physical
+                .airborne
+                .map_or_else(Default::default, |a| a.transitions),
             Pose::Land => self
                 .physical
                 .land
@@ -680,6 +708,9 @@ pub(crate) struct Intentional {
     /// A physical reset or release cut awaits its first committed frame.
     /// Until then no selection may blend out of the pre-cut pose.
     pending_hard_cut: bool,
+    /// The facing of a launch, until a returned frame shows it. While set, it
+    /// is her facing in place of the submitted one.
+    launch_facing: Option<Facing>,
     // Present only while the sole ordinary directed request awaits settlement.
     deferred: Option<(u64, Command)>,
     /// Owner-supplied SplitMix64 state, advanced only after admissibility.
@@ -728,6 +759,7 @@ impl Intentional {
             transition_duration: Duration::ZERO,
             transition: None,
             pending_hard_cut: false,
+            launch_facing: None,
             deferred: None,
             reaction_seed,
             cooldowns: BTreeMap::new(),
@@ -761,6 +793,8 @@ impl Intentional {
         release_selection: bool,
     ) -> Result<(), HostError> {
         let (finite, channels, transitions) = performance;
+        // Any other facing chosen from here on replaces the one of the launch.
+        self.launch_facing = self.launch_facing.filter(|&launched| launched == facing);
         let same_orientation = (self.submitted.view, self.submitted.facing) == (view, facing);
         if !same_orientation && pose != Pose::Held {
             // A turn is a mandatory cut. During a release a superseding
@@ -1405,6 +1439,10 @@ impl Intentional {
         self.motion = Default::default();
         self.grip = None;
     }
+    /// Which way she faces now, whether or not a frame has shown a launch yet.
+    pub(crate) fn facing(&self) -> Facing {
+        self.launch_facing.unwrap_or(self.submitted.facing)
+    }
     pub(crate) fn grip_active(&self) -> bool {
         self.grip.is_some()
     }
@@ -1423,7 +1461,7 @@ impl Intentional {
         let Some(pins) = self.capabilities.held_pins else {
             return Ok(None);
         };
-        let facing = self.submitted.facing;
+        let facing = self.facing();
         self.reject_deferred("held");
         self.finish(Terminal::Cancelled("held"), Instant::now());
         self.overlays.clear();
@@ -1467,7 +1505,10 @@ impl Intentional {
         )
     }
     pub(crate) fn can_fly(&self) -> bool {
-        self.capabilities.physical.airborne.is_some()
+        self.throw().is_some()
+    }
+    pub(crate) fn throw(&self) -> Option<Throw> {
+        self.capabilities.physical.airborne.map(|a| a.throw)
     }
     /// Held still belongs to this gesture and the presenter can fly. Neither a
     /// carry nor an entering grip alone proves it: a reset can end one of them.
@@ -1476,22 +1517,31 @@ impl Intentional {
             && self.grip.is_some_and(|grip| grip.enter)
             && self.planned.pose == Pose::Held
     }
-    /// Replace Held with Airborne. Like an early release, a throw before any
-    /// submitted Held frame is one combined cut.
-    pub(crate) fn launch(&mut self) -> Result<(), HostError> {
+    /// Replace Held with Airborne, facing the measured horizontal displacement
+    /// `dx`. Zero keeps her facing. Like an early release, a throw before any
+    /// submitted Held frame is one combined cut, and so is one that turns her.
+    pub(crate) fn launch(&mut self, dx: i32) -> Result<Facing, HostError> {
         debug_assert!(self.throwable());
         self.overlays.clear();
         self.posture = Posture::Standing;
         self.seated_by_routine = false;
-        if self.attached() {
-            return self.release_into(Pose::Airborne);
+        let facing = match dx.signum() {
+            -1 => Facing::Left,
+            1 => Facing::Right,
+            _ => self.facing(),
+        };
+        self.launch_facing = Some(facing);
+        // Only the facing on screen can blend.
+        if self.attached() && facing == self.submitted.facing {
+            self.release_into(Pose::Airborne)?;
+            return Ok(facing);
         }
         self.clear_grip();
         self.pending_hard_cut = true;
         self.transition = None;
-        self.front(Pose::Airborne, self.submitted.facing)?;
+        self.front(Pose::Airborne, facing)?;
         self.restoring = true;
-        Ok(())
+        Ok(facing)
     }
     /// The flight landed. `restoring` stays set, so nothing but a press can
     /// replace Land before Idle has returned.
@@ -1501,7 +1551,7 @@ impl Intentional {
         } else {
             Pose::Idle
         };
-        self.front(pose, self.submitted.facing)?;
+        self.front(pose, self.facing())?;
         self.restoring = true;
         Ok(())
     }
@@ -1519,7 +1569,7 @@ impl Intentional {
 
     fn restore(&mut self, posture: Posture) -> Result<(), HostError> {
         if !self.restoring || self.planned.pose != posture.pose() {
-            self.front(posture.pose(), self.submitted.facing)?;
+            self.front(posture.pose(), self.facing())?;
             self.restoring = true;
         }
         Ok(())
@@ -1624,6 +1674,10 @@ impl Intentional {
             },
         });
         self.submitted = selection;
+        // An older frame that shows another facing leaves the launch pending.
+        self.launch_facing = self
+            .launch_facing
+            .filter(|&launched| launched != selection.facing);
         if self.started_at.is_none() {
             self.started_at = Some(pose_time);
         }
@@ -1836,6 +1890,36 @@ mod tests {
         assert_eq!(returned(intent, PERIOD * 2 + FINITE).pose, Pose::Sitting);
         assert_eq!(intent.posture, Posture::Sitting);
         assert!(intent.active.is_none());
+    }
+
+    #[test]
+    fn only_a_launch_outlives_its_unshown_facing() {
+        let host = host(Point::new(0, 0));
+        let right = Command::Walk(Point::new(50, 0));
+        let admit = |intent: &mut Intentional, command| {
+            let admitted = intent.admit(command, ActionOrigin::Developer, host, &mut no_reactions);
+            assert!(matches!(admitted, Ok(AdmitOutcome::Accepted(_))));
+        };
+        // An interrupted walk or turn that no frame has shown returns to the
+        // submitted facing, exactly as before flights.
+        for command in [right, Command::Turn(Facing::Right)] {
+            let mut intent = Intentional::new(100.0, PERIOD, CAPS, 0);
+            assert_eq!(returned(&mut intent, PERIOD).facing, Facing::Left);
+            admit(&mut intent, command);
+            assert_eq!(intent.planned.facing, Facing::Right);
+            intent.reset_standing("test").unwrap();
+            assert_eq!(intent.planned.facing, Facing::Left);
+        }
+        // A facing chosen after a launch replaces the launch's own, even where
+        // it equals the submitted one.
+        let mut intent = Intentional::new(100.0, PERIOD, CAPS, 0);
+        returned(&mut intent, PERIOD);
+        intent.launch_facing = Some(Facing::Right);
+        assert_eq!(intent.facing(), Facing::Right);
+        admit(&mut intent, Command::Walk(Point::new(-50, 0)));
+        assert_eq!(intent.launch_facing, None);
+        intent.reset_standing("test").unwrap();
+        assert_eq!(intent.planned.facing, Facing::Left);
     }
 
     #[test]

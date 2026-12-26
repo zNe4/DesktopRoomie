@@ -1,7 +1,9 @@
 //! Flight ownership through the production press, motion, release, step and
 //! confirmation functions. Only the X server is absent.
 use super::*;
-use crate::direct::{Capabilities, Landing, PerformanceTransitions, Physical, Pose};
+use crate::direct::{
+    Airborne, Capabilities, Facing, Landing, PerformanceTransitions, Physical, Pose, Throw,
+};
 use crate::geometry::ValidOriginBounds;
 use crate::movement::{MovementMode, MovementSettings};
 use x11rb::protocol::xproto::{ButtonPressEvent, KeyButMask, Motion};
@@ -43,11 +45,32 @@ fn caps(physical: Physical) -> Capabilities {
     }
 }
 
+/// Never the configured gravity, which stays 1200 in every rig.
+const VANILLA: Throw = Throw {
+    gravity: 3600,
+    launch_strength: 3000,
+};
+
+const fn airborne(entry_ms: Option<u16>, throw: Throw) -> Option<Airborne> {
+    Some(Airborne {
+        transitions: PerformanceTransitions {
+            entry_ms,
+            exit_ms: None,
+        },
+        throw,
+    })
+}
+
+/// One monitor that fills the desktop.
+fn whole() -> Option<ThrowLayout> {
+    ThrowLayout::new(
+        ROOT,
+        vec![geometry::Rect::new(0, 0, ROOT.width, ROOT.height)],
+    )
+}
+
 const FLYING: Physical = Physical {
-    airborne: Some(PerformanceTransitions {
-        entry_ms: None,
-        exit_ms: None,
-    }),
+    airborne: airborne(None, VANILLA),
     land: Some(Landing {
         duration: Duration::from_millis(400),
         transitions: PerformanceTransitions {
@@ -64,6 +87,8 @@ struct Rig {
     /// X server and frame time, in ms.
     time: u64,
     pointer: Point,
+    /// What the server answers.
+    layout: Option<ThrowLayout>,
 }
 
 impl Rig {
@@ -95,6 +120,7 @@ impl Rig {
             base,
             time: 1000,
             pointer: Point::new(180, 180),
+            layout: whole(),
         }
     }
 
@@ -156,7 +182,7 @@ impl Rig {
     fn press(&mut self, button: u8) {
         self.time += 1;
         let (event, now) = (self.event(button), self.now());
-        self.r.offer_motion(&Event::ButtonPress(event));
+        self.r.offer_event(&Event::ButtonPress(event), 1);
         assert!(self.r.accepts_input());
         self.r
             .body_press_with(
@@ -170,7 +196,8 @@ impl Rig {
             )
             .unwrap();
         if self.r.wants_throw() {
-            self.r.begin_throw(event.time, self.pointer, ROOT);
+            self.r
+                .begin_throw(event.time, self.pointer, self.now_layout());
         }
     }
 
@@ -204,7 +231,7 @@ impl Rig {
         self.time += 2;
         self.pointer = to;
         let event = self.motion_event();
-        self.r.offer_motion(&Event::MotionNotify(event));
+        self.r.offer_event(&Event::MotionNotify(event), 1);
         assert!(self.r.accepts_input());
         self.r.accept_motion(&event);
         if self.r.interaction.is_dragging() && self.r.carry.active() {
@@ -224,8 +251,8 @@ impl Rig {
     fn release(&mut self) -> Point {
         self.time += 1;
         let event = self.event(1);
-        self.r.offer_motion(&Event::ButtonRelease(event));
-        let displacement = self.r.finish_throw(&event);
+        self.r.offer_event(&Event::ButtonRelease(event), 1);
+        let throw = self.r.finish_throw(&event);
         let HostAction::ReleaseGrabAndMoveWindow { target, .. } = self
             .r
             .interaction
@@ -233,9 +260,12 @@ impl Rig {
         else {
             panic!("missing drag release")
         };
+        let measured = throw.map_or(Err(Refusal::Gentle), |throw| {
+            throw.measure(&event, || Ok(self.now_layout())).unwrap()
+        });
         let target = self
             .r
-            .release_or_launch(self.pointer, target, displacement)
+            .release_or_launch(self.pointer, target, measured)
             .unwrap();
         if target != self.w.requested_origin() {
             send(&mut self.w, target).unwrap();
@@ -247,6 +277,10 @@ impl Rig {
         target
     }
 
+    fn now_layout(&self) -> Option<ThrowLayout> {
+        self.layout.clone()
+    }
+
     /// Drag her to `origin` and rest there. `shown` draws Held frames.
     fn carry(&mut self, origin: Point, shown: bool) {
         self.press(1);
@@ -256,7 +290,10 @@ impl Rig {
             assert!(self.intent().attached());
         }
         let grip = if shown {
-            PIN
+            match self.intent().facing() {
+                Facing::Left => PIN,
+                Facing::Right => Point::new(99, 50),
+            }
         } else {
             // Every press in these tests is 80,80 inside the body.
             Point::new(80, 80)
@@ -714,7 +751,7 @@ fn every_failed_throw_condition_is_todays_placement() {
             for i in 0..40 {
                 if i == 20 && matches!(case, Skipped) {
                     let event = Event::MotionNotify(rig.motion_event());
-                    rig.r.offer_motion(&event);
+                    rig.r.offer_event(&event, 1);
                 }
                 rig.motion(rig.pointer + step);
             }
@@ -762,7 +799,8 @@ fn a_throw_before_any_held_frame_flies_from_the_press_position() {
 #[test]
 fn airborne_gets_the_fixed_release_and_land_plays_once_before_idle() {
     let mut rig = Rig::new(false, FLYING);
-    rig.throw(FROM, THROW, true);
+    // To the side she already faces.
+    rig.throw(FROM, (-3, -3), true);
     let clock = rig.time;
     let first = rig.frame();
     assert_eq!(first.pose, Pose::Airborne);
@@ -963,7 +1001,7 @@ fn a_catch_is_no_placement_and_a_tap_after_it_is_no_poke() {
                 assert!(rig.r.left_click.as_ref().unwrap().interrupted_action);
                 // A tap: nothing is placed, and quitting saves nothing.
                 let event = rig.event(1);
-                assert_eq!(rig.r.finish_throw(&event), None);
+                assert!(rig.r.finish_throw(&event).is_some() && rig.r.throw.is_none());
                 let action = rig.r.interaction.handle_left_release_on_body(
                     rig.pointer,
                     true,
@@ -1128,18 +1166,21 @@ fn only_a_landing_or_a_completed_drag_restores_saving() {
 fn a_refused_throw_names_the_rule_that_refused_it() {
     let mut rig = Rig::new(false, FLYING);
     rig.carry(FROM, true);
-    let (pointer, up) = (rig.pointer, Some([200, -200]));
-    let why = |rig: &Rig, d| rig.r.decide_flight(pointer, d).err();
-    assert_eq!(why(&rig, up), None);
-    assert_eq!(why(&rig, None), Some(Refusal::Gentle));
+    let (pointer, up) = (rig.pointer, Ok(([200, -200], whole().unwrap())));
+    let why = |rig: &Rig, measured: &Measured| rig.r.decide_flight(pointer, measured).err();
+    assert_eq!(why(&rig, &up), None);
     rig.r.paused = true;
-    assert_eq!(why(&rig, up), Some(Refusal::Paused));
+    for first in [Refusal::Layout, Refusal::Gentle] {
+        assert_eq!(why(&rig, &Err(first)), Some(first));
+    }
+    assert_eq!(why(&rig, &up), Some(Refusal::Paused));
     rig.r.reset_intent_standing("layer changed").unwrap();
-    assert_eq!(why(&rig, up), Some(Refusal::NotHeld));
+    assert_eq!(why(&rig, &up), Some(Refusal::NotHeld));
 
     let mut rig = Rig::new(false, FLYING);
     rig.carry(Point::new(400, BOUNDS.max_y), true);
-    let floor = rig.r.decide_flight(rig.pointer, Some([200, 0]));
+    let level = Ok(([200, 0], whole().unwrap()));
+    let floor = rig.r.decide_flight(rig.pointer, &level);
     assert_eq!(floor.err(), Some(Refusal::NoMovement));
 }
 
@@ -1184,17 +1225,28 @@ fn the_owner_loop_wires_every_flight_boundary_in_order() {
     let find = |text: &str| owner.find(text).unwrap_or_else(|| panic!("{text}"));
     // Every dequeued event passes the estimator before any filter.
     let dequeue = find("while let Some((event, sequence)) = batch.next() {");
-    let offer = find("runtime.offer_motion(&event);");
+    let offer = find("runtime.offer_event(&event, root);");
     assert!(owner[dequeue..offer].lines().count() <= 2);
     // Motion is accepted only after admission, and before the drag handler.
     let motion = &owner[find("Event::MotionNotify(ev) if ev.event == window.window")..];
     let admitted = motion.find("if !runtime.accepts_input()").unwrap();
     let accepted = motion.find("runtime.accept_motion(&ev);").unwrap();
     assert!(admitted < accepted && accepted < motion.find("grip_motion").unwrap());
-    // The estimate is final before the release is decided.
+    // Every release ends its gesture. Only a drag then reads the layout, and
+    // only then asks the estimator.
     assert!(
-        find("let displacement = runtime.finish_throw(&ev);") < find("runtime.release_or_launch(")
+        find("let throw = runtime.finish_throw(&ev);") < find("|throw| throw.measure(&ev, query)")
     );
+    // The press reads the layout itself. A refresh and a redraw compare it.
+    let press = find("let layout = x11::monitors::query_throw_layout(conn, root)?;");
+    let begin = find("runtime.begin_throw(");
+    assert!(press < begin && owner[press..begin].lines().count() <= 2);
+    let refresh = include_str!("../runtime_movement.rs");
+    assert!(refresh.contains(
+        "| self.flight_layout_changed(&layout.monitors, || query_root_size(conn, root))?;"
+    ));
+    let redraw = include_str!("../runtime_presentation.rs");
+    assert!(redraw.contains(".is_some_and(|f| f.monitors_changed(&layout.monitors))"));
     // An owner operation or layer change ends a flight before frames resume.
     let superseded = find("if runtime.flight_superseded(owner.active().is_some())");
     assert!(superseded < offer);
@@ -1217,7 +1269,7 @@ fn the_release_into_airborne_equals_the_release_into_idle() {
                 exit_ms: None,
             };
             let physical = Physical {
-                airborne: Some(transitions),
+                airborne: airborne(entry_ms, VANILLA),
                 land: None,
             };
             let run = |thrown: bool| {
@@ -1236,7 +1288,7 @@ fn the_release_into_airborne_equals_the_release_into_idle() {
                         104 => assert!(intent.acquire().unwrap().is_some()),
                         208 if thrown => {
                             assert!(intent.throwable());
-                            intent.launch().unwrap();
+                            assert_eq!(intent.launch(-1).unwrap(), Facing::Left);
                         }
                         208 => intent.release_grip().unwrap(),
                         _ => {}
@@ -1259,7 +1311,7 @@ fn the_release_into_airborne_equals_the_release_into_idle() {
 
 #[test]
 fn physical_capabilities_are_validated() {
-    let transitions = PerformanceTransitions::default();
+    let flying = airborne(None, VANILLA).unwrap();
     let land = |duration, entry_ms| {
         Some(Landing {
             duration: ms(duration),
@@ -1271,7 +1323,7 @@ fn physical_capabilities_are_validated() {
     };
     let check = |airborne: bool, land, held: bool| {
         let mut caps = caps(Physical {
-            airborne: airborne.then_some(transitions),
+            airborne: airborne.then_some(flying),
             land,
         });
         if !held {
@@ -1287,6 +1339,27 @@ fn physical_capabilities_are_validated() {
     assert!(!check(true, land(249, Some(100)), true));
     assert!(check(true, land(80, Some(0)), true));
     assert!(!check(true, land(0, Some(0)), true));
+    // The host's limits decide, whatever a presenter lets through.
+    for (gravity, launch_strength, valid) in [
+        (600, 500, true),
+        (9600, 12_000, true),
+        (599, 3000, false),
+        (9601, 3000, false),
+        (3600, 499, false),
+        (3600, 12_001, false),
+        (0, 0, false),
+        (u32::MAX, u32::MAX, false),
+    ] {
+        let throw = Throw {
+            gravity,
+            launch_strength,
+        };
+        let physical = Physical {
+            airborne: airborne(None, throw),
+            land: None,
+        };
+        assert_eq!(caps(physical).validate().is_ok(), valid, "{throw:?}");
+    }
 }
 
 /// The Workbench model: a scripted gesture, sampled at one frame period.
@@ -1338,10 +1411,376 @@ fn replay_flies_and_lands_with_the_production_trajectory_at_any_rate() {
         let last = frames.last().unwrap();
         assert_eq!((last.1, last.2), (Pose::Idle, land.2));
     }
+    // 2,500 px/s, 560 px above the floor: plain ballistics with her own numbers.
+    for (gravity, launch_strength) in [(3600, 3000), (1200, 3000), (9600, 500)] {
+        let throw = Throw {
+            gravity,
+            launch_strength,
+        };
+        let physical = Physical {
+            airborne: airborne(None, throw),
+            ..FLYING
+        };
+        let frames = replay(physical, 4);
+        let airborne = frames.iter().filter(|(_, pose, _)| *pose == Pose::Airborne);
+        let (g, c) = (f64::from(gravity), f64::from(launch_strength));
+        let up = 2000.0 * c / (2500.0 + c);
+        let (above, below) = (180.0, 560.0);
+        let fall = if up * up > 2.0 * g * above {
+            // The ceiling stops the rise.
+            (up - (up * up - 2.0 * g * above).sqrt()) / g + (2.0 * (above + below) / g).sqrt()
+        } else {
+            (up + (up * up + 2.0 * g * below).sqrt()) / g
+        };
+        let shown = airborne.count() as f64 * 0.004;
+        assert!((shown - fall).abs() < 0.013, "{throw:?} {shown} {fall}");
+    }
     // Without the role the same gesture is today's placement.
     let frames = replay(Physical::NONE, 16);
     let after: Vec<_> = frames.iter().filter(|(t, ..)| *t > 562).collect();
     assert!(after
         .iter()
         .all(|(_, pose, p)| *pose == Pose::Idle && *p == after[0].2));
+}
+
+/// Ends the gesture of an uninterrupted fast drag, facing Left all the while.
+fn caught(rig: &mut Rig) -> direct::Selection {
+    rig.pointer = rig.w.requested_origin() + (80, 80);
+    rig.press(1);
+    rig.motion(rig.pointer + (12, 0));
+    rig.frame()
+}
+
+#[test]
+fn a_throw_faces_its_measured_side_and_only_a_turn_cuts() {
+    let mut rig = Rig::new(false, FLYING);
+    rig.throw(FROM, (-3, -3), true);
+    let same = rig.frame();
+    assert_eq!((same.pose, same.facing), (Pose::Airborne, Facing::Left));
+    assert!(same.transition.is_some() && same.pin_weight.is_some());
+
+    let mut rig = Rig::new(false, FLYING);
+    rig.throw(FROM, THROW, true);
+    let turned = rig.frame();
+    assert_eq!(
+        (turned.pose, turned.facing),
+        (Pose::Airborne, Facing::Right)
+    );
+    assert_eq!((turned.transition, turned.pin_weight), (None, None));
+    rig.land(rig.time, &|_| 0, 1);
+    let mut frame = rig.frame();
+    assert_eq!((frame.pose, frame.facing), (Pose::Land, Facing::Right));
+    while frame.pose == Pose::Land {
+        frame = rig.frame();
+    }
+    assert_eq!((frame.pose, frame.facing), (Pose::Idle, Facing::Right));
+
+    // Straight up keeps her facing, and with it the blend.
+    let mut rig = Rig::new(false, FLYING);
+    rig.throw(FROM, (0, -3), true);
+    let up = rig.frame();
+    assert_eq!((up.pose, up.facing), (Pose::Airborne, Facing::Left));
+    assert!(up.transition.is_some());
+
+    // A refused throw never turns her.
+    let mut rig = Rig::new(false, FLYING);
+    rig.r.paused = true;
+    rig.throw(FROM, THROW, true);
+    assert!(rig.r.flight.is_none());
+    assert_eq!(rig.frame().facing, Facing::Left);
+}
+
+#[test]
+fn a_launch_no_frame_has_shown_still_decides_her_facing() {
+    // Landing, and standing up after an interruption.
+    for interrupted in [false, true] {
+        let mut rig = Rig::new(false, FLYING);
+        rig.throw(FROM, THROW, true);
+        let pose = if interrupted {
+            rig.cancel();
+            Pose::Idle
+        } else {
+            rig.land(rig.time, &|_| 0, 1);
+            Pose::Land
+        };
+        let first = rig.frame();
+        assert_eq!((first.pose, first.facing), (pose, Facing::Right));
+    }
+    // The hand catches her by the matching pin.
+    let mut rig = Rig::new(false, FLYING);
+    rig.throw(FROM, THROW, true);
+    let held = caught(&mut rig);
+    assert_eq!((held.pose, held.facing), (Pose::Held, Facing::Right));
+    for _ in 0..40 {
+        rig.frame();
+    }
+    let at = rig.r.carry.release_origin(rig.pointer, true).unwrap().0;
+    assert_eq!(at + (99, 50), rig.pointer);
+
+    // Caught and let go at once: a gentle release, straight up, or back.
+    for (step, pose, facing) in [
+        ((0, 0), Pose::Idle, Facing::Right),
+        ((0, -3), Pose::Airborne, Facing::Right),
+        ((-3, -3), Pose::Airborne, Facing::Left),
+    ] {
+        let mut rig = Rig::new(false, FLYING);
+        rig.throw(FROM, THROW, true);
+        rig.pointer = rig.w.requested_origin() + (80, 80);
+        rig.throw(Point::new(300, 300), step, false);
+        let first = rig.frame();
+        assert_eq!((first.pose, first.facing), (pose, facing), "{step:?}");
+        assert_eq!(first.transition, None);
+    }
+}
+
+#[test]
+fn a_late_frame_from_before_the_launch_does_not_answer_for_it() {
+    let mut rig = Rig::new(false, FLYING);
+    rig.carry(FROM, true);
+    rig.time += 8;
+    let old = rig.intent().sample(ms(rig.time), ms(8)).unwrap();
+    for _ in 0..40 {
+        rig.motion(rig.pointer + THROW);
+    }
+    rig.release();
+    assert!(rig.r.flight.is_some());
+    let (time, now) = (ms(rig.time), rig.now());
+    let intent = rig.r.intent.as_mut().unwrap();
+    intent.returned(old, time, now).unwrap();
+    assert_eq!((old.facing, intent.facing()), (Facing::Left, Facing::Right));
+    rig.land(rig.time, &|_| 0, 1);
+    assert_eq!(rig.frame().facing, Facing::Right);
+}
+
+#[test]
+fn flight_uses_her_own_numbers_and_the_ground_keeps_the_configured_gravity() {
+    let mut falls = Vec::new();
+    for (gravity, launch_strength) in [(600, 500), (3600, 3000), (9600, 12_000)] {
+        let throw = Throw {
+            gravity,
+            launch_strength,
+        };
+        let mut rig = Rig::new(
+            true,
+            Physical {
+                airborne: airborne(None, throw),
+                ..FLYING
+            },
+        );
+        // No contact while the first steps are compared.
+        rig.throw(Point::new(300, 400), THROW, true);
+        let flight = &rig.r.flight.as_ref().unwrap().flight;
+        let [dx, dy] = flight.displacement.map(|d| f64::from(d) / 0.08);
+        let factor = f64::from(launch_strength) / (dx.hypot(dy) + f64::from(launch_strength));
+        let clock = rig.time;
+        for (t, at) in rig.land(clock, &|_| 0, 1).into_iter().take(8) {
+            let t = t as f64 / 1000.0;
+            let x = 300.0 + dx * factor * t;
+            let y = 400.0 + dy * factor * t + 0.5 * f64::from(gravity) * t * t;
+            assert!((f64::from(at.x) - x).abs() <= 1.0, "{gravity} {at} {x}");
+            assert!((f64::from(at.y) - y).abs() <= 1.0, "{gravity} {at} {y}");
+        }
+        // Afterwards she falls exactly as every other character does.
+        let mut ground = MovementSettings::new(MovementMode::Ground, None, Some(60))
+            .unwrap()
+            .ground()
+            .unwrap();
+        ground.request_evaluation();
+        let start = Point::new(100, 100);
+        ground.evaluate(start, BOUNDS, rig.base);
+        rig.r.ground_evaluation_needed();
+        let own = rig.r.ground.as_mut().unwrap();
+        own.evaluate(start, BOUNDS, rig.base);
+        let at = rig.base + ms(80);
+        assert_eq!(own.step(start, at), ground.step(start, at));
+        falls.push(own.step(start, at));
+    }
+    assert!(falls.iter().all(|fall| *fall == falls[0]));
+}
+
+fn rects<const N: usize>(rects: [[i32; 4]; N]) -> Vec<geometry::Rect> {
+    rects
+        .map(|[x, y, w, h]| geometry::Rect::new(x, y, w as u32, h as u32))
+        .to_vec()
+}
+
+#[test]
+fn only_monitors_that_exactly_fill_the_desktop_support_throwing() {
+    let ok = |root: [u32; 2], monitors: Vec<geometry::Rect>| {
+        ThrowLayout::new(Size::new(root[0], root[1]), monitors).is_some()
+    };
+    let (a, b) = ([0, 0, 1920, 1080], [1920, 0, 1920, 1080]);
+    assert!(ok([1920, 1080], rects([a])));
+    assert!(ok([3840, 1080], rects([a, b])) && ok([3840, 1080], rects([b, a])));
+    assert!(ok([1920, 2160], rects([a, [0, 1080, 1920, 1080]])));
+    assert!(ok(
+        [300, 200],
+        rects([[0, 0, 100, 200], [100, 0, 200, 50], [100, 50, 200, 150]])
+    ));
+    let refused = [
+        ("none", [1920, 1080], rects([])),
+        ("gap", [3841, 1080], rects([a, [1921, 0, 1920, 1080]])),
+        (
+            "different heights",
+            [3840, 1200],
+            rects([a, [1920, 0, 1920, 1200]]),
+        ),
+        ("mirrored", [1920, 1080], rects([a, a])),
+        // The areas add up, but one part is covered twice and one never.
+        (
+            "overlap",
+            [300, 100],
+            rects([[0, 0, 200, 100], [100, 0, 100, 100]]),
+        ),
+        ("past the root", [1920, 1080], rects([[1, 0, 1920, 1080]])),
+        ("negative", [1920, 1080], rects([[-1, 0, 1920, 1080]])),
+        ("empty monitor", [1920, 1080], rects([a, [0, 0, 0, 1080]])),
+        ("empty root", [0, 0], rects([[0, 0, 0, 0]])),
+        ("overflow", [1920, 1080], rects([[i32::MAX, 0, 1920, 1080]])),
+        ("huge root", [u32::MAX, u32::MAX], rects([a])),
+    ];
+    for (why, root, monitors) in refused {
+        assert!(!ok(root, monitors), "{why}");
+    }
+}
+
+/// Reports as the server sends them. The root is window 1 here.
+fn reports() -> [(Event, bool); 6] {
+    use x11rb::protocol::randr;
+    let randr = |sub_code| {
+        Event::RandrNotify(randr::NotifyEvent {
+            response_type: 90,
+            sub_code,
+            sequence: 1,
+            u: randr::ResourceChange::default().into(),
+        })
+    };
+    let configured = |window| {
+        Event::ConfigureNotify(x11rb::protocol::xproto::ConfigureNotifyEvent {
+            window,
+            ..Default::default()
+        })
+    };
+    [
+        (randr(Notify::CRTC_CHANGE), true),
+        (randr(Notify::OUTPUT_CHANGE), true),
+        (randr(Notify::RESOURCE_CHANGE), true),
+        (configured(1), true),
+        // Brightness, and another window.
+        (randr(Notify::OUTPUT_PROPERTY), false),
+        (configured(77), false),
+    ]
+}
+
+#[test]
+fn any_layout_report_during_a_drag_makes_its_release_a_placement() {
+    for (report, marks) in reports() {
+        for early in [false, true] {
+            let mut rig = Rig::new(false, FLYING);
+            rig.carry(FROM + (-120, 120), true);
+            for i in 0..40 {
+                // The layout reads the same at the release: it was undone.
+                if i == if early { 0 } else { 39 } {
+                    rig.r.offer_event(&report, 1);
+                }
+                rig.motion(rig.pointer + THROW);
+            }
+            let event = rig.event(1);
+            if marks {
+                let throw = rig.r.throw.as_ref().unwrap();
+                assert!(throw.estimate.is_none());
+            }
+            assert!(rig.r.throw.is_some() && event.same_screen);
+            let place = rig.release();
+            assert_eq!(rig.r.flight.is_none(), marks, "{report:?}");
+            if marks {
+                // Today's placement, and the next gesture is clean.
+                if rig.w.requested_origin() != rig.w.confirmed_origin() {
+                    rig.confirm(rig.time);
+                }
+                assert_eq!(
+                    (rig.r.drag_save.take(), rig.home()),
+                    (Some(place), Some(place))
+                );
+                rig.frame();
+                rig.pointer = place + (80, 80);
+                rig.throw(FROM, THROW, true);
+                assert!(rig.r.flight.is_some());
+            }
+        }
+    }
+}
+
+#[test]
+fn the_release_reads_the_layout_again_and_only_for_an_unmarked_drag() {
+    let two = |w| {
+        ThrowLayout::new(
+            ROOT,
+            rects([[0, 0, w, 2000], [w, 0, ROOT.width as i32 - w, 2000]]),
+        )
+    };
+    // Unreadable, or eligible but different.
+    for changed in [None, two(1000)] {
+        let mut rig = Rig::new(false, FLYING);
+        rig.carry(FROM + (-120, 120), true);
+        for _ in 0..40 {
+            rig.motion(rig.pointer + THROW);
+        }
+        rig.layout = changed;
+        let event = rig.event(1);
+        let place = rig.release();
+        assert!(rig.r.flight.is_none() && event.same_screen);
+        assert_eq!(rig.home(), Some(place));
+    }
+    // Ineligible at the press: never measured, whatever the release would say.
+    let mut rig = Rig::new(false, FLYING);
+    rig.layout = None;
+    rig.press(1);
+    rig.layout = whole();
+    let event = rig.event(1);
+    let throw = rig.r.finish_throw(&event).unwrap();
+    let measured = throw.measure(&event, || panic!("a marked drag asks nothing"));
+    assert_eq!(measured.unwrap(), Err(Refusal::Layout));
+
+    // Before the estimator: a gentle drag on a changed layout names the layout.
+    let mut rig = Rig::new(false, FLYING);
+    for (answer, why) in [(two(1000), Refusal::Layout), (whole(), Refusal::Gentle)] {
+        let event = rig.event(1);
+        rig.r.begin_throw(event.time, rig.pointer, whole());
+        let throw = rig.r.finish_throw(&event).unwrap();
+        assert_eq!(throw.measure(&event, || Ok(answer)).unwrap(), Err(why));
+    }
+    // A lost connection stays fatal.
+    let event = rig.event(1);
+    rig.r.begin_throw(event.time, rig.pointer, whole());
+    let throw = rig.r.finish_throw(&event).unwrap();
+    assert!(throw
+        .measure(&event, || Err("connection lost".into()))
+        .is_err());
+}
+
+#[test]
+fn a_flight_ends_when_its_monitors_or_root_change_but_not_on_a_repeated_report() {
+    let mut rig = Rig::new(false, FLYING);
+    let same = rects([[0, 0, 3000, 2000]]);
+    let other = rects([[0, 0, 1000, 2000], [1000, 0, 2000, 2000]]);
+    // Without a flight nothing is asked and nothing changes.
+    assert!(!rig
+        .r
+        .flight_layout_changed(&other, || panic!("no flight"))
+        .unwrap());
+    rig.throw(FROM, THROW, true);
+    let changed = |monitors: &[geometry::Rect], root| {
+        rig.r.flight_layout_changed(monitors, || Ok(root)).unwrap()
+    };
+    assert!(!changed(&same, Some(ROOT)));
+    assert!(changed(&other, Some(ROOT)));
+    assert!(changed(&same, Some(Size::new(3001, 2000))));
+    assert!(changed(&same, None), "an error reply");
+    assert!(rig
+        .r
+        .flight_layout_changed(&same, || Err("connection lost".into()))
+        .is_err());
+    let flight = rig.r.flight.as_ref().unwrap();
+    assert!(!flight.monitors_changed(&same) && flight.monitors_changed(&other));
 }

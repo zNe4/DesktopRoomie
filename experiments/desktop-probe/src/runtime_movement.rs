@@ -4,6 +4,7 @@ use super::*;
 use crate::geometry::{Rect, ValidOriginBounds};
 use crate::intentional::{ActionOrigin, AdmitOutcome};
 use crate::movement::GroundMovement;
+use crate::x11::monitors::query_root_size;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum MovementOwner {
@@ -78,7 +79,9 @@ impl ProbeRuntime {
         mut placement: LayoutPlacement<'_>,
     ) -> Result<(), HostError> {
         let layout = query_desktop_layout(conn, root, atoms, Some(selected_monitor))?;
-        let topology_changed = self.carry.layout(&layout);
+        // A carry goes on where only a flight must end, as it always has.
+        let topology_changed = self.carry.layout(&layout)
+            | self.flight_layout_changed(&layout.monitors, || query_root_size(conn, root))?;
         if self.carry.active() || self.flight.is_some() {
             if !topology_changed
                 && *placement.area == layout.usable_area

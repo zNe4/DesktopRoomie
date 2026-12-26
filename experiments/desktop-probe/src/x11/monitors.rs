@@ -12,6 +12,7 @@ use x11rb::protocol::xproto::{
 pub mod destination;
 
 pub use crate::geometry::Rect;
+use crate::geometry::Size;
 type HostError = Box<dyn std::error::Error>;
 
 #[derive(Debug, Clone)]
@@ -36,6 +37,8 @@ impl std::fmt::Display for LayoutPending {
 impl std::error::Error for LayoutPending {}
 pub struct DesktopLayout {
     pub(crate) others: Vec<Rect>,
+    /// Every active monitor, ordered as in `ThrowLayout`.
+    pub(crate) monitors: Vec<Rect>,
     // Kept for the diagnostic display; refresh selects by name_atom, never by primary status.
     pub primary_monitor: Option<MonitorGeometry>,
     pub current_desktop: u32,
@@ -152,9 +155,10 @@ fn query_layout(
     {
         others.push(Rect::default());
     }
-    others.sort_by_key(|r| (r.x, r.y, r.width, r.height));
+    others.sort_by_key(order);
     Ok(DesktopLayout {
         others,
+        monitors: ordered(monitors.iter().map(|m| (m.x, m.y, m.width, m.height))),
         primary_monitor: Some(monitor),
         current_desktop,
         desktop_workarea,
@@ -410,9 +414,130 @@ pub fn query_monitors(
         .collect())
 }
 
+fn order(r: &Rect) -> (i32, i32, u32, u32) {
+    (r.x, r.y, r.width, r.height)
+}
+
+fn ordered(monitors: impl Iterator<Item = (i16, i16, u16, u16)>) -> Vec<Rect> {
+    let mut monitors: Vec<_> = monitors
+        .map(|(x, y, w, h)| Rect::new(x.into(), y.into(), w.into(), h.into()))
+        .collect();
+    monitors.sort_by_key(order);
+    monitors
+}
+
+/// The root extent and active monitors of one instant, only where the monitors
+/// fill the root exactly. There the pointer can stop at nothing but the outer
+/// desktop edge, which is what the release estimator assumes (OI-038).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ThrowLayout {
+    root: Size,
+    monitors: Vec<Rect>,
+}
+
+impl ThrowLayout {
+    /// `None` for gaps, overlaps (so also mirrored outputs), monitors past the
+    /// root, empty sizes and anything that overflows.
+    pub(crate) fn new(root: Size, monitors: Vec<Rect>) -> Option<Self> {
+        let area = |w: u32, h: u32| u64::from(w).checked_mul(h.into()).filter(|&a| a > 0);
+        let (width, height) = (
+            i32::try_from(root.width).ok()?,
+            i32::try_from(root.height).ok()?,
+        );
+        let mut covered = 0u64;
+        for (i, m) in monitors.iter().enumerate() {
+            let (right, bottom) = (m.checked_right()?, m.checked_bottom()?);
+            if m.x < 0 || m.y < 0 || right > width || bottom > height {
+                return None;
+            }
+            for other in &monitors[..i] {
+                if m.x < other.checked_right()?
+                    && other.x < right
+                    && m.y < other.checked_bottom()?
+                    && other.y < bottom
+                {
+                    return None;
+                }
+            }
+            covered = covered.checked_add(area(m.width, m.height)?)?;
+        }
+        (covered == area(root.width, root.height)?).then_some(Self { root, monitors })
+    }
+
+    pub(crate) fn root(&self) -> Size {
+        self.root
+    }
+
+    pub(crate) fn monitors(&self) -> &[Rect] {
+        &self.monitors
+    }
+}
+
+/// `None` where the server answers with an error. A lost connection is fatal.
+fn answered<T>(reply: Result<T, ReplyError>) -> Result<Option<T>, HostError> {
+    match reply {
+        Ok(reply) => Ok(Some(reply)),
+        Err(ReplyError::X11Error(error)) => {
+            eprintln!("[Flight] layout unavailable: {error:?}");
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(crate) fn query_root_size(
+    conn: &impl Connection,
+    root: Window,
+) -> Result<Option<Size>, HostError> {
+    let reply = answered(conn.get_geometry(root)?.reply())?;
+    Ok(reply.map(|r| Size::new(r.width.into(), r.height.into())))
+}
+
+/// Both facts in one exchange, or `None` where throwing is unsupported.
+pub(crate) fn query_throw_layout(
+    conn: &impl Connection,
+    root: Window,
+) -> Result<Option<ThrowLayout>, HostError> {
+    let geometry = conn.get_geometry(root)?;
+    let monitors = conn.randr_get_monitors(root, true)?;
+    // Read both replies first: the error of a dropped one would arrive as an
+    // event, which is fatal.
+    let (geometry, monitors) = (geometry.reply(), monitors.reply());
+    let (geometry, monitors) = (answered(geometry)?, answered(monitors)?);
+    Ok(geometry.zip(monitors).and_then(|(g, m)| {
+        let monitors = m.monitors.iter().map(|m| (m.x, m.y, m.width, m.height));
+        ThrowLayout::new(
+            Size::new(g.width.into(), g.height.into()),
+            ordered(monitors),
+        )
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_error_reply_is_no_layout_and_a_lost_connection_is_fatal() {
+        let error = x11rb::x11_utils::X11Error {
+            error_kind: x11rb::protocol::ErrorKind::Drawable,
+            error_code: 9,
+            sequence: 1,
+            bad_value: 0,
+            minor_opcode: 0,
+            major_opcode: 14,
+            extension_name: None,
+            request_name: None,
+        };
+        assert_eq!(answered(Ok(1)).unwrap(), Some(1));
+        assert_eq!(
+            answered::<()>(Err(ReplyError::X11Error(error))).unwrap(),
+            None
+        );
+        let lost = x11rb::errors::ConnectionError::UnknownError;
+        assert!(answered::<()>(Err(lost.into())).is_err());
+    }
+
     fn monitor(atom: u32, primary: bool) -> MonitorGeometry {
         MonitorGeometry {
             name: format!("{atom}"),

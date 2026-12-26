@@ -188,8 +188,11 @@ impl ProbeRuntime {
                 let desktop = match query_desktop_layout(conn, root, atoms, Some(selected_monitor))
                 {
                     Ok(layout) => {
-                        if self.carry.layout(&layout)
-                            && (self.carry.active() || self.flight.is_some())
+                        let changed = self.carry.layout(&layout)
+                            && (self.carry.active() || self.flight.is_some());
+                        if changed
+                            || (self.flight.as_ref())
+                                .is_some_and(|f| f.monitors_changed(&layout.monitors))
                         {
                             self.cancel(conn, window, "changed layout during redraw")?;
                             return Ok(());
