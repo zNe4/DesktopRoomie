@@ -37,9 +37,21 @@ Use an absolute XDG config root or the default `~/.config/desktoproomie/settings
 
 - `canvas_size` is positive, even and at most 1024. If a valid size cannot fit the usable area or content, choose a smaller compatible size and relaunch.
 - `movement_mode` is `plane` or `ground`. Ground uses the existing usable-area floor. Keep supported gravity, movement rate and walk multiplier values.
+- `gravity` applies in ground mode to every character whose package does not declare its own ground gravity. For one that does, see below.
 - `pace` accepts `balanced`, `power-saving` or `high-refresh`. Frame limits and mask cap must pass the launcher's joint pacing validation.
 - C5 accepts `autonomy=on` or `autonomy=off`. Omitting the key enables the routine with canonical daily settings. An alternate settings file requires explicit `on`. Developer stdin and nonsemantic launches disable the routine. Invalid settings disable the routine for that launch. Turning off autonomy leaves deliberate Pet available on the semantic direct path.
 - `layer_policy` accepts `force-above`, `force-normal`, `force-below` or `character`. `workspace` accepts `current` or a one-based number.
+
+**One character's ground gravity.** A character whose package declares her own ground gravity uses that value instead of the one in `settings.conf`. To choose another, create `characters/<id>.conf` beside `settings.conf`, where `<id>` is the identifier in her package:
+
+```
+version=1
+gravity=1800
+```
+
+The number is whole, from 600 to 9600, in screen pixels per second squared, and any allowed number counts. The file follows the same line rules as `settings.conf` and holds nothing else. Links are not followed. DesktopRoomie never writes it. Delete the line or the file and restart to return to her default. Gravity is visible in ground mode only and never changes how she flies when thrown.
+
+If her fall is not what you set, look in the latest run log. `[SETTINGS] ground gravity=` shows the number and its source: `environment`, `character`, `package`, `settings` or `default`. A mistake in her file is reported there as `Ignored`, she uses her default, and saving and the quiet routine continue. If `settings.conf` holds a gravity that does not act, the log names the file where hers goes.
 
 Startup may briefly show locally before a saved remote move. A missing workspace falls back locally without rewriting the target. Only compatible local origins are restored, clamped for an extent change. Other starts center locally. There is no exact remote-origin restore, live resize, raised floor or pack selector. C5 establishes its roaming home after initial local settlement and updates it after a confirmed drag, a confirmed landing or deliberate workspace placement settled locally. The home lives only for that run.
 

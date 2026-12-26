@@ -1,5 +1,8 @@
 //! Opt-in daily preferences. Only the owner writes. Launch-specific numeric
 //! validation stays with the direct launcher's existing getters.
+//!
+//! One small file per character may override her ground gravity. It belongs to
+//! the user and is only read.
 
 use crate::{
     control::{Command, Origin, Status},
@@ -10,9 +13,13 @@ use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
+    ops::RangeInclusive,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
+
+#[cfg(target_os = "linux")]
+use std::os::fd::OwnedFd;
 
 pub(crate) fn desktop(v: &str) -> Option<u32> {
     if !v.bytes().all(|b| b.is_ascii_digit()) {
@@ -22,6 +29,7 @@ pub(crate) fn desktop(v: &str) -> Option<u32> {
 }
 
 const LIMIT: u64 = 8192;
+const CHARACTERS: &str = "characters";
 const KEYS: [(&str, &str); 9] = [
     ("canvas_size", "380"),
     ("movement_mode", "plane"),
@@ -153,7 +161,7 @@ fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
     }
     Ok(Some(bytes))
 }
-fn parse(bytes: &[u8]) -> Option<BTreeMap<String, String>> {
+fn parse(bytes: &[u8], known: impl Fn(&str) -> bool) -> Option<BTreeMap<String, String>> {
     let mut map = BTreeMap::new();
     for line in std::str::from_utf8(bytes).ok()?.lines().map(str::trim) {
         if line.is_empty() || line.starts_with('#') {
@@ -161,11 +169,7 @@ fn parse(bytes: &[u8]) -> Option<BTreeMap<String, String>> {
         }
         let (k, v) = line.split_once('=')?;
         let k = k.trim();
-        if !matches!(
-            k,
-            "version" | "workspace" | "layer_policy" | "origin" | "autonomy"
-        ) && !KEYS.iter().any(|(key, _)| *key == k)
-        {
+        if k != "version" && !known(k) {
             return None;
         }
         if map.insert(k.to_owned(), v.trim().to_owned()).is_some() {
@@ -173,6 +177,200 @@ fn parse(bytes: &[u8]) -> Option<BTreeMap<String, String>> {
         }
     }
     (map.get("version")? == "1").then_some(map)
+}
+fn parse_settings(bytes: &[u8]) -> Option<BTreeMap<String, String>> {
+    parse(bytes, |k| {
+        matches!(k, "workspace" | "layer_policy" | "origin" | "autonomy")
+            || KEYS.iter().any(|(key, _)| *key == k)
+    })
+}
+fn builtin(k: &str) -> Option<&'static str> {
+    KEYS.iter()
+        .find(|(key, v)| *key == k && !v.is_empty())
+        .map(|(_, v)| *v)
+}
+
+/// Ground gravity the engine is qualified for, in root px/s². It holds for a
+/// character's default and her user file. The environment and `settings.conf`
+/// accept any positive number, as before.
+const GROUND_GRAVITY: RangeInclusive<u32> = 600..=9600;
+
+/// What a character declares about herself. The identifier names her user file,
+/// so only a checked one can exist. It grants nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Character {
+    id: String,
+    ground_gravity: u32,
+}
+impl Character {
+    pub fn new(id: &str, ground_gravity: u32) -> Result<Self, String> {
+        let plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+        if !(1..=64).contains(&id.len())
+            || !id.bytes().all(|b| plain(b) || b"_-".contains(&b))
+            || !plain(id.as_bytes()[0])
+        {
+            return Err(format!(
+                "Invalid character id {id:?}: expected [a-z0-9][a-z0-9_-]{{0,63}}"
+            ));
+        }
+        if !GROUND_GRAVITY.contains(&ground_gravity) {
+            return Err(format!(
+                "Invalid character ground gravity {ground_gravity}: expected 600 to 9600"
+            ));
+        }
+        Ok(Self {
+            id: id.to_owned(),
+            ground_gravity,
+        })
+    }
+    fn file(&self) -> String {
+        format!("{}.conf", self.id)
+    }
+}
+
+/// The `characters` folder beside `settings.conf`, pinned by its descriptor.
+/// Neither it nor a file in it is reached through a link.
+#[cfg(target_os = "linux")]
+fn open_characters(folder: &Path) -> io::Result<Option<OwnedFd>> {
+    use rustix::{
+        fs::{open, Mode, OFlags},
+        io::Errno,
+    };
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    match open(folder.join(CHARACTERS), flags, Mode::empty()) {
+        Ok(dir) => Ok(Some(dir)),
+        Err(Errno::NOENT) => Ok(None),
+        Err(Errno::NOTDIR | Errno::LOOP) => {
+            Err(io::Error::other("characters must be a folder, not a link"))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+/// The type is checked on the opened file, so a pipe or a late replacement can
+/// neither block nor be read.
+#[cfg(target_os = "linux")]
+fn read_character(dir: &OwnedFd, name: &str) -> io::Result<Option<Vec<u8>>> {
+    use rustix::{
+        fs::{fstat, openat, FileType, Mode, OFlags},
+        io::Errno,
+    };
+    let flags =
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+    let file = match openat(dir, name, flags, Mode::empty()) {
+        Ok(file) => file,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(Errno::LOOP) => return Err(io::Error::other("links are not followed")),
+        Err(e) => return Err(e.into()),
+    };
+    if FileType::from_raw_mode(fstat(&file)?.st_mode) != FileType::RegularFile {
+        return Err(io::Error::other("expected a regular file"));
+    }
+    let mut bytes = Vec::new();
+    File::from(file).take(LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > LIMIT as usize {
+        return Err(io::Error::other("larger than 8192 bytes"));
+    }
+    Ok(Some(bytes))
+}
+#[cfg(target_os = "linux")]
+fn character_bytes(folder: &Path, character: &Character) -> io::Result<Option<Vec<u8>>> {
+    match open_characters(folder)? {
+        Some(dir) => read_character(&dir, &character.file()),
+        None => Ok(None),
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn character_bytes(_: &Path, _: &Character) -> io::Result<Option<Vec<u8>>> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// The user's ground gravity for one character, or none if the file or the line
+/// is missing. Read once at start, never written.
+fn character_gravity(folder: &Path, character: &Character) -> Result<Option<u32>, String> {
+    let Some(bytes) = character_bytes(folder, character).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let map = parse(&bytes, |k| k == "gravity")
+        .ok_or("expected version=1 and at most one gravity line, nothing else")?;
+    map.get("gravity")
+        .map(|v| {
+            Some(v)
+                .filter(|v| v.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|v| v.parse().ok())
+                .filter(|v| GROUND_GRAVITY.contains(v))
+                .ok_or_else(|| "gravity must be a whole number from 600 to 9600".to_owned())
+        })
+        .transpose()
+}
+
+/// Ground gravity for this launch, where it came from, and what to tell the
+/// user about a setting that does not act.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroundGravity {
+    pub value: u32,
+    /// `environment`, `character`, `package`, `settings` or `default`.
+    pub source: &'static str,
+    pub notice: Option<String>,
+}
+
+/// Decide ground gravity once, after content admission. A character who
+/// declares her own uses her user file and then her default. Any other content
+/// uses `settings.conf` and then the built-in value. `environment` is already
+/// validated and wins over both. Without preferences no file is opened.
+///
+/// This never changes the preferences, so a bad character file leaves saving
+/// and the routine alone.
+pub fn ground_gravity(
+    environment: Option<u32>,
+    character: Option<&Character>,
+    preferences: Option<&Preferences>,
+) -> GroundGravity {
+    let decided = |value, source, notice| GroundGravity {
+        value,
+        source,
+        notice,
+    };
+    if let Some(value) = environment {
+        return decided(value, "environment", None);
+    }
+    let stored = preferences
+        .and_then(|p| p.stored("gravity"))
+        .and_then(|v| v.parse().ok());
+    let Some(character) = character else {
+        return match stored {
+            Some(value) => decided(value, "settings", None),
+            None => decided(
+                builtin("gravity")
+                    .and_then(|v| v.parse().ok())
+                    .expect("built-in gravity"),
+                "default",
+                None,
+            ),
+        };
+    };
+    let default = character.ground_gravity;
+    let Some(folder) = preferences.and_then(|p| p.path.parent()) else {
+        return decided(default, "package", None);
+    };
+    let file = folder.join(CHARACTERS).join(character.file());
+    match character_gravity(folder, character) {
+        Ok(Some(value)) => decided(value, "character", None),
+        Ok(None) => decided(
+            default,
+            "package",
+            stored.filter(|v| *v != default).map(|v| {
+                format!(
+                    "settings.conf gravity={v} is not used for this character. Hers goes in {}",
+                    file.display()
+                )
+            }),
+        ),
+        Err(reason) => decided(
+            default,
+            "package",
+            Some(format!("Ignored {}: {reason}", file.display())),
+        ),
+    }
 }
 
 pub struct Preferences {
@@ -204,7 +402,7 @@ impl Preferences {
         match read(&prefs.path) {
             Ok(None) => return prefs,
             Ok(Some(bytes)) => {
-                let Some(map) = parse(&bytes) else {
+                let Some(map) = parse_settings(&bytes) else {
                     prefs.invalid("structure or version");
                     return prefs;
                 };
@@ -269,11 +467,12 @@ impl Preferences {
         }
     }
     pub fn value(&self, k: &str) -> Option<String> {
-        self.values.get(k).cloned().or_else(|| {
-            KEYS.iter()
-                .find(|(key, v)| *key == k && !v.is_empty())
-                .map(|(_, v)| v.to_string())
-        })
+        self.stored(k).or_else(|| builtin(k)).map(str::to_owned)
+    }
+    /// A value the file really holds and whose group passed validation. Unlike
+    /// `value`, it never fills in a default.
+    fn stored(&self, k: &str) -> Option<&str> {
+        self.values.get(k).map(String::as_str)
     }
     pub(crate) fn restore(&self, local: Position) -> Option<Point> {
         let p = self.position.as_ref()?;
@@ -546,7 +745,7 @@ mod tests {
             assert_eq!(enabled(Some(&prefs), true, false), expected);
             assert!(!enabled(Some(&prefs), true, true));
             let bytes = prefs.encode();
-            let encoded_map = parse(&bytes).unwrap();
+            let encoded_map = parse_settings(&bytes).unwrap();
             assert_eq!(encoded_map.get("autonomy").map(String::as_str), encoded);
             fs::write(&path, bytes).unwrap();
             assert_eq!(
@@ -694,5 +893,422 @@ mod tests {
         p.confirmed(user, Command::Recover, 0, Status::Success);
         assert_eq!((p.workspace, p.forced), (None, Some(Command::LayerAbove)));
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    fn vanilla(gravity: u32) -> Character {
+        Character::new("vanilla", gravity).unwrap()
+    }
+    fn write_character(folder: &Path, text: impl AsRef<[u8]>) -> PathBuf {
+        let dir = folder.join(CHARACTERS);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("vanilla.conf");
+        fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[test]
+    fn character_identifiers_and_defaults_are_checked_and_never_corrected() {
+        for id in ["v", "0", "vanilla", "a_b-c", "9-_", &"a".repeat(64)] {
+            assert_eq!(
+                Character::new(id, 1200).unwrap().file(),
+                format!("{id}.conf")
+            );
+        }
+        for id in [
+            "",
+            &"a".repeat(65),
+            "Vanilla",
+            "vanill\u{e1}",
+            "a b",
+            " a",
+            "a.b",
+            ".",
+            "..",
+            "../a",
+            "a/b",
+            "/a",
+            "-a",
+            "_a",
+            "a\0",
+            "a\n",
+            "\u{0661}",
+        ] {
+            assert!(Character::new(id, 1200).is_err(), "{id:?}");
+        }
+        for (gravity, good) in [
+            (0, false),
+            (599, false),
+            (600, true),
+            (9600, true),
+            (9601, false),
+            (u32::MAX, false),
+        ] {
+            assert_eq!(Character::new("vanilla", gravity).is_ok(), good);
+        }
+    }
+
+    #[test]
+    fn character_file_grammar_is_strict() {
+        let path = fixture("character-grammar");
+        let folder = path.parent().unwrap();
+        for (text, expected) in [
+            ("version=1", None),
+            ("version=1\ngravity=600\n", Some(600)),
+            ("version=1\ngravity=9600", Some(9600)),
+            ("version=1\r\ngravity=1200\r\n", Some(1200)),
+            (
+                "# mine\n\n  gravity = 1800  \n#gravity=700\n version = 1 \n",
+                Some(1800),
+            ),
+        ] {
+            write_character(folder, text);
+            assert_eq!(
+                character_gravity(folder, &vanilla(1200)),
+                Ok(expected),
+                "{text:?}"
+            );
+        }
+        for text in [
+            "",
+            "gravity=1800",
+            "version=2\ngravity=1800",
+            "version=\ngravity=1800",
+            "version=1\nversion=1",
+            "version=1\ngravity=1800\ngravity=1800",
+            "version=1\nwalk_multiplier=2",
+            "version=1\nGravity=1800",
+            "version=1\ngravity",
+            "version=1\ngravity=",
+            "version=1\ngravity=0",
+            "version=1\ngravity=599",
+            "version=1\ngravity=9601",
+            "version=1\ngravity=+1800",
+            "version=1\ngravity=-1800",
+            "version=1\ngravity=1800.0",
+            "version=1\ngravity=1_800",
+            "version=1\ngravity=1800 # mine",
+            "version=1\ngravity=\u{0661}200",
+            "version=1\ngravity=4294968496",
+        ] {
+            write_character(folder, text);
+            assert!(
+                character_gravity(folder, &vanilla(1200)).is_err(),
+                "{text:?}"
+            );
+        }
+        write_character(folder, b"version=1\n# \xff\n");
+        assert!(character_gravity(folder, &vanilla(1200)).is_err());
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn character_file_opening_never_follows_links_blocks_or_reads_beyond_the_limit() {
+        use rustix::fs::{mknodat, FileType, Mode, CWD};
+        use std::os::unix::fs::symlink;
+        let root = fixture("character-opening");
+        let root = root.parent().unwrap();
+        fs::create_dir(root).unwrap();
+        let folder = |name: &str| {
+            let folder = root.join(name);
+            fs::create_dir(&folder).unwrap();
+            folder
+        };
+        let pipe = |path: PathBuf| {
+            mknodat(CWD, path, FileType::Fifo, Mode::from_raw_mode(0o600), 0).unwrap()
+        };
+        // A blocking open must fail the test instead of hanging it.
+        let read = |folder: &Path| {
+            let (send, receive) = std::sync::mpsc::channel();
+            let folder = folder.to_owned();
+            std::thread::spawn(move || send.send(character_gravity(&folder, &vanilla(1200))));
+            receive
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("blocked")
+        };
+        let good = "version=1\ngravity=1800";
+        let sized = |bytes: usize| format!("{good}\n#{}", "x".repeat(bytes - good.len() - 2));
+
+        let regular = folder("regular");
+        let target = write_character(&regular, good);
+        assert_eq!(read(&regular), Ok(Some(1800)));
+        assert_eq!(read(&root.join("no-settings-folder")), Ok(None));
+        assert_eq!(read(&folder("no-characters")), Ok(None));
+        let other = folder("another-character");
+        fs::rename(
+            write_character(&other, good),
+            other.join("characters/hina.conf"),
+        )
+        .unwrap();
+        assert_eq!(read(&other), Ok(None));
+        let exact = folder("exact");
+        write_character(&exact, sized(8192));
+        assert_eq!(read(&exact), Ok(Some(1800)));
+
+        let refused = |folder: &Path, why: &str| {
+            let error = read(folder).unwrap_err();
+            assert!(error.contains(why), "{}: {error}", folder.display());
+        };
+        let over = folder("over");
+        write_character(&over, sized(8193));
+        refused(&over, "larger than 8192");
+        let linked = folder("linked-folder");
+        symlink(regular.join(CHARACTERS), linked.join(CHARACTERS)).unwrap();
+        refused(&linked, "must be a folder");
+        let dangling = folder("dangling-folder");
+        symlink(root.join("nowhere"), dangling.join(CHARACTERS)).unwrap();
+        refused(&dangling, "must be a folder");
+        let plain = folder("file-as-folder");
+        fs::write(plain.join(CHARACTERS), good).unwrap();
+        refused(&plain, "must be a folder");
+        let piped = folder("pipe-as-folder");
+        pipe(piped.join(CHARACTERS));
+        refused(&piped, "must be a folder");
+        let link = folder("linked-file");
+        fs::create_dir(link.join(CHARACTERS)).unwrap();
+        symlink(&target, link.join("characters/vanilla.conf")).unwrap();
+        refused(&link, "links are not followed");
+        let fifo = folder("pipe");
+        fs::create_dir(fifo.join(CHARACTERS)).unwrap();
+        pipe(fifo.join("characters/vanilla.conf"));
+        refused(&fifo, "expected a regular file");
+        let directory = folder("directory");
+        fs::create_dir_all(directory.join("characters/vanilla.conf")).unwrap();
+        refused(&directory, "expected a regular file");
+        let secret = folder("unreadable");
+        let path = write_character(&secret, good);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        if File::open(&path).is_err() {
+            refused(&secret, "ermission denied");
+        }
+
+        // The folder is replaced after it was opened: the original is read.
+        let swapped = folder("swapped");
+        write_character(&swapped, good);
+        let dir = open_characters(&swapped).unwrap().unwrap();
+        fs::rename(swapped.join(CHARACTERS), swapped.join("old")).unwrap();
+        write_character(&swapped, "version=1\ngravity=9600");
+        assert_eq!(
+            read_character(&dir, "vanilla.conf").unwrap().unwrap(),
+            good.as_bytes()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ground_gravity_precedence_depends_only_on_whether_she_declares_her_own() {
+        let path = fixture("precedence");
+        let folder = path.parent().unwrap().to_owned();
+        fs::create_dir(&folder).unwrap();
+        let decide = |environment, character: Option<&Character>, prefs: Option<&Preferences>| {
+            let g = ground_gravity(environment, character, prefs);
+            (g.value, g.source, g.notice)
+        };
+        let her = vanilla(1800);
+        for settings in [None, Some(1200), Some(2400)] {
+            for file in [None, Some(1200), Some(700)] {
+                match settings {
+                    Some(g) => fs::write(&path, format!("version=1\ngravity={g}\n")).unwrap(),
+                    None => drop(fs::remove_file(&path)),
+                }
+                match file {
+                    Some(g) => drop(write_character(&folder, format!("version=1\ngravity={g}"))),
+                    None => drop(fs::remove_dir_all(folder.join(CHARACTERS))),
+                }
+                let prefs = Preferences::load(path.clone(), true);
+                let prefs = Some(&prefs);
+                // Any positive number, also outside the range.
+                for her in [Some(&her), None] {
+                    for given in [1, 1200, u32::MAX] {
+                        assert_eq!(
+                            decide(Some(given), her, prefs),
+                            (given, "environment", None)
+                        );
+                    }
+                }
+                let v7 = decide(None, Some(&her), prefs);
+                match file {
+                    Some(g) => assert_eq!(v7, (g, "character", None)),
+                    None => {
+                        assert_eq!((v7.0, v7.1), (1800, "package"));
+                        let expected = settings.map(|g| {
+                            format!(
+                                "settings.conf gravity={g} is not used for this character. Hers goes in {}",
+                                folder.join("characters/vanilla.conf").display()
+                            )
+                        });
+                        assert_eq!(v7.2, expected);
+                    }
+                }
+                let legacy = settings.map_or((1200, "default", None), |g| (g, "settings", None));
+                assert_eq!(decide(None, None, prefs), legacy);
+                // Without preferences nothing is read, even where a file exists.
+                assert_eq!(decide(None, Some(&her), None), (1800, "package", None));
+                assert_eq!(decide(None, None, None), (1200, "default", None));
+            }
+        }
+        // Each character has her own file and default.
+        write_character(&folder, "version=1\ngravity=700");
+        fs::write(folder.join("characters/hina.conf"), "version=1").unwrap();
+        fs::remove_file(&path).unwrap();
+        let prefs = Preferences::load(path, true);
+        let hina = Character::new("hina", 900).unwrap();
+        assert_eq!(decide(None, Some(&her), Some(&prefs)).0, 700);
+        assert_eq!(
+            decide(None, Some(&hina), Some(&prefs)),
+            (900, "package", None)
+        );
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn unused_global_gravity_is_announced_only_when_it_is_really_stored() {
+        let path = fixture("notice");
+        let folder = path.parent().unwrap();
+        fs::create_dir(folder).unwrap();
+        let notice = |prefs: &Preferences| {
+            let g = ground_gravity(None, Some(&vanilla(1800)), Some(prefs));
+            assert_eq!((g.value, g.source), (1800, "package"));
+            g.notice
+        };
+        for (text, announced, legacy) in [
+            (None, false, (1200, "default")),
+            (Some("version=1\n"), false, (1200, "default")),
+            (Some("version=1\ngravity=1200\n"), true, (1200, "settings")),
+            (Some("version=1\ngravity=1800\n"), false, (1800, "settings")),
+            (
+                Some("version=1\ngravity=2400\nunknown=1\n"),
+                false,
+                (1200, "default"),
+            ),
+        ] {
+            if let Some(text) = text {
+                fs::write(&path, text).unwrap();
+            }
+            let prefs = Preferences::load(path.clone(), true);
+            assert_eq!(notice(&prefs).is_some(), announced, "{text:?}");
+            let old = ground_gravity(None, None, Some(&prefs));
+            assert_eq!(
+                (old.value, old.source, old.notice),
+                (legacy.0, legacy.1, None)
+            );
+        }
+        // A dropped group counts as absent, like a missing line.
+        fs::write(&path, "version=1\ngravity=2400\nmovement_hz=0\n").unwrap();
+        let mut prefs = Preferences::load(path.clone(), true);
+        prefs.fallback(&["movement_mode", "gravity", "movement_hz"]);
+        assert_eq!(notice(&prefs), None);
+        assert_eq!(ground_gravity(None, None, Some(&prefs)).source, "default");
+        assert!(!prefs.is_writable());
+        // An invalid character file is announced alone.
+        fs::write(&path, "version=1\ngravity=2400\n").unwrap();
+        let file = write_character(folder, "version=1\ngravity=70");
+        let prefs = Preferences::load(path.clone(), true);
+        assert_eq!(
+            notice(&prefs).unwrap(),
+            format!(
+                "Ignored {}: gravity must be a whole number from 600 to 9600",
+                file.display()
+            )
+        );
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn character_files_leave_preferences_saving_and_the_routine_alone() {
+        let path = fixture("isolation");
+        let folder = path.parent().unwrap();
+        fs::create_dir(folder).unwrap();
+        let saved = |character: Option<&str>, declares: bool, global: &str| {
+            let _ = fs::remove_dir_all(folder.join(CHARACTERS));
+            fs::write(&path, format!("version=1\n{global}")).unwrap();
+            let file = character.map(|text| write_character(folder, text));
+            let mut prefs = Preferences::load(path.clone(), true);
+            let her = vanilla(1800);
+            ground_gravity(None, declares.then_some(&her), Some(&prefs));
+            assert!(prefs.is_writable() && prefs.autonomy_enabled());
+            prefs.character();
+            prefs.save();
+            assert!(prefs.is_writable());
+            // The user's file is never written or accompanied by another one.
+            if let (Some(text), Some(file)) = (character, file) {
+                assert_eq!(fs::read_to_string(file).unwrap(), text);
+                assert_eq!(fs::read_dir(folder.join(CHARACTERS)).unwrap().count(), 1);
+            }
+            fs::read_to_string(&path).unwrap()
+        };
+        for (global, written) in [
+            ("", "gravity=1200\n"),
+            ("gravity=1200\n", "gravity=1200\n"),
+            ("gravity=1800\n", "gravity=1800\n"),
+            ("gravity=300\n", "gravity=300\n"),
+        ] {
+            let plain = saved(None, false, global);
+            assert!(plain.contains(written));
+            for character in [None, Some("version=1\ngravity=700"), Some("broken")] {
+                for declares in [false, true] {
+                    assert_eq!(saved(character, declares, global), plain);
+                }
+            }
+        }
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// Condition N04: one qualification covers the whole range because a fall
+    /// is monotone, clamped to the floor and depends on nothing else.
+    #[test]
+    fn falls_land_exactly_and_change_steadily_over_the_whole_character_range() {
+        use crate::{geometry::ValidOriginBounds, movement::MovementMode};
+        use std::time::{Duration, Instant};
+        let fall = |gravity: u32, height: i32, wake: Duration| {
+            let settings =
+                crate::direct::MovementSettings::new(MovementMode::Ground, Some(gravity), None)
+                    .unwrap();
+            let mut ground = settings.ground().unwrap();
+            let mut now = Instant::now();
+            let begun = now;
+            let mut at = Point::new(7, 0);
+            ground.request_evaluation();
+            ground.evaluate(at, ValidOriginBounds::new(0, 100, 0, height), now);
+            let mut largest = 0;
+            while ground.falling() {
+                now += wake.max(settings.period());
+                if let Some(to) = ground.step(at, now) {
+                    assert!(to.x == 7 && to.y > at.y && to.y <= height);
+                    largest = largest.max(to.y - at.y);
+                    at = to;
+                    ground.step_confirmed(at, now);
+                }
+                assert!(now - begun < Duration::from_secs(60));
+            }
+            assert_eq!(at.y, height);
+            (now - begun, largest)
+        };
+        for height in [1, 644, 1780] {
+            for wake in [16_666_667, 66_666_667, 250_000_000] {
+                let wake = Duration::from_nanos(wake);
+                let falls: Vec<_> = GROUND_GRAVITY
+                    .step_by(100)
+                    .map(|g| fall(g, height, wake))
+                    .collect();
+                assert_eq!(falls.len(), 91);
+                for pair in falls.windows(2) {
+                    // A higher value never takes longer.
+                    assert!(pair[1].0 <= pair[0].0);
+                }
+            }
+        }
+        // The figures of the approved design, at the ends of the range.
+        let period = Duration::from_nanos(16_666_667);
+        for (gravity, height, ms, step) in [
+            (600, 644, 1470, 15),
+            (600, 1780, 2440, 24),
+            (9600, 644, 370, 59),
+            (9600, 1780, 610, 97),
+        ] {
+            let (time, largest) = fall(gravity, height, period);
+            assert!(time.as_millis().abs_diff(ms) <= 25, "{gravity} {time:?}");
+            assert!((largest - step).abs() <= 3, "{gravity} {largest}");
+        }
     }
 }

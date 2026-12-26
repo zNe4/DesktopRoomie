@@ -14,7 +14,7 @@ required-features = ["managed-supervisor-fixture"]
 x11rb = { version = "0.14.0", features = ["render", "shape", "randr", "screensaver", "dpms"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1", features = ["time"] }
+rustix = { version = "1", features = ["fs", "time"] }
 
 [features]
 managed-supervisor-fixture = [
