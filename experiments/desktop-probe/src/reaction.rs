@@ -6,6 +6,7 @@
 //! the presenter.
 use std::time::Duration;
 
+use crate::draw;
 use crate::intentional::{
     Capabilities, PerformanceTransitions, ReactionContext, ReactionHandle, ReactionOrigin,
     ReactionPosture, ReactionResolution, ReactionRuleId, ReactionTrigger, ResolvedReaction,
@@ -235,17 +236,8 @@ impl ReactionTable {
             return ReactionResolution::Busy;
         }
         // At most 64 rules of weight 1 to 1000.
-        let weight = |index: usize| u64::from(self.rules[index].weight);
-        let mut pick = seed % eligible.iter().map(|&index| weight(index)).sum::<u64>();
-        let index = (eligible.into_iter())
-            .find(|&index| match pick.checked_sub(weight(index)) {
-                Some(rest) => {
-                    pick = rest;
-                    false
-                }
-                None => true,
-            })
-            .expect("the pick is below the total weight");
+        let weights = eligible.iter().map(|&index| self.rules[index].weight);
+        let index = eligible[draw::weighted(weights, seed).expect("weights are positive")];
         let rule = &self.rules[index];
         let rule_id = ReactionRuleId(index as u32);
         match rule.effect {

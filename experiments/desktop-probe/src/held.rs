@@ -5,6 +5,43 @@ use crate::flight::{Flight, Gesture};
 use geometry::{GrabOffset, Rect, ValidOriginBounds as Bounds};
 pub(crate) use response::Motion;
 pub use response::{Response, Spring};
+/// Opaque presenter-issued handle to one Held performance. The host compares
+/// and logs handles, and never reads anything from them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeldHandle(pub u32);
+/// One way she can be carried by the hand.
+#[derive(Clone, Copy, Debug)]
+pub struct HeldPerformance {
+    pub handle: HeldHandle,
+    /// Share of the draw at each pickup, 1 to 1000.
+    pub weight: u32,
+    /// Where the hand is: canvas pixels from the top left, first facing left,
+    /// then right, inside the canvas.
+    pub pins: [[i32; 2]; 2],
+    /// Followers of the hand, sampled in [`Response`] at the same index.
+    pub springs: [Option<Spring>; 8],
+}
+/// One performance without springs, for tests that need no choice.
+#[cfg(test)]
+pub(crate) const ONE: HeldHandle = HeldHandle(20);
+#[cfg(test)]
+pub(crate) fn one(pins: [[i32; 2]; 2]) -> Vec<HeldPerformance> {
+    vec![HeldPerformance {
+        handle: ONE,
+        weight: 1,
+        pins,
+        springs: [None; 8],
+    }]
+}
+/// The hand in one frame, and the performance whose pin it holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeldPin {
+    pub held: HeldHandle,
+    /// Millionths. At 1 000 000 the hand is on the declared pin. Below that,
+    /// the whole drawing is shifted by that share of the distance from the hand
+    /// to the pin.
+    pub strength: u32,
+}
 use runtime_movement::MovementOwner;
 pub(crate) const RETURN: Duration = Duration::from_millis(200);
 /// Smoothstep progress of the return after `h`.
@@ -81,7 +118,7 @@ pub(crate) fn stage(
     active: Duration,
 ) -> Result<direct::Selection, HostError> {
     let mut sel = intent.sample(time, dt)?;
-    if !dt.is_zero() && sel.pin_weight.is_some() {
+    if !dt.is_zero() && sel.pin.is_some() {
         let (springs, strength) = intent.response_input(time);
         sel.response = intent.motion.stage(
             time,
@@ -194,7 +231,7 @@ impl ProbeRuntime {
             let Some(intent) = &mut self.intent else {
                 return Ok(false);
             };
-            let Some([x, y]) = intent.acquire()? else {
+            let Some((held, [x, y])) = intent.acquire()? else {
                 return Ok(false);
             };
             self.reset_pet_stroke();
@@ -214,9 +251,10 @@ impl ProbeRuntime {
                 pointer: p,
             });
             eprintln!(
-                "[Held] generation={} pin={k} full_fit_only={}",
+                "[Held] generation={} pin={k} full_fit_only={} held={}",
                 self.carry.generation,
-                limit.is_none()
+                limit.is_none(),
+                held.0
             );
         }
         if let Some(d) = &mut self.carry.drag {
@@ -382,9 +420,10 @@ impl Replay {
         let [x, y, w, h] = area;
         let bounds = checked_probe_bounds(Rect::new(x, y, w.try_into()?, h.try_into()?), size)?;
         let origin = Point::new(origin[0], origin[1]);
-        if !bounds.contains(origin) || caps.held_pins.is_none() {
+        if !bounds.contains(origin) || caps.held.is_empty() {
             return Err("Unqualified Held replay geometry".into());
         }
+        caps.validate_pins(size)?;
         let speed = caps.walk_edges_per_second.map(|_| 1.);
         let mut intent = intentional::Intentional::new(speed, Duration::from_millis(10), caps, 0);
         intent.replay_source(source)?;
@@ -480,7 +519,7 @@ impl Replay {
                 {
                     return Err("grab outside client".into());
                 }
-                let [x, y] = self.intent.acquire()?.ok_or("Held unavailable")?;
+                let (_, [x, y]) = self.intent.acquire()?.ok_or("Held unavailable")?;
                 let k = Point::new(x, y);
                 let limit = if self.isolated {
                     envelope(self.bounds, self.size, k, &[]).unwrap_or(self.bounds)
@@ -521,6 +560,7 @@ impl Replay {
                 self.press = None;
                 self.gesture = None;
                 self.flight = None;
+                self.intent.hold_next = None;
                 self.intent.reset_standing("cancel")?;
                 self.drag = None;
                 self.ease = None;
@@ -528,6 +568,14 @@ impl Replay {
             }
             _ => return Err("Invalid Held event".into()),
         }
+        Ok(())
+    }
+    /// Fix how the next grab carries her, instead of drawing it.
+    pub fn hold_next(&mut self, held: HeldHandle) -> Result<(), HostError> {
+        if !self.intent.can_hold(held) {
+            return Err("Unknown Held performance".into());
+        }
+        self.intent.hold_next = Some(held);
         Ok(())
     }
     pub fn set_period(&mut self, p: Duration) {
@@ -553,6 +601,9 @@ impl Replay {
         Ok((selection, [self.origin.x, self.origin.y]))
     }
 }
+#[cfg(test)]
+#[path = "probe_tests/held_performance_tests.rs"]
+mod performance_tests;
 #[cfg(test)]
 mod tests {
     fn authored_release(
@@ -596,15 +647,14 @@ mod tests {
         pet_ms: u64,
         period_ms: u64,
     ) -> Replay {
-        let mut springs = [None; 8];
-        springs[0] = Some(Spring {
+        let mut held = one([[206, 137], [173, 137]]);
+        held[0].springs[0] = Some(Spring {
             hz: 2.0,
             damping: 0.5,
             vertical: false,
         });
         let caps = direct::Capabilities {
-            springs,
-            held_pins: Some([[206, 137], [173, 137]]),
+            held,
             walk_edges_per_second: Some(0.5),
             posture: None,
             pet: Some(Duration::from_millis(pet_ms)),
@@ -731,7 +781,7 @@ mod tests {
                     let frame = replay.frame(ms(60 + offset)).unwrap().0;
                     assert_eq!(frame.pose, direct::Pose::Pet);
                     assert_eq!(frame.transition, None);
-                    assert_eq!(frame.pin_weight, None);
+                    assert_eq!(frame.pin_weight(), None);
                     assert_eq!(frame.response, Response::default());
                     assert!(!replay.intent.exiting());
                 };
@@ -760,7 +810,7 @@ mod tests {
             for _ in 0..release_frames {
                 now += 20;
                 let frame = replay.frame(ms(now)).unwrap().0;
-                assert!(frame.transition.is_some() && frame.pin_weight.is_some());
+                assert!(frame.transition.is_some() && frame.pin_weight().is_some());
             }
             let shown = replay.frame(ms(now)).unwrap().0;
 
@@ -773,14 +823,14 @@ mod tests {
             let restored = replay.frame(ms(now + 20)).unwrap().0;
             assert_eq!(restored.pose, direct::Pose::Idle);
             assert_eq!(restored.transition, None);
-            assert_eq!(restored.pin_weight, None);
+            assert_eq!(restored.pin_weight(), None);
             assert_eq!(restored.response, Response::default());
 
             let target = Point::new(replay.origin.x - 50, replay.origin.y);
             admit_held_test_action(&mut replay, Command::Walk(target), ActionOrigin::Developer);
             let walk = replay.frame(ms(now + 40)).unwrap().0;
             assert_eq!(walk.transition.unwrap().base.pose, direct::Pose::Idle);
-            assert_eq!(walk.pin_weight, None);
+            assert_eq!(walk.pin_weight(), None);
         }
     }
 
@@ -800,11 +850,14 @@ mod tests {
             assert_eq!(idle.pose, direct::Pose::Idle);
             if entry_ms == Some(0) {
                 assert_eq!(idle.transition, None);
-                assert_eq!(idle.pin_weight, None);
+                assert_eq!(idle.pin_weight(), None);
                 assert_eq!(idle.response, Response::default());
             } else {
-                assert_eq!(idle.transition.unwrap().base.pose, direct::Pose::Held);
-                assert!(idle.pin_weight.is_some());
+                assert_eq!(
+                    idle.transition.unwrap().base.pose,
+                    direct::Pose::Held(crate::held::ONE)
+                );
+                assert!(idle.pin_weight().is_some());
                 assert!(idle.response.envelope > 0);
             }
         }
@@ -865,7 +918,7 @@ mod tests {
     }
 
     fn assert_in_release(frame: direct::Selection) {
-        assert!(frame.transition.is_some() && frame.pin_weight.is_some());
+        assert!(frame.transition.is_some() && frame.pin_weight().is_some());
         assert_ne!(frame.response.samples[0], [0, 0]);
         assert!(frame.response.envelope > 0);
     }
@@ -915,7 +968,7 @@ mod tests {
                     if releasing {
                         assert_eq!((blend.base.pose, blend.stage_count), (Pose::Idle, 1));
                     }
-                    assert_eq!(next.pin_weight, None);
+                    assert_eq!(next.pin_weight(), None);
                     assert_eq!(next.response, Response::default());
                 }
             }
@@ -940,14 +993,14 @@ mod tests {
             let idle = turned.frame(ms(120)).unwrap().0;
             assert_eq!(idle.facing, other);
             assert_eq!(idle.transition.unwrap().base.pose, Pose::Walk);
-            assert_eq!(idle.pin_weight, None);
+            assert_eq!(idle.pin_weight(), None);
 
             let mut same = released();
             walk(&mut same, Heading::Same);
             let replaced = same.frame(ms(100)).unwrap().0;
             assert_in_release(replaced);
             let blend = replaced.transition.unwrap();
-            assert_eq!(blend.base.pose, Pose::Held);
+            assert_eq!(blend.base.pose, Pose::Held(crate::held::ONE));
             assert_eq!(blend.stages[1].unwrap().duration, ms(250));
             assert!(same.intent.exiting());
         }
@@ -990,7 +1043,7 @@ mod tests {
                 assert_eq!(first.id, shown.id + 4);
                 let second = replay.frame(ms(440)).unwrap().0;
                 assert_eq!(second.phase, ms(20));
-                assert_eq!((second.transition, second.pin_weight), (None, None));
+                assert_eq!((second.transition, second.pin_weight()), (None, None));
 
                 walk(&mut replay, Heading::Same);
                 let next = replay.frame(ms(460)).unwrap().0;
@@ -1001,7 +1054,7 @@ mod tests {
                     }),
                     (global != 0 && next_ms != 0).then_some(ms(next_ms))
                 );
-                assert_eq!(next.pin_weight, None);
+                assert_eq!(next.pin_weight(), None);
                 assert_eq!(next.response, Response::default());
             }
         }
@@ -1044,8 +1097,11 @@ mod tests {
         refuse_turns(&mut replay);
 
         let pet = replay.frame(ms(60)).unwrap().0;
-        assert_eq!((pet.pose, pet.pin_weight), (Pose::Pet, Some(1_000_000)));
-        assert_eq!(pet.transition.unwrap().base.pose, Pose::Held);
+        assert_eq!((pet.pose, pet.pin_weight()), (Pose::Pet, Some(1_000_000)));
+        assert_eq!(
+            pet.transition.unwrap().base.pose,
+            Pose::Held(crate::held::ONE)
+        );
         // The finished Pet hands over to a second Idle, still inside the release
         // but with no Held left in its blend.
         replay.frame(ms(140)).unwrap();
@@ -1084,7 +1140,7 @@ mod tests {
             usize::from(full.stage_count),
             transition::MAX_TRANSITION_STAGES
         );
-        assert_eq!(full.base.pose, Pose::Held);
+        assert_eq!(full.base.pose, Pose::Held(crate::held::ONE));
         unseen_turn(&mut replay);
         assert_clean_cut(replay.frame(ms(220)).unwrap().0, Pose::Idle, Facing::Left);
     }
@@ -1109,25 +1165,28 @@ mod tests {
             walk(replay, Heading::Same);
             let next = replay.frame(ms(t)).unwrap().0;
             assert_eq!(next.transition.unwrap().base.pose, Pose::Idle);
-            assert_eq!(next.pin_weight, None);
+            assert_eq!(next.pin_weight(), None);
         };
 
         // A regrab takes the cut. Its own release is the usual 250 ms blend.
         let mut regrab = turned();
         let at = grab(&mut regrab);
         let held = regrab.frame(ms(100)).unwrap().0;
-        assert_eq!((held.pose, held.transition), (Pose::Held, None));
-        assert_eq!(held.pin_weight, Some(1_000_000));
+        assert_eq!(
+            (held.pose, held.transition),
+            (Pose::Held(crate::held::ONE), None)
+        );
+        assert_eq!(held.pin_weight(), Some(1_000_000));
         assert_eq!(held.response.samples, [[0; 2]; 8]);
         regrab.input(ms(101), "release", at).unwrap();
         let first = regrab.frame(ms(120)).unwrap().0;
         let blend = first.transition.unwrap();
-        assert_eq!(blend.base.pose, Pose::Held);
+        assert_eq!(blend.base.pose, Pose::Held(crate::held::ONE));
         assert_eq!(blend.stages[0].unwrap().duration, ms(250));
-        assert_eq!(first.pin_weight, Some(1_000_000));
+        assert_eq!(first.pin_weight(), Some(1_000_000));
         assert!(regrab.frame(ms(360)).unwrap().0.transition.is_some());
         let done = regrab.frame(ms(370)).unwrap().0;
-        assert_eq!((done.transition, done.pin_weight), (None, None));
+        assert_eq!((done.transition, done.pin_weight()), (None, None));
 
         // Released before Held was ever shown.
         let mut early = turned();
@@ -1154,7 +1213,7 @@ mod tests {
             slow.frame(ms(373)).unwrap();
             assert!(slow.intent.exiting());
             let next = slow.intent.sample(ms(706), ms(333)).unwrap();
-            assert!(next.pin_weight.is_none());
+            assert!(next.pin_weight().is_none());
             assert!(slow.intent.exiting());
             pet_during_release(&mut slow);
             let replacement = slow.frame(ms(706)).unwrap().0;
@@ -1173,7 +1232,7 @@ mod tests {
             let second_idle = short.frame(ms(180)).unwrap().0;
             assert_eq!(second_idle.pose, direct::Pose::Idle);
             assert_eq!(second_idle.transition, None);
-            assert_eq!(second_idle.pin_weight, None);
+            assert_eq!(second_idle.pin_weight(), None);
             assert_eq!(second_idle.response, Response::default());
 
             let mut interrupted = authored_release(global, (Some(500), Some(500)), none, 1000, 20);
@@ -1184,7 +1243,7 @@ mod tests {
                 .unwrap();
             let frame = interrupted.frame(ms(80)).unwrap().0;
             assert_eq!(frame.transition, None);
-            assert_eq!(frame.pin_weight, None);
+            assert_eq!(frame.pin_weight(), None);
             assert_eq!(frame.response, Response::default());
 
             let mut late = authored_release(global, (Some(80), None), (Some(80), None), 80, 20);
@@ -1198,7 +1257,7 @@ mod tests {
             late.frame(ms(385)).unwrap();
             let idle = late.frame(ms(405)).unwrap().0;
             assert_eq!(idle.pose, direct::Pose::Idle);
-            assert_eq!(idle.pin_weight, None);
+            assert_eq!(idle.pin_weight(), None);
             assert_eq!(
                 idle.transition
                     .map(|blend| blend.stages[0].unwrap().duration),
@@ -1316,8 +1375,7 @@ mod tests {
         use crate::geometry::ValidOriginBounds;
         let dt = Duration::from_millis(7);
         let caps = direct::Capabilities {
-            held_pins: Some([[60, 50], [99, 50]]),
-            springs: [None; 8],
+            held: crate::held::one([[60, 50], [99, 50]]),
             walk_edges_per_second: Some(0.5),
             posture: None,
             pet: None,
@@ -1352,7 +1410,7 @@ mod tests {
         let size = Size::new(380, 380);
         let drag = r.carry.drag;
         let first = stage(r.intent.as_mut().unwrap(), drag, size, dt, dt, dt, dt).unwrap();
-        assert_eq!(first.pin_weight, Some(1_000_000));
+        assert_eq!(first.pin_weight(), Some(1_000_000));
         // Present::Retry: no return is committed, but the scheduled opportunity
         // still retargets. Placement keeps the ordinary press offset.
         for _ in 0..3 {

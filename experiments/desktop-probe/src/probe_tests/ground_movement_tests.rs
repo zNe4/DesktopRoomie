@@ -884,8 +884,7 @@ fn enable_intent(runtime: &mut ProbeRuntime) {
         Some(100.0),
         PERIOD,
         direct::Capabilities {
-            springs: [None; 8],
-            held_pins: None,
+            held: Vec::new(),
             walk_edges_per_second: Some(0.5),
             posture: None,
             pet: None,
@@ -1240,8 +1239,7 @@ fn semantic_redundant_layout_retention_requires_a_walk_and_settled_obligations()
             Some(100.0),
             PERIOD,
             direct::Capabilities {
-                springs: [None; 8],
-                held_pins: None,
+                held: Vec::new(),
                 walk_edges_per_second: Some(0.5),
                 posture: None,
                 pet: Some(PERIOD),
@@ -1386,8 +1384,7 @@ fn daily_pause_retires_late_step_preserves_drag_allows_pet_and_resumes_fresh() {
         Some(100.),
         PERIOD,
         direct::Capabilities {
-            springs: [None; 8],
-            held_pins: None,
+            held: Vec::new(),
             walk_edges_per_second: Some(0.5),
             posture: None,
             pet: Some(PERIOD),
@@ -1534,7 +1531,13 @@ fn physical_fall_cuts_authored_transitions_except_an_active_held_release() {
     use crate::intentional::{ActionOrigin, Command, Intentional};
     let now = Instant::now();
     // An unseen turn ends the release, so the fall then cuts as usual.
-    for (releasing, turned) in [(false, false), (true, false), (true, true)] {
+    let [a, b] = crate::conformance_tests::two_carries();
+    for (releasing, turned, held) in [
+        (false, false, a),
+        (true, false, a),
+        (true, false, b),
+        (true, true, b),
+    ] {
         let (mut runtime, mut window) = setup(now);
         let live = window.confirmed_origin();
         let settings = PerformanceTransitions {
@@ -1543,8 +1546,7 @@ fn physical_fall_cuts_authored_transitions_except_an_active_held_release() {
         };
         let duration = Duration::from_millis(500);
         let caps = direct::Capabilities {
-            springs: [None; 8],
-            held_pins: Some([[206, 137], [173, 137]]),
+            held: vec![a, b],
             walk_edges_per_second: Some(0.5),
             posture: None,
             pet: Some(duration),
@@ -1565,7 +1567,7 @@ fn physical_fall_cuts_authored_transitions_except_an_active_held_release() {
             physical: crate::direct::Physical::NONE,
         };
         runtime.intent =
-            Some(Intentional::new(Some(100.), PERIOD, caps, 0).with_transitions(duration));
+            Some(Intentional::new(Some(100.), PERIOD, caps.clone(), 0).with_transitions(duration));
         let host = runtime.semantic_admission(&window, BOUNDS, false);
         let commit = |intent: &mut Intentional, t| {
             let sample = intent.sample(t, PERIOD).unwrap();
@@ -1575,11 +1577,12 @@ fn physical_fall_cuts_authored_transitions_except_an_active_held_release() {
         let intent = runtime.intent.as_mut().unwrap();
         commit(intent, PERIOD);
         if releasing {
+            intent.hold_next = Some(held.handle);
             intent.acquire().unwrap();
             assert_eq!(commit(intent, PERIOD * 2).transition, None);
             intent.release_grip().unwrap();
             let first = commit(intent, PERIOD * 3);
-            assert_eq!(first.pin_weight, Some(1_000_000));
+            assert_eq!(first.pin_weight(), Some(1_000_000));
             if turned {
                 let host = intentional::Admission {
                     ground: false,
@@ -1619,6 +1622,8 @@ fn physical_fall_cuts_authored_transitions_except_an_active_held_release() {
         assert_eq!(frame.pose, direct::Pose::Idle);
         assert_eq!(frame.facing, direct::Facing::Left);
         assert_eq!(frame.transition.is_some(), releasing && !turned);
-        assert_eq!(frame.pin_weight.is_some(), releasing && !turned);
+        assert_eq!(frame.pin_weight().is_some(), releasing && !turned);
+        let shown = crate::conformance_tests::check_held(&caps, &frame);
+        assert_eq!(shown, (releasing && !turned).then_some(held.handle));
     }
 }

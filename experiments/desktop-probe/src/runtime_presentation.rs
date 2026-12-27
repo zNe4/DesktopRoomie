@@ -105,18 +105,7 @@ impl ProbeRuntime {
                     self.pet_stroke = None;
                 }
                 let size = target.extent.size();
-                if let Some(pins) = capabilities.held_pins {
-                    if !capabilities.transitions
-                        || pins.iter().any(|&[x, y]| {
-                            x <= 0
-                                || y <= 0
-                                || x as u32 >= size.width - 1
-                                || y as u32 >= size.height - 1
-                        })
-                    {
-                        return Err("Invalid presenter grip pins".into());
-                    }
-                }
+                capabilities.validate_pins(size)?;
                 let speed = capabilities.speed(
                     target.extent.size().width,
                     self.intent_options.speed_multiplier,

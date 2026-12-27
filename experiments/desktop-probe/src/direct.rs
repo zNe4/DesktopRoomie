@@ -106,6 +106,7 @@ pub trait Presenter {
     }
 }
 
+pub use crate::held::{HeldHandle, HeldPerformance, HeldPin};
 pub use crate::intentional::{
     Airborne, Capabilities, Facing, Landing, PerformanceTransitions, Physical, Pose,
     PoseTransitions, PostureDurations, ReactionContext, ReactionHandle, ReactionOrigin,

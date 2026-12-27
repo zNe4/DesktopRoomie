@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use crate::developer_input::diagnostic;
-use crate::geometry::{Point, ValidOriginBounds};
+use crate::draw;
+use crate::geometry::{Point, Size, ValidOriginBounds};
+use crate::held::{HeldHandle, HeldPerformance, HeldPin, Spring};
 use crate::overlay::{
     ChannelMask, OverlaySamples, Overlays, PoseChannels, ResolvedOverlays, MAX_OVERLAY_CHANNELS,
 };
@@ -36,7 +38,9 @@ pub enum View {
 pub enum Pose {
     #[default]
     Idle,
-    Held,
+    /// Carried by the hand, in the performance that this pickup chose. The same
+    /// frame always has [`Selection::pin`] of that performance at full strength.
+    Held(HeldHandle),
     Walk,
     SitDown,
     Sitting,
@@ -174,7 +178,7 @@ impl PoseTransitions {
             Pose::Sitting => self.sitting,
             Pose::StandUp => self.stand_up,
             Pose::Pet => self.pet,
-            Pose::Held | Pose::Airborne | Pose::Land | Pose::Reaction(_) => {
+            Pose::Held(_) | Pose::Airborne | Pose::Land | Pose::Reaction(_) => {
                 PerformanceTransitions::default()
             }
         }
@@ -279,12 +283,12 @@ pub(crate) fn no_reactions(
 /// reason to draw something different.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Selection {
-    /// Secondary motion while `pin_weight` is present.
+    /// Secondary motion of the performance that `pin` names. Zero without one.
     pub response: crate::held::Response,
-    /// Millionths, present only during Held and its release. At 1 000 000 the
-    /// hand is on the declared pin. Below that, the whole drawing is shifted
-    /// by that share of the distance from the hand to the pin.
-    pub pin_weight: Option<u32>,
+    /// Present only during Held and its release. A superseded release can keep
+    /// the pin after Held has left the pose and its blend, or lose it before.
+    /// All that a frame says about being held names one performance.
+    pub pin: Option<HeldPin>,
     /// Names the selection. It carries nothing to draw.
     pub id: u64,
     pub pose: Pose,
@@ -298,18 +302,22 @@ pub struct Selection {
     pub overlays: OverlaySamples,
 }
 
+#[cfg(test)]
+impl Selection {
+    pub(crate) fn pin_weight(&self) -> Option<u32> {
+        self.pin.map(|pin| pin.strength)
+    }
+}
+
 /// What the presenter promises to draw. Only a front `Idle` is required: an
 /// absent ability is never selected. Declaring one promises every selection
 /// described on [`Selection`] and [`Pose`] for it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Capabilities {
-    /// Followers of the carried hand, sampled in [`crate::held::Response`] at
-    /// the same index. They need `held_pins`.
-    pub springs: [Option<crate::held::Spring>; 8],
-    /// Where the hand is during Held: canvas pixels from the top left, first
-    /// facing left, then right, inside the canvas. Needs `transitions`.
-    /// Absent: this character is not carried by the hand.
-    pub held_pins: Option<[[i32; 2]; 2]>,
+    /// The ways she can be carried by the hand, each with its own handle. The
+    /// host draws one at every pickup. They need `transitions`.
+    /// Empty: this character is not carried by the hand.
+    pub held: Vec<HeldPerformance>,
     /// Canvas widths per second, matching the authored steps. Declaring it
     /// promises [`View::Back`] as well as `Front`, by whatever means: a
     /// separate drawing, a turned model or a camera.
@@ -355,8 +363,7 @@ pub struct PostureDurations {
 impl Capabilities {
     /// A character who only stands there: every optional ability is absent.
     pub const IDLE: Self = Self {
-        springs: [None; 8],
-        held_pins: None,
+        held: Vec::new(),
         walk_edges_per_second: None,
         posture: None,
         pet: None,
@@ -373,14 +380,21 @@ impl Capabilities {
         physical: Physical::NONE,
     };
 
-    pub(crate) fn validate(self) -> Result<(), HostError> {
-        for s in self.springs.iter().flatten() {
-            if self.held_pins.is_none()
-                || !(0.5..=6.).contains(&s.hz)
-                || !(0.25..=1.).contains(&s.damping)
-            {
+    pub(crate) fn validate(&self) -> Result<(), HostError> {
+        let spring = |s: &Spring| (0.5..=6.).contains(&s.hz) && (0.25..=1.).contains(&s.damping);
+        for (index, held) in self.held.iter().enumerate() {
+            if self.held[..index].iter().any(|h| h.handle == held.handle) {
+                return Err(format!("Repeated {:?}", held.handle).into());
+            }
+            if !(1..=MAX_HELD_WEIGHT).contains(&held.weight) {
+                return Err(format!("Invalid weight {} of {:?}", held.weight, held.handle).into());
+            }
+            if !held.springs.iter().flatten().all(spring) {
                 return Err("Invalid spring capabilities".into());
             }
+        }
+        if !self.held.is_empty() && !self.transitions {
+            return Err("Held requires transitions".into());
         }
         const MAX_FINITE_POSE: Duration = Duration::from_secs(60);
         let valid = |duration: Duration| !duration.is_zero() && duration <= MAX_FINITE_POSE;
@@ -424,7 +438,7 @@ impl Capabilities {
             return Err("Invalid direct performance transition duration".into());
         }
         let Physical { airborne, land } = self.physical;
-        if airborne.is_some() && self.held_pins.is_none() || land.is_some() && airborne.is_none() {
+        if airborne.is_some() && self.held.is_empty() || land.is_some() && airborne.is_none() {
             return Err("Airborne requires Held and Land requires Airborne".into());
         }
         if !airborne.is_none_or(|a| a.transitions.valid() && a.throw.valid())
@@ -436,6 +450,20 @@ impl Capabilities {
             })
         {
             return Err("Invalid physical performance".into());
+        }
+        Ok(())
+    }
+
+    /// The grips of every Held performance lie inside a canvas of this size.
+    pub(crate) fn validate_pins(&self, size: Size) -> Result<(), HostError> {
+        let inside = |[x, y]: [i32; 2]| {
+            x > 0
+                && y > 0
+                && i64::from(x) < i64::from(size.width) - 1
+                && i64::from(y) < i64::from(size.height) - 1
+        };
+        if !self.held.iter().flat_map(|held| held.pins).all(inside) {
+            return Err("Invalid presenter grip pins".into());
         }
         Ok(())
     }
@@ -464,7 +492,7 @@ impl Capabilities {
     }
 
     pub(crate) fn speed(
-        self,
+        &self,
         edge: u32,
         multiplier: f64,
         period: Duration,
@@ -731,8 +759,15 @@ struct Active {
 }
 
 const GRIP_TIME: Duration = Duration::from_millis(250);
+/// The range that reaction weights have too.
+const MAX_HELD_WEIGHT: u32 = crate::reaction::MAX_REACTION_WEIGHT;
+/// Separates the Held stream from the reaction stream of the same seed.
+const HELD_DOMAIN: u64 = u64::from_be_bytes(*b"HeldDraw");
 #[derive(Clone, Copy)]
 struct GripBlend {
+    /// What this pickup chose, until its release has faded. Nothing else keeps
+    /// it, so the pin and the springs cannot come from another performance.
+    held: HeldPerformance,
     enter: bool,
     start: Option<Duration>,
 }
@@ -789,6 +824,10 @@ pub(crate) struct Intentional {
     deferred: Option<(u64, Command)>,
     /// Owner-supplied SplitMix64 state, advanced only after admissibility.
     reaction_seed: u64,
+    /// A second state, advanced only by a pickup that has a choice.
+    held_seed: u64,
+    /// Replay only: what the next pickup uses instead of a draw.
+    pub(crate) hold_next: Option<HeldHandle>,
     /// Per-rule cooldown expiry, committed only with an admitted reaction.
     cooldowns: BTreeMap<ReactionRuleId, Instant>,
 }
@@ -813,7 +852,6 @@ impl Intentional {
             motion: Default::default(),
             grip: None,
             speed,
-            capabilities,
             posture: Posture::Standing,
             seated_by_routine: false,
             routine_terminal: None,
@@ -825,6 +863,7 @@ impl Intentional {
             planned_finite: None,
             planned_exit_ms: capabilities.pose_transitions.idle.exit_ms,
             planned_channels: capabilities.pose_channels.idle,
+            capabilities,
             overlays: Overlays::default(),
             submitted: Selection::default(),
             committed: None,
@@ -837,6 +876,8 @@ impl Intentional {
             launch_facing: None,
             deferred: None,
             reaction_seed,
+            held_seed: draw::mix(reaction_seed ^ HELD_DOMAIN),
+            hold_next: None,
             cooldowns: BTreeMap::new(),
         }
     }
@@ -850,12 +891,31 @@ impl Intentional {
     }
 
     fn next_reaction_seed(&mut self) -> u64 {
-        // SplitMix64, with a seed supplied once by the owner.
-        self.reaction_seed = self.reaction_seed.wrapping_add(0x9e3779b97f4a7c15);
-        let mut bits = self.reaction_seed;
-        bits = (bits ^ (bits >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-        bits = (bits ^ (bits >> 27)).wrapping_mul(0x94d049bb133111eb);
-        bits ^ (bits >> 31)
+        draw::next(&mut self.reaction_seed)
+    }
+
+    /// How this pickup carries her. The only place that chooses it: everything
+    /// later reads the grip. A single performance needs no draw.
+    fn choose_held(&mut self) -> Option<HeldPerformance> {
+        let held = &self.capabilities.held;
+        if let Some(fixed) = self.hold_next.take() {
+            return held.iter().find(|h| h.handle == fixed).copied();
+        }
+        if held.len() < 2 {
+            return held.first().copied();
+        }
+        let seed = draw::next(&mut self.held_seed);
+        draw::weighted(held.iter().map(|h| h.weight), seed).map(|index| held[index])
+    }
+
+    /// The reaction and the Held state.
+    #[cfg(test)]
+    pub(crate) fn seeds(&self) -> [u64; 2] {
+        [self.reaction_seed, self.held_seed]
+    }
+
+    pub(crate) fn can_hold(&self, held: HeldHandle) -> bool {
+        self.capabilities.held.iter().any(|h| h.handle == held)
     }
 
     fn select(
@@ -871,7 +931,8 @@ impl Intentional {
         // Any other facing chosen from here on replaces the one of the launch.
         self.launch_facing = self.launch_facing.filter(|&launched| launched == facing);
         let same_orientation = (self.submitted.view, self.submitted.facing) == (view, facing);
-        if !same_orientation && pose != Pose::Held {
+        let held = matches!(pose, Pose::Held(_));
+        if !same_orientation && !held {
             // A turn is a mandatory cut. During a release a superseding
             // selection still has the pre-cut Held source.
             self.pending_hard_cut |= self.exiting();
@@ -882,7 +943,7 @@ impl Intentional {
             || !self.capabilities.transitions
             || !same_orientation
             || self.pending_hard_cut
-            || pose == Pose::Held
+            || held
             // She would slide while still drawn seated.
             || pose == Pose::Walk && self.shows_seated
         {
@@ -907,7 +968,7 @@ impl Intentional {
         };
         self.planned = Selection {
             response: Default::default(),
-            pin_weight: None,
+            pin: None,
             id: self
                 .planned
                 .id
@@ -962,7 +1023,7 @@ impl Intentional {
             Pose::Sitting => poses.sitting,
             Pose::StandUp => poses.stand_up,
             Pose::Pet => poses.pet,
-            Pose::Held | Pose::Airborne | Pose::Land | Pose::Reaction(_) => ChannelMask::NONE,
+            Pose::Held(_) | Pose::Airborne | Pose::Land | Pose::Reaction(_) => ChannelMask::NONE,
         }
     }
 
@@ -1047,7 +1108,7 @@ impl Intentional {
     /// advances the reaction seed.
     pub(crate) fn menu_items(&self) -> [Option<crate::interaction::MenuItem>; 2] {
         use crate::interaction::MenuItem;
-        let caps = self.capabilities;
+        let caps = &self.capabilities;
         let pet = match self.posture {
             Posture::Standing if caps.reactions => caps.standing_pet,
             Posture::Standing => caps.pet.is_some(),
@@ -1073,6 +1134,7 @@ impl Intentional {
             && self.active.is_none()
             && self.planned.pose == self.posture.pose();
         if !host.ready
+            || self.grip.is_some_and(|g| g.enter)
             || (self.restoring && !popup_can_restore)
             || (host.paused && matches!(command, Command::Walk(_)))
             || (origin == ActionOrigin::Routine && !self.routine_ready())
@@ -1451,7 +1513,7 @@ impl Intentional {
 
     /// Structural routine cue availability for standing and routine-seated posture.
     pub(crate) fn routine_cues(&self) -> (bool, bool) {
-        let caps = self.capabilities;
+        let caps = &self.capabilities;
         (
             caps.reactions && caps.idle_cue_standing,
             caps.reactions && caps.idle_cue_sitting,
@@ -1539,16 +1601,19 @@ impl Intentional {
     pub(crate) fn exiting(&self) -> bool {
         self.grip.is_some_and(|g| !g.enter)
     }
-    pub(crate) fn response_input(&self, t: Duration) -> ([Option<crate::held::Spring>; 8], u32) {
-        let strength = self.grip.map_or(0., |g| g.strength(t));
-        (self.capabilities.springs, (strength * 1e6).round() as u32)
+    pub(crate) fn response_input(&self, t: Duration) -> ([Option<Spring>; 8], u32) {
+        self.grip.map_or(([None; 8], 0), |g| {
+            (g.held.springs, (g.strength(t) * 1e6).round() as u32)
+        })
     }
     // Never inherit the pin of a previous gesture, even on a rapid regrab.
     pub(crate) fn attached(&self) -> bool {
         self.grip.is_some_and(|g| g.enter && g.start.is_some())
     }
-    pub(crate) fn acquire(&mut self) -> Result<Option<[i32; 2]>, HostError> {
-        let Some(pins) = self.capabilities.held_pins else {
+    /// Choose how she is carried, and select it. Returns the choice and its pin
+    /// for her facing, or `None` if she is not carried by the hand.
+    pub(crate) fn acquire(&mut self) -> Result<Option<(HeldHandle, [i32; 2])>, HostError> {
+        let Some(held) = self.choose_held() else {
             return Ok(None);
         };
         let facing = self.facing();
@@ -1559,12 +1624,14 @@ impl Intentional {
         // The first positive submission supplies the fresh pointer baseline.
         self.motion = Default::default();
         self.grip = Some(GripBlend {
+            held,
             enter: true,
             start: None,
         });
         self.restoring = false;
-        self.front(Pose::Held, facing)?;
-        Ok(Some(pins[usize::from(facing == Facing::Right)]))
+        self.front(Pose::Held(held.handle), facing)?;
+        let pin = held.pins[usize::from(facing == Facing::Right)];
+        Ok(Some((held.handle, pin)))
     }
     pub(crate) fn release_grip(&mut self) -> Result<(), HostError> {
         self.overlays.clear();
@@ -1573,13 +1640,13 @@ impl Intentional {
         }
         self.release_into(Pose::Idle)
     }
-    /// The fixed release out of Held, whatever `pose` declares.
+    /// The fixed release out of an attached Held, whatever `pose` declares.
     fn release_into(&mut self, pose: Pose) -> Result<(), HostError> {
         self.motion.restart();
-        self.grip = Some(GripBlend {
-            enter: false,
-            start: None,
-        });
+        if let Some(grip) = &mut self.grip {
+            grip.enter = false;
+            grip.start = None;
+        }
         self.restoring = true;
         self.select(
             pose,
@@ -1605,7 +1672,7 @@ impl Intentional {
     pub(crate) fn throwable(&self) -> bool {
         self.can_fly()
             && self.grip.is_some_and(|grip| grip.enter)
-            && self.planned.pose == Pose::Held
+            && matches!(self.planned.pose, Pose::Held(_))
     }
     /// Replace Held with Airborne, facing the measured horizontal displacement
     /// `dx`. Zero keeps her facing. Like an early release, a throw before any
@@ -1733,7 +1800,10 @@ impl Intentional {
         if let Some(g) = self.grip {
             let a = g.strength(pose_time);
             if a > 0. {
-                sample.pin_weight = Some((a * a * 1e6).round() as u32);
+                sample.pin = Some(HeldPin {
+                    held: g.held.handle,
+                    strength: (a * a * 1e6).round() as u32,
+                });
             }
         }
         sample.overlays = self.overlays.sample(pose_time)?;
@@ -1799,7 +1869,7 @@ impl Intentional {
             }
         }
         match selection.pose {
-            Pose::Held | Pose::Airborne => {}
+            Pose::Held(_) | Pose::Airborne => {}
             Pose::Land => {
                 if planned && self.finite_duration(Pose::Land) == Some(selection.phase) {
                     self.front(Pose::Idle, selection.facing)?;
@@ -1944,8 +2014,7 @@ mod tests {
     const PERIOD: Duration = Duration::from_millis(20);
     const FINITE: Duration = Duration::from_millis(100);
     const CAPS: Capabilities = Capabilities {
-        springs: [None; 8],
-        held_pins: None,
+        held: Vec::new(),
         walk_edges_per_second: Some(0.5),
         posture: Some(PostureDurations {
             sit_down: Some(FINITE),
@@ -2435,15 +2504,17 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::VecDeque;
 
-    const REACT: Capabilities = Capabilities {
-        reactions: true,
-        idle_cue_standing: true,
-        idle_cue_sitting: true,
-        seated_pet: true,
-        standing_pet: true,
-        stroke_pet: true,
-        ..CAPS
-    };
+    fn react() -> Capabilities {
+        Capabilities {
+            reactions: true,
+            idle_cue_standing: true,
+            idle_cue_sitting: true,
+            seated_pet: true,
+            standing_pet: true,
+            stroke_pet: true,
+            ..CAPS
+        }
+    }
     const COOLDOWN: Duration = Duration::from_secs(5);
 
     type Call = (ReactionTrigger, ReactionContext, u64, Vec<u32>);
@@ -2534,7 +2605,7 @@ mod tests {
     fn q1_two_phase_resolution_commits_cooldown_only_at_admission_and_never_refunds() {
         let host = host(Point::new(0, 0));
         let t0 = Instant::now();
-        let mut intent = Intentional::new(Some(100.0), PERIOD, REACT, 7);
+        let mut intent = Intentional::new(Some(100.0), PERIOD, react(), 7);
         let script = Script::new([
             reaction(4, Some(3), COOLDOWN),
             ReactionResolution::OnCooldown,
@@ -2673,7 +2744,7 @@ mod tests {
     fn q1_f01_v3_pet_on_cooldown_or_unmatched_never_plays_the_legacy_pet() {
         let host = host(Point::new(0, 0));
         let now = Instant::now();
-        let mut intent = Intentional::new(Some(100.0), PERIOD, REACT, 1);
+        let mut intent = Intentional::new(Some(100.0), PERIOD, react(), 1);
         let script = Script::new([
             ReactionResolution::OnCooldown,
             ReactionResolution::NoMatch,
@@ -2769,7 +2840,7 @@ mod tests {
             // A presenter cannot select a rule the host is cooling down.
             (FINITE, Duration::ZERO, Some(9)),
         ];
-        let mut intent = Intentional::new(Some(100.0), PERIOD, REACT, 3);
+        let mut intent = Intentional::new(Some(100.0), PERIOD, react(), 3);
         intent.cooldowns.insert(ReactionRuleId(9), now + COOLDOWN);
         let before = (intent.planned, intent.cooldowns.clone());
         let failing = Script {
@@ -2838,7 +2909,7 @@ mod tests {
         let host = host(Point::new(0, 0));
         let now = Instant::now();
         let seeds = |busy_first: bool| {
-            let mut intent = Intentional::new(Some(100.0), PERIOD, REACT, 42);
+            let mut intent = Intentional::new(Some(100.0), PERIOD, react(), 42);
             let script = Script::new([
                 ReactionResolution::NoMatch,
                 ReactionResolution::NoMatch,
@@ -2879,7 +2950,7 @@ mod tests {
         assert_eq!(reference, seeds(true));
         assert_eq!(reference.len(), 3);
         assert!(reference[0] != reference[1] && reference[1] != reference[2]);
-        let mut other = Intentional::new(Some(100.0), PERIOD, REACT, 43);
+        let mut other = Intentional::new(Some(100.0), PERIOD, react(), 43);
         assert_ne!(other.next_reaction_seed(), reference[0]);
     }
 
@@ -2887,7 +2958,7 @@ mod tests {
     fn q1_f05_f09_manual_reaction_supersedes_idle_cue_and_a_stale_cue_frame_cannot_complete_it() {
         let host = host(Point::new(0, 0));
         let now = Instant::now();
-        let mut intent = Intentional::new(Some(100.0), PERIOD, REACT, 5);
+        let mut intent = Intentional::new(Some(100.0), PERIOD, react(), 5);
         // Both reactions use the same handle and duration: only identity differs.
         let script = Script::new([
             reaction(1, Some(0), Duration::ZERO),
@@ -2979,7 +3050,7 @@ mod tests {
             }
         };
         let start = |reactions: &[ReactionResolution]| {
-            let mut intent = Intentional::new(Some(100.0), PERIOD, REACT, 9);
+            let mut intent = Intentional::new(Some(100.0), PERIOD, react(), 9);
             let script = Script::new(reactions.iter().copied());
             (intent.capabilities.reactions, script, {
                 intent.planned.facing = Facing::Left;
@@ -3078,7 +3149,7 @@ mod tests {
     fn q1_seated_reaction_returns_to_the_committed_seated_posture() {
         let host = host(Point::new(0, 0));
         let now = Instant::now();
-        let mut intent = Intentional::new(Some(100.0), PERIOD, REACT, 2);
+        let mut intent = Intentional::new(Some(100.0), PERIOD, react(), 2);
         intent
             .admit(Command::Sit, ActionOrigin::Routine, host, &mut refuse)
             .unwrap();
@@ -3119,7 +3190,7 @@ mod tests {
         let caps = |standing_pet, seated_pet| Capabilities {
             standing_pet,
             seated_pet,
-            ..REACT
+            ..react()
         };
         for (standing_pet, seated_pet) in
             [(false, false), (true, false), (false, true), (true, true)]
@@ -3143,7 +3214,10 @@ mod tests {
             Intentional::new(Some(100.0), PERIOD, CAPS, 0).menu_items(),
             [Some(MenuItem::Pet), Some(MenuItem::Sit)]
         );
-        let unbound = Capabilities { pet: None, ..REACT };
+        let unbound = Capabilities {
+            pet: None,
+            ..react()
+        };
         assert_eq!(
             Intentional::new(Some(100.0), PERIOD, unbound, 0).menu_items()[0],
             Some(MenuItem::Pet)
@@ -3151,11 +3225,11 @@ mod tests {
         // Reaction capabilities without resolution are inconsistent.
         assert!(Capabilities {
             reactions: false,
-            ..REACT
+            ..react()
         }
         .validate()
         .is_err());
-        REACT.validate().unwrap();
+        react().validate().unwrap();
     }
 
     #[test]

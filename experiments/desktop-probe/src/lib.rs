@@ -5,6 +5,7 @@ mod body_presentation;
 mod cli;
 mod control;
 pub mod direct;
+mod draw;
 mod flight;
 mod geometry;
 pub mod held;

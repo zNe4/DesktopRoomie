@@ -7,8 +7,7 @@ const CONFIGURED: Duration = Duration::from_millis(150);
 /// Longer than `CONFIGURED`, so only reactions shorten a blend below it.
 const FINITE: Duration = Duration::from_millis(400);
 const CAPS: Capabilities = Capabilities {
-    springs: [None; 8],
-    held_pins: None,
+    held: Vec::new(),
     walk_edges_per_second: Some(0.5),
     posture: Some(PostureDurations {
         sit_down: Some(FINITE),
@@ -27,15 +26,17 @@ const CAPS: Capabilities = Capabilities {
     pose_channels: PoseChannels::NONE,
     physical: crate::direct::Physical::NONE,
 };
-const REACT: Capabilities = Capabilities {
-    reactions: true,
-    idle_cue_standing: true,
-    idle_cue_sitting: true,
-    seated_pet: true,
-    standing_pet: true,
-    stroke_pet: true,
-    ..CAPS
-};
+fn react() -> Capabilities {
+    Capabilities {
+        reactions: true,
+        idle_cue_standing: true,
+        idle_cue_sitting: true,
+        seated_pet: true,
+        standing_pet: true,
+        stroke_pet: true,
+        ..CAPS
+    }
+}
 /// Keeps the default pose's view and facing.
 const LEFT: Command = Command::Walk(Point::new(-90, 0));
 
@@ -151,7 +152,7 @@ fn top(selection: Selection) -> BlendStage {
 /// pose supplying discrete state.
 fn evaluate(selection: Selection) -> (f64, Pose) {
     let value = |pose: Pose| match pose {
-        Pose::Held => 25.0,
+        Pose::Held(_) => 25.0,
         Pose::Idle => 0.0,
         Pose::Walk => 100.0,
         Pose::SitDown => 37.0,
@@ -241,7 +242,7 @@ fn short_reaction_bounds_its_own_blend_and_keeps_one_resolution() {
     let handle = ReactionHandle(9);
     let duration = ms(80);
     let calls = std::cell::Cell::new(0);
-    let mut rig = Rig::started(REACT);
+    let mut rig = Rig::started(react());
     rig.intent
         .admit(
             Command::Poke,
@@ -282,7 +283,7 @@ fn short_reaction_bounds_its_own_blend_and_keeps_one_resolution() {
 #[test]
 fn interrupted_reaction_clamps_its_live_phase_to_the_resolved_duration() {
     let handle = ReactionHandle(3);
-    let mut rig = Rig::started(REACT);
+    let mut rig = Rig::started(react());
     rig.intent
         .admit(
             Command::IdleCue,
@@ -376,7 +377,7 @@ fn reachable_interruption_paths_fit_four_leaves() {
 #[test]
 fn routine_cue_path_fits_four_leaves() {
     // B: IdleCue, manual Poke, lifecycle interruption.
-    let mut rig = Rig::started(REACT);
+    let mut rig = Rig::started(react());
     for (command, origin, handle) in [
         (Command::IdleCue, ActionOrigin::Routine, 1),
         (Command::Poke, ActionOrigin::Click, 2),
@@ -746,7 +747,7 @@ fn held_cuts_on_first_positive_return_and_blends_only_on_release() {
                     let pins = [[206, 137], [173, 137]];
                     let mut r = Rig::new(
                         Capabilities {
-                            held_pins: Some(pins),
+                            held: crate::held::one(pins),
                             ..CAPS
                         },
                         ms(duration),
@@ -763,34 +764,34 @@ fn held_cuts_on_first_positive_return_and_blends_only_on_release() {
                     let before = r.peek(Duration::ZERO);
                     assert_eq!(
                         r.intent.acquire().unwrap(),
-                        Some(pins[usize::from(facing == Facing::Right)])
+                        Some((crate::held::ONE, pins[usize::from(facing == Facing::Right)]))
                     );
                     assert_eq!(r.peek(Duration::ZERO), before);
                     let candidate = r.peek(PERIOD);
-                    assert_eq!(candidate.pose, Pose::Held);
+                    assert_eq!(candidate.pose, Pose::Held(crate::held::ONE));
                     assert_eq!(candidate.facing, facing);
                     assert_eq!(candidate.view, View::Front);
                     assert_eq!(candidate.transition, None);
-                    assert_eq!(candidate.pin_weight, Some(1000000));
+                    assert_eq!(candidate.pin_weight(), Some(1000000));
                     assert!(!r.intent.attached());
                     assert_eq!(r.frame(PERIOD), candidate);
                     assert!(r.intent.attached());
                     r.intent.release_grip().unwrap();
                     let first = r.frame(PERIOD);
                     assert!(first.transition.is_some());
-                    assert_eq!(first.pin_weight, Some(1000000));
-                    assert_eq!(r.frame(ms(125)).pin_weight, Some(250000));
+                    assert_eq!(first.pin_weight(), Some(1000000));
+                    assert_eq!(r.frame(ms(125)).pin_weight(), Some(250000));
                     r.intent.acquire().unwrap();
                     assert!(!r.intent.attached());
                     let re = r.frame(PERIOD);
-                    assert_eq!(re.pin_weight, Some(1000000));
-                    assert_eq!(re.pose, Pose::Held);
+                    assert_eq!(re.pin_weight(), Some(1000000));
+                    assert_eq!(re.pose, Pose::Held(crate::held::ONE));
                     assert_eq!(re.transition, None);
                     r.intent.release_grip().unwrap();
                     r.frame(PERIOD);
                     assert!(r.frame(ms(249)).transition.is_some());
                     let done = r.frame(ms(1));
-                    assert_eq!(done.pin_weight, None);
+                    assert_eq!(done.pin_weight(), None);
                     assert_eq!(done.transition, None);
                 }
             }
@@ -802,7 +803,7 @@ fn held_cuts_on_first_positive_return_and_blends_only_on_release() {
 #[test]
 fn early_release_uses_press_offset_and_never_commits_held() {
     let caps = Capabilities {
-        held_pins: Some([[206, 137], [173, 137]]),
+        held: crate::held::one([[206, 137], [173, 137]]),
         ..CAPS
     };
     let mut replay = crate::held::Replay::new(
@@ -820,7 +821,7 @@ fn early_release_uses_press_offset_and_never_commits_held() {
     let (sel, origin) = replay.frame(ms(250)).unwrap();
     assert_eq!(origin, [340, 245]);
     assert_eq!(sel.pose, Pose::Idle);
-    assert_eq!(sel.pin_weight, None);
+    assert_eq!(sel.pin_weight(), None);
 }
 
 #[test]
@@ -982,7 +983,7 @@ fn host_rejects_out_of_range_durations_on_both_routes() {
         }
         .validate()
         .is_err());
-        let mut rig = Rig::started(REACT);
+        let mut rig = Rig::started(react());
         let result = rig.intent.admit(
             Command::Poke,
             ActionOrigin::Click,

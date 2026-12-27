@@ -26,6 +26,74 @@ const GLOW_HANDLE: OverlayHandle = OverlayHandle(0);
 const PET: ReactionHandle = ReactionHandle(1);
 const POKED: ReactionHandle = ReactionHandle(2);
 
+/// Two ways to carry her that share nothing: not the pins, not a spring, and
+/// not a handle that could pass for a position in the list.
+pub(crate) fn two_carries() -> [HeldPerformance; 2] {
+    let springs = |from: usize, hz| {
+        std::array::from_fn(|i| {
+            (from..from + 2)
+                .contains(&i)
+                .then_some(crate::held::Spring {
+                    hz,
+                    damping: 0.5,
+                    vertical: i % 2 == 1,
+                })
+        })
+    };
+    [
+        HeldPerformance {
+            handle: HeldHandle(20),
+            weight: 1,
+            pins: [[190, 40], [189, 40]],
+            springs: springs(0, 2.0),
+        },
+        HeldPerformance {
+            handle: HeldHandle(10),
+            weight: 1,
+            pins: [[120, 60], [259, 60]],
+            springs: springs(4, 3.0),
+        },
+    ]
+}
+
+/// What the host promises about being held, and a backend may refuse: all of a
+/// frame names one declared performance, `Held` has its whole pin, and motion
+/// needs a pin and only moves that performance's springs. Returns its handle.
+pub(crate) fn check_held(caps: &Capabilities, s: &Selection) -> Option<HeldHandle> {
+    let blend = s.transition.iter().flat_map(|t| {
+        std::iter::once(t.base.pose).chain(t.stages.iter().flatten().map(|stage| stage.to.pose))
+    });
+    let named = std::iter::once(s.pose)
+        .chain(blend)
+        .filter_map(|pose| match pose {
+            Pose::Held(held) => Some(held),
+            _ => None,
+        })
+        .chain(s.pin.map(|pin| pin.held));
+    let mut held = None;
+    for name in named {
+        assert_eq!(*held.get_or_insert(name), name, "two performances: {s:?}");
+    }
+    if let Pose::Held(held) = s.pose {
+        let strength = 1_000_000;
+        assert_eq!(s.pin, Some(HeldPin { held, strength }), "{s:?}");
+    }
+    let declared = held.map(|held| {
+        let find = |h: &&HeldPerformance| h.handle == held;
+        caps.held.iter().find(find).expect("a declared performance")
+    });
+    if let Some(pin) = s.pin {
+        assert!(pin.strength <= 1_000_000 && s.view == View::Front);
+        let springs = declared.unwrap().springs;
+        for (spring, sample) in springs.iter().zip(s.response.samples) {
+            assert!(spring.is_some() || sample == [0; 2], "{s:?}");
+        }
+    } else {
+        assert_eq!(s.response, crate::held::Response::default());
+    }
+    held
+}
+
 struct Synthetic {
     caps: Capabilities,
     table: Option<ReactionTable>,
@@ -73,7 +141,7 @@ impl Synthetic {
         let c = &self.caps;
         match pose {
             Pose::Idle => true,
-            Pose::Held => c.held_pins.is_some(),
+            Pose::Held(held) => c.held.iter().any(|h| h.handle == held),
             Pose::Walk => c.walk_edges_per_second.is_some(),
             Pose::Sitting => c.posture.is_some(),
             Pose::SitDown => c.posture.is_some_and(|p| p.sit_down.is_some()),
@@ -100,10 +168,7 @@ impl Synthetic {
             let top = stages.last().unwrap().unwrap().to;
             assert_eq!((top.pose, top.phase), (s.pose, s.phase));
         }
-        if let Some(w) = s.pin_weight {
-            assert!(self.caps.held_pins.is_some() && w <= 1_000_000 && s.view == View::Front);
-        }
-        assert!(s.pose != Pose::Held || s.pin_weight == Some(1_000_000));
+        check_held(&self.caps, s);
         for (channel, o) in s.overlays.iter().enumerate() {
             assert!(o.is_none() || channel < usize::from(self.caps.overlay_channels));
             assert!(o.is_none_or(|o| o.handle == GLOW_HANDLE && s.view == View::Front));
@@ -118,7 +183,7 @@ impl Synthetic {
 
 impl Presenter for Synthetic {
     fn capabilities(&self) -> Option<Capabilities> {
-        Some(self.caps)
+        Some(self.caps.clone())
     }
     fn prepare(&mut self, _: NativeTarget<'_>, capture: Capture) -> Result<(), HostError> {
         (self.intended, self.pending) = (Some(capture), Some(capture));
@@ -330,14 +395,7 @@ fn rich() -> Synthetic {
         rule(ReactionTrigger::IdleCue, ReactionEffect::Overlays(glow)),
     ];
     let caps = Capabilities {
-        springs: std::array::from_fn(|i| {
-            (i < 2).then_some(crate::held::Spring {
-                hz: 2.0,
-                damping: 0.5,
-                vertical: i == 1,
-            })
-        }),
-        held_pins: Some([[190, 40], [189, 40]]),
+        held: two_carries().into(),
         walk_edges_per_second: Some(0.5),
         // Standing up has no animation of its own.
         posture: Some(PostureDurations {
@@ -412,9 +470,11 @@ fn a_rich_presenter_takes_part_in_every_shared_behavior() {
     s.run(30);
     assert!(!s.saw(Pose::StandUp));
     // Carried, thrown to the right, landed.
-    assert_eq!(s.intent.acquire().unwrap(), Some([190, 40]));
+    let [_, b] = two_carries();
+    s.intent.hold_next = Some(b.handle);
+    assert_eq!(s.intent.acquire().unwrap(), Some((b.handle, b.pins[0])));
     s.run(5);
-    assert!(s.saw(Pose::Held) && s.intent.throwable());
+    assert!(s.saw(Pose::Held(b.handle)) && s.intent.throwable());
     s.intent.launch(1).unwrap();
     s.run(10);
     s.intent.land().unwrap();
@@ -439,6 +499,62 @@ fn a_rich_presenter_takes_part_in_every_shared_behavior() {
         .iter()
         .all(|r| (r.start_x, r.end_x) == (edge / 2, edge)));
     assert_eq!(spans.len(), EDGE as usize);
+}
+
+#[test]
+fn pickups_choose_from_two_performances_and_leave_the_reactions_alone() {
+    // Two equal rules without a cooldown, so that every click is a draw.
+    let presenter = || {
+        let play = |handle| {
+            ReactionEffect::Performance(ReactionPerformance {
+                handle,
+                duration: ms(100),
+                channels: ChannelMask::NONE,
+                transitions: PerformanceTransitions::default(),
+            })
+        };
+        let rule = |effect| ReactionRule {
+            trigger: ReactionTrigger::Poke,
+            posture: None,
+            ground: None,
+            origin: None,
+            weight: 1,
+            cooldown: Duration::ZERO,
+            effect,
+        };
+        let rules = vec![rule(play(PET)), rule(play(POKED))];
+        let table = ReactionTable::new(rules, None, true).unwrap();
+        Synthetic::new(rich().caps, Some(table))
+    };
+    let clicks = |pickups: usize| {
+        let mut s = Seam::start(presenter()).unwrap();
+        let mut chosen = vec![];
+        let reactions: Vec<_> = (0..40)
+            .map(|_| {
+                for _ in 0..pickups {
+                    chosen.push(s.intent.acquire().unwrap().unwrap().0);
+                    s.run(3);
+                    s.intent.release_grip().unwrap();
+                    s.run(2);
+                }
+                s.run(40);
+                let outcome = s.admit(Command::Poke, ActionOrigin::Developer);
+                assert!(matches!(outcome, AdmitOutcome::Accepted(_)), "{outcome:?}");
+                s.run(1);
+                let pose = s.p.shown.last().unwrap().0.pose;
+                s.run(40);
+                pose
+            })
+            .collect();
+        (reactions, chosen)
+    };
+    let (alone, _) = clicks(0);
+    let (with_pickups, chosen) = clicks(3);
+    assert_eq!(alone, with_pickups);
+    assert!(alone.contains(&Pose::Reaction(PET)) && alone.contains(&Pose::Reaction(POKED)));
+    for carry in two_carries() {
+        assert!(chosen.contains(&carry.handle));
+    }
 }
 
 #[test]
@@ -473,7 +589,7 @@ fn an_idle_only_presenter_is_complete() {
     assert_eq!(s.p.shown.len(), 40);
     for (shown, _) in &s.p.shown {
         assert_eq!((shown.pose, shown.view), (Pose::Idle, View::Front));
-        assert!(shown.transition.is_none() && shown.pin_weight.is_none());
+        assert!(shown.transition.is_none() && shown.pin.is_none());
         assert!(shown.overlays.iter().all(Option::is_none));
     }
     assert_eq!(s.p.shown.last().unwrap().0.facing, Facing::Right);

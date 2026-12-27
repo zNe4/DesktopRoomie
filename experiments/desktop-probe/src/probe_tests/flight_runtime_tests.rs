@@ -27,8 +27,7 @@ fn ms(value: u64) -> Duration {
 
 fn caps(physical: Physical) -> Capabilities {
     Capabilities {
-        springs: [None; 8],
-        held_pins: Some([[PIN.x, PIN.y], [99, 50]]),
+        held: crate::held::one([[PIN.x, PIN.y], [99, 50]]),
         walk_edges_per_second: Some(0.5),
         posture: None,
         pet: None,
@@ -94,6 +93,10 @@ struct Rig {
 
 impl Rig {
     fn new(ground: bool, physical: Physical) -> Self {
+        Self::with(ground, caps(physical))
+    }
+
+    fn with(ground: bool, caps: Capabilities) -> Self {
         let base = Instant::now();
         let mut r = ProbeRuntime::test_input_enabled();
         let w = crate::tests::test_window();
@@ -106,8 +109,7 @@ impl Rig {
         }
         r.movement_period = PERIOD;
         r.intent = Some(
-            intentional::Intentional::new(Some(1.0), ms(8), caps(physical), 0)
-                .with_transitions(ms(250)),
+            intentional::Intentional::new(Some(1.0), ms(8), caps, 0).with_transitions(ms(250)),
         );
         let mut routine = autonomy::QuietRoutine::new(1);
         routine.settled(0, START);
@@ -572,7 +574,7 @@ fn a_queued_drag_move_never_outlives_the_release() {
                 let mut rig = Rig::new(ground, FLYING);
                 if kind == Plain {
                     let caps = Capabilities {
-                        held_pins: None,
+                        held: Vec::new(),
                         ..caps(Physical::NONE)
                     };
                     rig.r.intent = Some(intentional::Intentional::new(Some(1.0), ms(8), caps, 0));
@@ -793,7 +795,7 @@ fn a_throw_before_any_held_frame_flies_from_the_press_position() {
     assert!(rig.r.flight.is_some());
     let first = rig.frame();
     assert_eq!((first.pose, first.transition), (Pose::Airborne, None));
-    assert_eq!(first.pin_weight, None);
+    assert_eq!(first.pin_weight(), None);
     rig.land(rig.time, &|_| 0, 1);
     assert_eq!(rig.r.drag_save, Some(rig.w.confirmed_origin()));
 }
@@ -806,7 +808,7 @@ fn airborne_gets_the_fixed_release_and_land_plays_once_before_idle() {
     let clock = rig.time;
     let first = rig.frame();
     assert_eq!(first.pose, Pose::Airborne);
-    assert_eq!(first.pin_weight, Some(1_000_000));
+    assert_eq!(first.pin_weight(), Some(1_000_000));
     let mut release = 0;
     while rig.frame().transition.is_some() {
         release += 1;
@@ -815,7 +817,7 @@ fn airborne_gets_the_fixed_release_and_land_plays_once_before_idle() {
     // 250 ms of 8 ms frames, although no step was confirmed meanwhile.
     assert_eq!(release, 31);
     let looping = rig.frame();
-    assert_eq!((looping.pose, looping.pin_weight), (Pose::Airborne, None));
+    assert_eq!((looping.pose, looping.pin_weight()), (Pose::Airborne, None));
     // Commands wait for the landing.
     let host = rig.r.semantic_admission(&rig.w, BOUNDS, false);
     assert!(!host.ready);
@@ -1302,7 +1304,7 @@ fn the_release_into_airborne_equals_the_release_into_idle() {
                     let stage = selection
                         .transition
                         .map(|t| t.stages.map(|s| s.map(|s| (s.duration, s.elapsed))));
-                    frames.push((selection.pin_weight, stage));
+                    frames.push((selection.pin_weight(), stage));
                 }
                 frames
             };
@@ -1329,7 +1331,7 @@ fn physical_capabilities_are_validated() {
             land,
         });
         if !held {
-            caps.held_pins = None;
+            caps.held.clear();
         }
         caps.validate().is_ok()
     };
@@ -1454,12 +1456,91 @@ fn caught(rig: &mut Rig) -> direct::Selection {
 }
 
 #[test]
+fn each_pickup_draws_once_and_a_press_or_a_click_never() {
+    use crate::held::{HeldHandle, HeldPerformance};
+    let mut caps = caps(FLYING);
+    caps.held.push(HeldPerformance {
+        handle: HeldHandle(10),
+        pins: [[40, 70], [119, 70]],
+        ..caps.held[0]
+    });
+    let both = [caps.held[0], caps.held[1]];
+    for ground in [false, true] {
+        let mut rig = Rig::with(ground, caps.clone());
+        rig.frame();
+        let [reactions, mut state] = rig.intent().seeds();
+        let mut seen = std::collections::BTreeSet::new();
+        // A click, held still and let go.
+        rig.pointer = rig.w.confirmed_origin() + (80, 80);
+        rig.press(1);
+        rig.time += 30;
+        let action = (rig.r.interaction).handle_left_release_on_body(
+            rig.pointer,
+            true,
+            rig.time as u32,
+            &BOUNDS,
+        );
+        assert!(matches!(
+            action,
+            HostAction::ReleaseGrabAndToggleColor { .. }
+        ));
+        rig.r.pointer.release_with(|| Ok(())).unwrap();
+        rig.r.safety.clear();
+        rig.r.left_click = None;
+        assert_eq!(rig.intent().seeds(), [reactions, state]);
+        for pickup in 0..24 {
+            // Regrabbed at once, during the release, after it, or in flight.
+            for _ in 0..[0, 5, 60][pickup % 3] {
+                rig.frame();
+            }
+            rig.time += 100;
+            rig.pointer = rig.w.requested_origin() + (80, 80);
+            rig.press(1);
+            assert_eq!(rig.intent().seeds(), [reactions, state], "pressed");
+            let shown = rig.intent().sample(ms(rig.time), Duration::ZERO).unwrap();
+            rig.motion(rig.pointer + (12, 0));
+            let expected = both[(crate::draw::next(&mut state) % 2) as usize];
+            assert_eq!(rig.intent().seeds(), [reactions, state], "picked up");
+            // Nothing moves to the new pin before its first frame returns.
+            assert_eq!(
+                rig.intent().sample(ms(rig.time), Duration::ZERO).unwrap(),
+                shown
+            );
+            let offset = rig.r.carry.release_origin(rig.pointer, false).unwrap().0;
+            assert_eq!(rig.w.requested_origin(), offset);
+            let frame = rig.frame();
+            crate::conformance_tests::check_held(&caps, &frame);
+            assert_eq!(frame.pose, Pose::Held(expected.handle));
+            let [x, y] = expected.pins[usize::from(frame.facing == Facing::Right)];
+            for i in 0..40 {
+                rig.motion(Point::new(400 + i % 2, 400));
+            }
+            assert_eq!(rig.w.confirmed_origin() + (x, y), rig.pointer);
+            if pickup % 4 == 3 {
+                for _ in 0..40 {
+                    rig.motion(rig.pointer + (3, -3));
+                }
+                rig.release();
+                assert!(rig.r.flight.is_some());
+            } else {
+                rig.time += 400;
+                rig.release();
+                assert!(rig.r.flight.is_none());
+            }
+            assert_eq!(rig.intent().seeds(), [reactions, state], "released");
+            seen.insert(expected.handle.0);
+        }
+        assert_eq!(seen.len(), 2);
+    }
+}
+
+#[test]
 fn a_throw_faces_its_measured_side_and_only_a_turn_cuts() {
     let mut rig = Rig::new(false, FLYING);
     rig.throw(FROM, (-3, -3), true);
     let same = rig.frame();
     assert_eq!((same.pose, same.facing), (Pose::Airborne, Facing::Left));
-    assert!(same.transition.is_some() && same.pin_weight.is_some());
+    assert!(same.transition.is_some() && same.pin_weight().is_some());
 
     let mut rig = Rig::new(false, FLYING);
     rig.throw(FROM, THROW, true);
@@ -1468,7 +1549,7 @@ fn a_throw_faces_its_measured_side_and_only_a_turn_cuts() {
         (turned.pose, turned.facing),
         (Pose::Airborne, Facing::Right)
     );
-    assert_eq!((turned.transition, turned.pin_weight), (None, None));
+    assert_eq!((turned.transition, turned.pin_weight()), (None, None));
     rig.land(rig.time, &|_| 0, 1);
     let mut frame = rig.frame();
     assert_eq!((frame.pose, frame.facing), (Pose::Land, Facing::Right));
@@ -1512,7 +1593,10 @@ fn a_launch_no_frame_has_shown_still_decides_her_facing() {
     let mut rig = Rig::new(false, FLYING);
     rig.throw(FROM, THROW, true);
     let held = caught(&mut rig);
-    assert_eq!((held.pose, held.facing), (Pose::Held, Facing::Right));
+    assert_eq!(
+        (held.pose, held.facing),
+        (Pose::Held(crate::held::ONE), Facing::Right)
+    );
     for _ in 0..40 {
         rig.frame();
     }

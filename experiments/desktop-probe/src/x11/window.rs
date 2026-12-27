@@ -1774,8 +1774,7 @@ mod held_reconciliation {
             let mut runtime = crate::ProbeRuntime::test_input_enabled();
             let start = Instant::now();
             let caps = crate::direct::Capabilities {
-                held_pins: Some([[60, 50], [99, 50]]),
-                springs: [None; 8],
+                held: crate::held::one([[60, 50], [99, 50]]),
                 walk_edges_per_second: Some(0.5),
                 posture: None,
                 pet: None,
@@ -1812,7 +1811,7 @@ mod held_reconciliation {
             assert_eq!(runtime.pending_move.take(), Some(Point::new(210, 100)));
             let intent = runtime.intent.as_mut().unwrap();
             let sel = intent.sample(dt, dt).unwrap();
-            assert_eq!(sel.pin_weight, Some(1_000_000));
+            assert_eq!(sel.pin_weight(), Some(1_000_000));
             intent.returned(sel, dt, start).unwrap();
             runtime.retarget_grip();
             assert_eq!(runtime.pending_move.take(), Some(Point::new(170, 70)));

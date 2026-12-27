@@ -26,8 +26,7 @@ const fn sits(sit_down: bool, stand_up: bool) -> Option<PostureDurations> {
 }
 
 const FULL: Capabilities = Capabilities {
-    springs: [None; 8],
-    held_pins: None,
+    held: Vec::new(),
     walk_edges_per_second: Some(0.5),
     posture: sits(true, true),
     pet: Some(REACTION),
@@ -43,26 +42,32 @@ const FULL: Capabilities = Capabilities {
     pose_channels: crate::direct::PoseChannels::NONE,
     physical: crate::direct::Physical::NONE,
 };
-const DIRECT: Capabilities = Capabilities {
-    posture: sits(false, false),
-    ..FULL
-};
-const IDLE_ONLY: Capabilities = Capabilities {
-    walk_edges_per_second: None,
-    posture: None,
-    pet: None,
-    ..FULL
-};
+fn direct() -> Capabilities {
+    Capabilities {
+        posture: sits(false, false),
+        ..FULL
+    }
+}
+fn idle_only() -> Capabilities {
+    Capabilities {
+        walk_edges_per_second: None,
+        posture: None,
+        pet: None,
+        ..FULL
+    }
+}
 /// Every reaction flag a character who sits can declare.
-const REACTS: Capabilities = Capabilities {
-    reactions: true,
-    idle_cue_standing: true,
-    idle_cue_sitting: true,
-    seated_pet: true,
-    standing_pet: true,
-    stroke_pet: true,
-    ..FULL
-};
+fn reacts() -> Capabilities {
+    Capabilities {
+        reactions: true,
+        idle_cue_standing: true,
+        idle_cue_sitting: true,
+        seated_pet: true,
+        standing_pet: true,
+        stroke_pet: true,
+        ..FULL
+    }
+}
 
 fn ms(value: u64) -> Duration {
     Duration::from_millis(value)
@@ -211,7 +216,7 @@ fn a_direct_change_that_no_frame_has_shown_can_be_withdrawn() {
         (Command::Stand, Posture::Sitting),
         (Command::Walk(Point::new(-90, 0)), Posture::Sitting),
     ] {
-        let mut rig = Rig::new(DIRECT, ms(250));
+        let mut rig = Rig::new(direct(), ms(250));
         if posture == Posture::Sitting {
             rig.accept(Command::Sit);
             rig.settle();
@@ -229,7 +234,13 @@ fn walk_from_seat(mut prepare: impl FnMut(&mut Rig), posture: Option<PostureDura
     for blend in [0, 250, 500].map(ms) {
         for delta in [PERIOD, ms(250)] {
             for target in [-90, 90] {
-                let mut rig = Rig::new(Capabilities { posture, ..REACTS }, blend);
+                let mut rig = Rig::new(
+                    Capabilities {
+                        posture,
+                        ..reacts()
+                    },
+                    blend,
+                );
                 rig.accept(Command::Sit);
                 rig.settle();
                 prepare(&mut rig);
@@ -299,7 +310,7 @@ fn what_a_walk_from_a_direct_stand_shows() {
         rig
     };
     // With a blend, one frame that is still all Sitting, then a cut to Walk.
-    let mut rig = seat(DIRECT, ms(250));
+    let mut rig = seat(direct(), ms(250));
     let first = rig.frame(PERIOD);
     assert_eq!(first.pose, Pose::Idle);
     assert_eq!(
@@ -310,7 +321,7 @@ fn what_a_walk_from_a_direct_stand_shows() {
     assert_eq!((second.pose, second.transition), (Pose::Walk, None));
 
     // Where Sitting to Idle cuts, one frame of Idle, which then blends.
-    let mut cut = DIRECT;
+    let mut cut = direct();
     cut.pose_transitions.idle = CUT;
     let mut rig = seat(cut, ms(250));
     let first = rig.frame(PERIOD);
@@ -337,7 +348,7 @@ fn random_sessions_never_slide_seated_and_full_characters_never_need_the_cut() {
         let (down, up) = (session & 1 == 0, session & 2 == 0);
         let caps = Capabilities {
             posture: sits(down, up),
-            ..REACTS
+            ..reacts()
         };
         let blend = ms([0, 250, 500][random(3) as usize]);
         let mut rig = Rig::new(caps, blend);
@@ -377,7 +388,7 @@ fn overlays_play_on_through_direct_changes() {
     let mut caps = Capabilities {
         posture: sits(false, false),
         overlay_channels: 1,
-        ..REACTS
+        ..reacts()
     };
     for mask in [
         &mut caps.pose_channels.idle,
@@ -418,9 +429,9 @@ fn overlays_play_on_through_direct_changes() {
 
 #[test]
 fn idle_only_character() {
-    let mut rig = Rig::new(IDLE_ONLY, ms(250));
+    let mut rig = Rig::new(idle_only(), ms(250));
     assert_eq!(rig.intent.menu_items(), [None, None]);
-    assert!(!IDLE_ONLY.strokes());
+    assert!(!idle_only().strokes());
     let seed = rig.intent.reaction_seed;
     for command in [
         Command::Walk(Point::new(9, 0)),
@@ -449,23 +460,23 @@ fn idle_only_character() {
 
 #[test]
 fn capabilities_that_contradict_a_missing_ability_are_refused() {
-    let valid = |caps: Capabilities| caps.validate().is_ok();
-    assert!(valid(REACTS) && valid(IDLE_ONLY) && valid(DIRECT));
+    let valid = |caps: &Capabilities| caps.validate().is_ok();
+    assert!(valid(&reacts()) && valid(&idle_only()) && valid(&direct()));
     let standing = Capabilities {
         posture: None,
         idle_cue_sitting: false,
         seated_pet: false,
-        ..REACTS
+        ..reacts()
     };
-    assert!(valid(standing));
+    assert!(valid(&standing));
     for caps in [
         Capabilities {
             idle_cue_sitting: true,
-            ..standing
+            ..standing.clone()
         },
         Capabilities {
             seated_pet: true,
-            ..standing
+            ..standing.clone()
         },
         Capabilities {
             stroke_pet: true,
@@ -479,12 +490,12 @@ fn capabilities_that_contradict_a_missing_ability_are_refused() {
             ..FULL
         },
     ] {
-        assert!(!valid(caps), "{caps:?}");
+        assert!(!valid(&caps), "{caps:?}");
     }
     // The user's multiplier is checked whether or not she walks.
-    assert_eq!(IDLE_ONLY.speed(380, 1.0, PERIOD).unwrap(), None);
+    assert_eq!(idle_only().speed(380, 1.0, PERIOD).unwrap(), None);
     for multiplier in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-        assert!(IDLE_ONLY.speed(380, multiplier, PERIOD).is_err());
+        assert!(idle_only().speed(380, multiplier, PERIOD).is_err());
     }
 }
 
@@ -506,10 +517,14 @@ fn petting_follows_the_rules_or_else_the_pose() {
             reactions,
             standing_pet: popup,
             stroke_pet: stroke,
-            ..IDLE_ONLY
+            ..idle_only()
         };
         let expected = if reactions { popup } else { pose };
-        assert_eq!(menu(caps), expected.then_some(MenuItem::Pet), "{caps:?}");
+        assert_eq!(
+            menu(caps.clone()),
+            expected.then_some(MenuItem::Pet),
+            "{caps:?}"
+        );
         assert_eq!(caps.strokes(), if reactions { stroke } else { pose });
     }
 }
