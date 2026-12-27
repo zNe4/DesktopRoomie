@@ -29,6 +29,7 @@ fn semantic(now: Instant) -> (ProbeRuntime, ManagedProbeWindow) {
             pose_transitions: crate::direct::PoseTransitions::NONE,
             pose_channels: direct::PoseChannels::NONE,
             physical: crate::direct::Physical::NONE,
+            attention: None,
         },
         0,
     ));
@@ -1078,6 +1079,7 @@ fn reactive(now: Instant) -> (ProbeRuntime, ManagedProbeWindow) {
         pose_transitions: crate::direct::PoseTransitions::NONE,
         pose_channels: direct::PoseChannels::NONE,
         physical: crate::direct::Physical::NONE,
+        attention: None,
     };
     runtime.intent = Some(intentional::Intentional::new(Some(100.0), PERIOD, caps, 0));
     (runtime, window)
@@ -1354,6 +1356,7 @@ fn expressive(now: Instant) -> (ProbeRuntime, ManagedProbeWindow) {
             pet: all,
         },
         physical: crate::direct::Physical::NONE,
+        attention: None,
     };
     runtime.intent = Some(intentional::Intentional::new(Some(100.0), PERIOD, caps, 0));
     (runtime, window)
@@ -1465,7 +1468,11 @@ fn body_unavailability_clears_even_without_an_action() {
     let source = include_str!("../lib.rs");
     let (_, body) = source.split_once("fn fence_unavailable_input(").unwrap();
     let (body, _) = body.split_once("BodyAvailability::Unavailable;").unwrap();
-    assert!(body.contains("self.clear_overlays();"));
+    assert!(body.contains("self.leave_view();"));
+    let source = include_str!("../runtime_movement.rs");
+    let (_, leave) = source.split_once("fn leave_view(").unwrap();
+    let (leave, _) = leave.split_once("fn ").unwrap();
+    assert!(leave.contains("self.clear_overlays();"));
 }
 
 #[test]
@@ -1552,3 +1559,6 @@ fn without_a_stroke_answer_no_part_of_the_gesture_runs() {
     assert_eq!(intent.routine_walk_step().unwrap().0, id);
     assert_eq!(intent.pet_terminal(), None);
 }
+
+#[path = "attention_runtime_tests.rs"]
+mod attention_runtime_tests;

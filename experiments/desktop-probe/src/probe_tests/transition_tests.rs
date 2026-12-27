@@ -25,6 +25,7 @@ const CAPS: Capabilities = Capabilities {
     pose_transitions: crate::direct::PoseTransitions::NONE,
     pose_channels: PoseChannels::NONE,
     physical: crate::direct::Physical::NONE,
+    attention: None,
 };
 fn react() -> Capabilities {
     Capabilities {

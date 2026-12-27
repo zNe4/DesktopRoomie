@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use crate::attention::{Attention, AttentionCapabilities, AttentionSample, Scene};
 use crate::developer_input::diagnostic;
 use crate::draw;
 use crate::geometry::{Point, Size, ValidOriginBounds};
@@ -281,7 +282,10 @@ pub(crate) fn no_reactions(
 /// easing or memory of behavior of its own. The host selects only what
 /// [`Capabilities`] declares; anything else is an error to return, never a
 /// reason to draw something different.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+///
+/// One frame is built in this order: the pose or its blend, `attention`,
+/// `overlays`, then the motion of being held.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Selection {
     /// Secondary motion of the performance that `pin` names. Zero without one.
     pub response: crate::held::Response,
@@ -300,6 +304,39 @@ pub struct Selection {
     pub transition: Option<TransitionExpr>,
     /// Overlays drawn over the pose, by channel. They never change `id`.
     pub overlays: OverlaySamples,
+    /// Where she looks because of the cursor. Only with
+    /// [`Capabilities::attention`], in the front view and without a pin.
+    pub attention: Option<AttentionSample>,
+}
+
+/// Frames reach the logs. This leaves `attention` out, even whether there is
+/// any, because it derives from the cursor.
+impl std::fmt::Debug for Selection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            response,
+            pin,
+            id,
+            pose,
+            facing,
+            view,
+            phase,
+            transition,
+            overlays,
+            attention: _,
+        } = self;
+        f.debug_struct("Selection")
+            .field("response", response)
+            .field("pin", pin)
+            .field("id", id)
+            .field("pose", pose)
+            .field("facing", facing)
+            .field("view", view)
+            .field("phase", phase)
+            .field("transition", transition)
+            .field("overlays", overlays)
+            .finish()
+    }
 }
 
 #[cfg(test)]
@@ -350,6 +387,9 @@ pub struct Capabilities {
     pub pose_channels: PoseChannels,
     pub pose_transitions: PoseTransitions,
     pub physical: Physical,
+    /// How she looks at the desktop cursor. Absent: the host never asks where
+    /// the cursor is on her behalf.
+    pub attention: Option<AttentionCapabilities>,
 }
 
 /// The optional animations between standing and sitting. Without one, that
@@ -378,6 +418,7 @@ impl Capabilities {
         pose_channels: PoseChannels::NONE,
         pose_transitions: PoseTransitions::NONE,
         physical: Physical::NONE,
+        attention: None,
     };
 
     pub(crate) fn validate(&self) -> Result<(), HostError> {
@@ -450,6 +491,9 @@ impl Capabilities {
             })
         {
             return Err("Invalid physical performance".into());
+        }
+        if let Some(attention) = &self.attention {
+            attention.validate(self.posture.is_some())?;
         }
         Ok(())
     }
@@ -802,6 +846,7 @@ pub(crate) struct Intentional {
     /// Overlay channels allowed by `planned`; none on the Back view.
     planned_channels: ChannelMask,
     overlays: Overlays,
+    pub(crate) attention: Attention,
     submitted: Selection,
     /// Facts of `submitted`; absent until the first positive frame returns.
     committed: Option<Committed>,
@@ -865,6 +910,7 @@ impl Intentional {
             planned_channels: capabilities.pose_channels.idle,
             capabilities,
             overlays: Overlays::default(),
+            attention: Attention::default(),
             submitted: Selection::default(),
             committed: None,
             shows_seated: false,
@@ -980,6 +1026,7 @@ impl Intentional {
             phase,
             transition: None,
             overlays: OverlaySamples::default(),
+            attention: None,
         };
         self.planned_finite = finite;
         self.planned_exit_ms = transitions.exit_ms;
@@ -1035,6 +1082,45 @@ impl Intentional {
     /// presenter last drew, because a retained redraw must repeat it exactly.
     pub(crate) fn clear_overlays(&mut self) {
         self.overlays.clear();
+    }
+
+    /// Forget what she was looking at. Like overlays, `submitted` keeps it for
+    /// a retained redraw.
+    pub(crate) fn reset_attention(&mut self) {
+        self.attention = Attention::default();
+    }
+
+    /// Whether the next frame can use a cursor position, as far as is known
+    /// before its time is fixed. Never for a character without attention.
+    pub(crate) fn senses_cursor(&self) -> bool {
+        let Some(attention) = &self.capabilities.attention else {
+            return false;
+        };
+        let allows = |pose| attention.allows(pose);
+        // A selection that has not been shown and does not blend is a cut.
+        let cut = self.planned.id != self.submitted.id && self.transition.is_none();
+        self.planned.view == View::Front
+            && self.grip.is_none()
+            && !cut
+            && allows(self.planned.pose)
+            && self.transition.is_none_or(|blend| blend.leaves(allows))
+    }
+
+    /// Add her attention to a sampled frame.
+    pub(crate) fn attend(
+        &mut self,
+        mut selection: Selection,
+        pose_time: Duration,
+        delta: Duration,
+        scene: &Scene,
+    ) -> Result<Selection, HostError> {
+        // A repeated frame keeps what it showed.
+        if let (Some(caps), false) = (&self.capabilities.attention, delta.is_zero()) {
+            let cut = selection.transition.is_none() && selection.id != self.submitted.id;
+            let times = [pose_time, delta];
+            selection.attention = self.attention.stage(caps, &selection, cut, times, scene)?;
+        }
+        Ok(selection)
     }
 
     fn current_action(&self) -> Option<&Action> {
@@ -1818,6 +1904,7 @@ impl Intentional {
     ) -> Result<(), HostError> {
         // First, so a successor selected below sees what this frame showed.
         self.overlays.returned(&selection.overlays, pose_time)?;
+        self.attention.commit(pose_time);
         let planned = selection.id == self.planned.id;
         let visible_exit_ms = match selection
             .transition
@@ -2032,6 +2119,7 @@ mod tests {
         pose_transitions: crate::direct::PoseTransitions::NONE,
         pose_channels: PoseChannels::NONE,
         physical: crate::direct::Physical::NONE,
+        attention: None,
     };
 
     fn host(origin: Point) -> Admission {

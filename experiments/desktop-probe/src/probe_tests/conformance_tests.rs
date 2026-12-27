@@ -4,6 +4,7 @@
 //! nothing here is evidence that a backend renders correctly.
 use super::*;
 // By name too: a test feature adds another `Capture` to the crate root.
+use crate::attention::{AttentionAction, AttentionReplay, CursorSample, Gate, Scene};
 use crate::direct::{Capture, *};
 use crate::geometry::{Point, ValidOriginBounds};
 use crate::intentional::{ActionOrigin, Admission, AdmitOutcome, Command, Intentional, Rejection};
@@ -94,6 +95,50 @@ pub(crate) fn check_held(caps: &Capabilities, s: &Selection) -> Option<HeldHandl
     held
 }
 
+/// What the host promises about attention, and a backend may refuse: only for a
+/// character that declares it, in the front view without a pin, with an active
+/// channel, and with every inactive channel all zero.
+fn check_attention(caps: &Capabilities, s: &Selection) {
+    let Some(sample) = s.attention else { return };
+    let declared = caps.attention.expect("declared attention");
+    assert!(s.view == View::Front && s.pin.is_none(), "{s:?}");
+    assert_ne!(sample, AttentionSample::default());
+    for (channel, config) in [(sample.eyes, declared.eyes), (sample.head, declared.head)] {
+        let active = channel.ownership > 0 && channel.amplitude > 0;
+        assert!(active || channel == AttentionChannel::default());
+        assert!(!active || config.is_some());
+        assert!(channel.ownership.max(channel.amplitude) <= ATTENTION_UNIT);
+        let (x, y) = (i64::from(channel.x), i64::from(channel.y));
+        assert!(x * x + y * y <= i64::from(ATTENTION_UNIT).pow(2));
+    }
+}
+
+/// The unit direction of a channel in the frame of the body, `z` toward the
+/// viewer, at its amplitude.
+fn direction(channel: AttentionChannel) -> [f64; 3] {
+    let [x, y] =
+        [channel.x, channel.y].map(|v| f64::from(v) / 1e6 * f64::from(channel.amplitude) / 1e6);
+    [x, y, (1.0 - x * x - y * y).max(0.0).sqrt()]
+}
+
+/// A backend with a head that turns and eyes in it: the head first, then the
+/// eyes by what is left. Returns the angles of the head, of the eyes inside the
+/// head, and of the resulting gaze, each as yaw and pitch from the authored
+/// zero.
+fn turn_head_and_eyes(sample: AttentionSample) -> [[f64; 2]; 3] {
+    let angles = |c: AttentionChannel| {
+        let [x, y, z] = direction(c);
+        [x.atan2(z), y.asin()].map(|a| a * f64::from(c.ownership) / 1e6)
+    };
+    let (head, gaze) = (angles(sample.head), angles(sample.eyes));
+    // Without a gaze of its own the eyes stay centered in the head.
+    let inside = match sample.eyes.ownership {
+        0 => [0.0; 2],
+        _ => [gaze[0] - head[0], gaze[1] - head[1]],
+    };
+    [head, inside, [head[0] + inside[0], head[1] + inside[1]]]
+}
+
 struct Synthetic {
     caps: Capabilities,
     table: Option<ReactionTable>,
@@ -169,6 +214,7 @@ impl Synthetic {
             assert_eq!((top.pose, top.phase), (s.pose, s.phase));
         }
         check_held(&self.caps, s);
+        check_attention(&self.caps, s);
         for (channel, o) in s.overlays.iter().enumerate() {
             assert!(o.is_none() || channel < usize::from(self.caps.overlay_channels));
             assert!(o.is_none_or(|o| o.handle == GLOW_HANDLE && s.view == View::Front));
@@ -276,6 +322,7 @@ struct Seam {
     body: DirectBody,
     intent: Intentional,
     elapsed: Duration,
+    cursor: Option<[i32; 2]>,
 }
 impl Seam {
     fn start(mut p: Synthetic) -> Result<Self, HostError> {
@@ -308,6 +355,7 @@ impl Seam {
             body,
             intent,
             elapsed: Duration::ZERO,
+            cursor: None,
         })
     }
     fn frame(&mut self) -> Result<Selection, HostError> {
@@ -327,6 +375,17 @@ impl Seam {
             step.delta,
             self.elapsed,
         )?;
+        let scene = Scene {
+            origin: Point::new(0, 0),
+            size,
+            gate: Gate::Open,
+            cursor: self.intent.senses_cursor().then(|| {
+                self.cursor.map_or(CursorSample::Unavailable, |[x, y]| {
+                    CursorSample::Available(Point::new(x, y))
+                })
+            }),
+        };
+        let s = self.intent.attend(s, at, step.delta, &scene)?;
         step.pose = step.pose.with_selection(s);
         let began = Instant::now();
         let outcome = call("present", || self.p.present(Some(step)))?;
@@ -499,6 +558,103 @@ fn a_rich_presenter_takes_part_in_every_shared_behavior() {
         .iter()
         .all(|r| (r.start_x, r.end_x) == (edge / 2, edge)));
     assert_eq!(spans.len(), EDGE as usize);
+}
+
+fn attentive(eyes: bool, head: bool) -> Synthetic {
+    let channel = |smooth_ms| AttentionChannelConfig {
+        intensity: 900_000,
+        smooth_ms,
+    };
+    let scale = |on: bool, scale| if on { scale } else { 0 };
+    let mut p = rich();
+    p.caps.attention = Some(AttentionCapabilities {
+        engage_radius_edges: 3.0,
+        disengage_radius_edges: 4.0,
+        response_radius_edges: 1.0,
+        engage_delay_ms: 100,
+        engage_fade_ms: 200,
+        disengage_fade_ms: 300,
+        still_timeout_ms: 2000,
+        motion_threshold_edges: 0.02,
+        fatigue: None,
+        eyes: eyes.then(|| channel(60)),
+        head: head.then(|| channel(200)),
+        poses: AttentionPoses {
+            idle: Some(PoseAttention {
+                origin: [500_000, 300_000],
+                eyes_scale: scale(eyes, 1_000_000),
+                head_scale: scale(head, 1_000_000),
+            }),
+            sitting: Some(PoseAttention {
+                origin: [600_000, 400_000],
+                eyes_scale: scale(eyes, 600_000),
+                head_scale: scale(head, 300_000),
+            }),
+        },
+    });
+    p
+}
+
+#[test]
+fn any_mix_of_eyes_and_head_reaches_a_presenter_as_the_replay_shows_it() {
+    for (eyes, head) in [(true, true), (true, false), (false, true)] {
+        let mut s = Seam::start(attentive(eyes, head)).unwrap();
+        let caps = s.p.capabilities().unwrap();
+        let mut replay = AttentionReplay::new(caps, Selection::default(), EDGE, ms(250)).unwrap();
+        let none =
+            |_: ReactionTrigger, _: ReactionContext, _: u64, _: &dyn Fn(ReactionRuleId) -> bool| {
+                Ok(ReactionResolution::NoMatch)
+            };
+        let (mut looked, mut blended, mut gone) = (0, 0, 0);
+        for i in 0..400i32 {
+            let at = (i > 5).then(|| [(i * 7) % 600 - 200, 500 - i]);
+            s.cursor = at;
+            replay.cursor(at);
+            for (when, command, action) in [
+                (100, Command::Sit, AttentionAction::Sit),
+                (200, Command::Stand, AttentionAction::Stand),
+                (
+                    300,
+                    Command::Walk(Point::new(-900, 0)),
+                    AttentionAction::Walk,
+                ),
+                (310, Command::Stop, AttentionAction::Stop),
+            ] {
+                if i == when {
+                    let accepted = s.admit(command, ActionOrigin::Developer);
+                    assert!(matches!(accepted, AdmitOutcome::Accepted(_)));
+                    assert!(replay.act(action, &none).unwrap());
+                }
+            }
+            let shown = s.frame().unwrap();
+            let same = replay.frame(PERIOD * (i as u32 + 1)).unwrap();
+            assert!(shown.attention == same.attention, "frame {i}");
+            assert_eq!(shown.pose, same.pose);
+            let Some(sample) = shown.attention else {
+                gone += 1;
+                continue;
+            };
+            looked += 1;
+            blended += u32::from(shown.transition.is_some());
+            let [turned, inside, gaze] = turn_head_and_eyes(sample);
+            assert!(head || turned == [0.0; 2]);
+            if eyes {
+                // The gaze is the declared one, however far the head went.
+                let alone = AttentionSample {
+                    head: AttentionChannel::default(),
+                    ..sample
+                };
+                let [_, _, still] = turn_head_and_eyes(alone);
+                assert!((0..2).all(|i| (gaze[i] - still[i]).abs() < 1e-12));
+            } else {
+                assert!(inside == [0.0; 2] && gaze == turned);
+            }
+        }
+        assert!(
+            looked > 150 && blended > 10 && gone > 20,
+            "{looked} {blended} {gone}"
+        );
+    }
 }
 
 #[test]

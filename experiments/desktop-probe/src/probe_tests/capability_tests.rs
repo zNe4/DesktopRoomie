@@ -41,6 +41,7 @@ const FULL: Capabilities = Capabilities {
     pose_transitions: crate::direct::PoseTransitions::NONE,
     pose_channels: crate::direct::PoseChannels::NONE,
     physical: crate::direct::Physical::NONE,
+    attention: None,
 };
 fn direct() -> Capabilities {
     Capabilities {

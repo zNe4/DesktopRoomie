@@ -179,6 +179,17 @@ impl Transition {
         }
     }
 
+    /// Whether every pose that this blends from passes the test.
+    pub(crate) fn leaves(&self, test: impl Fn(Pose) -> bool) -> bool {
+        match self.source {
+            Source::Live { origin, .. } => test(origin.pose),
+            Source::Frozen(blend) => {
+                let stages = blend.stages[..usize::from(blend.stage_count)].iter();
+                test(blend.base.pose) && stages.flatten().all(|stage| test(stage.to.pose))
+            }
+        }
+    }
+
     /// The expression at `pose_time`, or `None` once the blend has completed.
     /// `elapsed` is measured from the incoming pose's first committed frame.
     pub(crate) fn expression(

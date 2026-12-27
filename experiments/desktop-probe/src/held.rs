@@ -669,6 +669,7 @@ mod tests {
             pose_channels: direct::PoseChannels::NONE,
             pose_transitions,
             physical: crate::direct::Physical::NONE,
+            attention: None,
         };
         let mut replay = Replay::new(
             caps,
@@ -1390,6 +1391,7 @@ mod tests {
             pose_transitions: crate::direct::PoseTransitions::NONE,
             pose_channels: direct::PoseChannels::NONE,
             physical: crate::direct::Physical::NONE,
+            attention: None,
         };
         let mut r = ProbeRuntime::test_input_enabled();
         r.intent = Some(crate::intentional::Intentional::new(Some(1.), dt, caps, 0));

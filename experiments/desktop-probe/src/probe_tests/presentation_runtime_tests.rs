@@ -1010,6 +1010,20 @@ fn native_loop_routes_expose_and_buffered_events_before_frame_wait() {
             .unwrap()
             < before_present.rfind("direct_recheck_due(").unwrap()
     );
+    // The cursor is asked for once, never for a redraw, and before the last
+    // look at events, the display and the deadlines.
+    assert_eq!(service.matches("root_cursor_position").count(), 1);
+    let (before_query, after_query) = before_present.split_once("self.sense_cursor(").unwrap();
+    assert!(before_query.trim_end().ends_with("if !redraw {"));
+    let order = [
+        "conn.poll_for_event_with_sequence()?",
+        "self.display_check(conn, window, false, None)?",
+        "let began = Instant::now();",
+        "direct_recheck_due(",
+        "intent.attend(",
+    ];
+    let places = order.map(|step| after_query.find(step).unwrap());
+    assert!(places.is_sorted(), "{places:?}");
     let recheck = presentation.split_once("fn direct_recheck_due(").unwrap().1;
     assert!(recheck.contains(".chain(startup)"));
     let availability = include_str!("../availability.rs");

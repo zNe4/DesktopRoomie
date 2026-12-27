@@ -14,9 +14,10 @@ use super::{
     AnimatedCoverage, ControlWindow, FrameHostState, HostError, InputFence, InteractionState,
     ProbeRuntime,
 };
+use crate::attention::{CursorSample, Gate, Scene};
 use crate::body_presentation::{BodyPresentation, BodyProducer, FrameKind};
 use crate::direct;
-use crate::geometry::ValidOriginBounds;
+use crate::geometry::{Point, Size, ValidOriginBounds};
 use crate::presentation::{FrameProducer, FrameRequest, HitRegion, PreparedFrame};
 use crate::x11;
 #[cfg(feature = "managed-supervisor-fixture")]
@@ -226,6 +227,11 @@ impl ProbeRuntime {
                     return Ok(());
                 }
             }
+            // The reply can take a while and can bring events with it, so this
+            // comes before the turn is admitted once more.
+            if !redraw {
+                self.sense_cursor(|| x11::pointer::root_cursor_position(conn, root))?;
+            }
             if let Some(event) = conn.poll_for_event_with_sequence()? {
                 *buffered_event = Some(event);
                 return Ok(());
@@ -233,6 +239,7 @@ impl ProbeRuntime {
             if self.display_check(conn, window, false, None)? {
                 return Ok(());
             }
+            let scene = self.attention_scene(window.confirmed_origin(), target.extent.size());
             let state = self.direct.as_mut().unwrap();
             let began = Instant::now();
             if direct_recheck_due(
@@ -274,15 +281,18 @@ impl ProbeRuntime {
                 };
                 let mut step = step;
                 if let Some(intent) = &mut self.intent {
-                    step.pose = step.pose.with_selection(crate::held::stage(
+                    let pose_time = step.pose.pose_time();
+                    let selection = crate::held::stage(
                         intent,
                         self.carry.drag,
                         target.extent.size(),
                         period,
-                        step.pose.pose_time(),
+                        pose_time,
                         step.delta,
                         elapsed,
-                    )?);
+                    )?;
+                    let selection = intent.attend(selection, pose_time, step.delta, &scene)?;
+                    step.pose = step.pose.with_selection(selection);
                 }
                 Some((step, elapsed))
             };
@@ -293,6 +303,7 @@ impl ProbeRuntime {
                 presenter.present(scheduled.map(|(step, _)| step))
             })?;
             let returned = Instant::now();
+            note_drawn(&mut self.cached_cursor, &outcome);
             let opportunity = scheduled.map(|(step, elapsed)| {
                 (!step.delta.is_zero() && matches!(&outcome, direct::Present::Returned(Some(_))))
                     .then_some(elapsed)
@@ -338,6 +349,43 @@ impl ProbeRuntime {
         // Return through the owner event/deadline path before any
         // completed alpha is applied or another GPU call is admitted.
         self.return_lookahead(conn, buffered_event)
+    }
+
+    /// Ask where the cursor is, if her next frame can use it and no earlier
+    /// attempt at that frame has asked. A character without attention never
+    /// gets here with anything to ask.
+    pub(super) fn sense_cursor(
+        &mut self,
+        query: impl FnOnce() -> Result<CursorSample, HostError>,
+    ) -> Result<(), HostError> {
+        let usable = self.attention_gate() == Gate::Open
+            && self
+                .intent
+                .as_ref()
+                .is_some_and(crate::intentional::Intentional::senses_cursor);
+        if usable && self.cached_cursor.is_none() {
+            self.cached_cursor = Some(query()?);
+        }
+        Ok(())
+    }
+
+    pub(super) fn attention_scene(&self, origin: Point, size: Size) -> Scene {
+        Scene {
+            origin,
+            size,
+            gate: self.attention_gate(),
+            cursor: self.cached_cursor,
+        }
+    }
+
+    fn attention_gate(&self) -> Gate {
+        match self.interaction.state() {
+            InteractionState::Dragging { .. } => Gate::Cut,
+            InteractionState::RightPressed { .. } | InteractionState::MenuOpen { .. } => {
+                Gate::Closed
+            }
+            _ => Gate::Open,
+        }
     }
 
     pub(super) fn frame_eligible(&self, window: &ManagedProbeWindow, owner_busy: bool) -> bool {
@@ -901,6 +949,14 @@ impl ProbeRuntime {
             self.invalidate_frame_and_fence_with(fence);
         }
         result
+    }
+}
+
+/// Any returned step is a drawn frame and ends its sample, used or not. A
+/// refusal, a yield, a skipped turn and a redraw keep it.
+pub(super) fn note_drawn(cached: &mut Option<CursorSample>, outcome: &direct::Present) {
+    if matches!(outcome, direct::Present::Returned(Some(_))) {
+        *cached = None;
     }
 }
 

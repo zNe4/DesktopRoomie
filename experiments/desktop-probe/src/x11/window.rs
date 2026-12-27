@@ -1789,6 +1789,7 @@ mod held_reconciliation {
                 pose_transitions: crate::direct::PoseTransitions::NONE,
                 pose_channels: crate::direct::PoseChannels::NONE,
                 physical: crate::direct::Physical::NONE,
+                attention: None,
             };
             let dt = Duration::from_millis(7);
             runtime.intent = Some(crate::intentional::Intentional::new(Some(1.), dt, caps, 0));

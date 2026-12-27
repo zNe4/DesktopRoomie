@@ -1,5 +1,6 @@
 //! Standalone DesktopRoomie probe and X11 host.
 
+pub mod attention;
 mod availability;
 mod body_presentation;
 mod cli;
@@ -1123,6 +1124,9 @@ struct ProbeRuntime {
     /// she is, or what moved her there, never does.
     unplaced: bool,
     intent: Option<intentional::Intentional>,
+    /// The only cursor sample of attention, from its query until a frame has
+    /// been returned. This keeps it to one query for each drawn frame.
+    cached_cursor: Option<attention::CursorSample>,
     pet_stroke: Option<pet_gesture::PetStroke>,
     pending_pet: Option<(u64, u64)>, // Active routine Walk ID and its outstanding step number.
     left_click: Option<runtime_input::LeftClick>,
@@ -1300,6 +1304,7 @@ impl ProbeRuntime {
             flight: None,
             unplaced: false,
             intent: None,
+            cached_cursor: None,
             pet_stroke: None,
             pending_pet: None,
             left_click: None,
@@ -1416,7 +1421,7 @@ impl ProbeRuntime {
         destroy: impl FnOnce(&MenuPopup) -> Result<(), HostError>,
     ) -> Result<(), HostError> {
         let interruption = self.interrupt_intent("input fenced");
-        self.clear_overlays();
+        self.leave_view();
         self.ground_evaluation_needed();
         self.input_fence.blocked = true;
         self.input_fence.empty_confirmed = false;
@@ -1884,7 +1889,7 @@ impl ProbeRuntime {
             self.ground_evaluation_needed();
         }
         let interruption = self.interrupt_intent("body unavailable");
-        self.clear_overlays();
+        self.leave_view();
         self.body = BodyAvailability::Unavailable;
         self.correction = None;
         let safety = if self.input_fence.blocked {

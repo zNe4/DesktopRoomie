@@ -587,7 +587,7 @@ impl ProbeRuntime {
         direct.retirement_service(now, false);
         if self.input_fence.blocked && self.input_fence.empty_confirmed {
             // A required correction owns its original confirmation deadline.
-            self.clear_overlays();
+            self.leave_view();
             self.interrupt_intent("display unavailable")?;
         } else {
             fence(self, window)?;

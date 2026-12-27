@@ -477,6 +477,16 @@ impl ProbeRuntime {
         }
     }
 
+    /// The body is hidden or its display is off: nothing expressive survives,
+    /// and she forgets the cursor.
+    pub(super) fn leave_view(&mut self) {
+        self.clear_overlays();
+        self.cached_cursor = None;
+        if let Some(intent) = &mut self.intent {
+            intent.reset_attention();
+        }
+    }
+
     pub(super) fn reset_intent_standing(&mut self, reason: &'static str) -> Result<(), HostError> {
         self.reset_pet_stroke();
         self.invalidate_routine();

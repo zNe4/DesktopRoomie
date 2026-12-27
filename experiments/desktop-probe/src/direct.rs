@@ -106,6 +106,10 @@ pub trait Presenter {
     }
 }
 
+pub use crate::attention::{
+    AttentionCapabilities, AttentionChannel, AttentionChannelConfig, AttentionFatigue,
+    AttentionPoses, AttentionSample, PoseAttention, ATTENTION_UNIT,
+};
 pub use crate::held::{HeldHandle, HeldPerformance, HeldPin};
 pub use crate::intentional::{
     Airborne, Capabilities, Facing, Landing, PerformanceTransitions, Physical, Pose,

@@ -42,6 +42,7 @@ fn caps(physical: Physical) -> Capabilities {
         pose_channels: direct::PoseChannels::NONE,
         pose_transitions: direct::PoseTransitions::NONE,
         physical,
+        attention: None,
     }
 }
 

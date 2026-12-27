@@ -1,9 +1,13 @@
 #![allow(dead_code)]
 
 use x11rb::connection::Connection;
+use x11rb::errors::ReplyError;
 use x11rb::protocol::xproto::{
-    ConnectionExt as XprotoExt, EventMask, GrabMode, GrabStatus, Window,
+    ConnectionExt as XprotoExt, EventMask, GrabMode, GrabStatus, QueryPointerReply, Window,
 };
+
+use crate::attention::CursorSample;
+use crate::geometry::Point;
 
 /// Issues an explicit GrabPointer request for the window.
 ///
@@ -165,9 +169,62 @@ pub fn button_state(
     Ok((sequence, buttons))
 }
 
+/// Where the cursor is, for a character with cursor attention. It reads the
+/// position and nothing else: no button, no modifier and no window under it.
+/// Like every checked read here it waits for a responsive X server.
+pub(crate) fn root_cursor_position(
+    conn: &impl Connection,
+    root: Window,
+) -> Result<CursorSample, crate::HostError> {
+    cursor_sample(conn.query_pointer(root)?.reply())
+}
+
+/// A refusal by the server only means that there is no position. A broken
+/// connection is an error, as everywhere.
+fn cursor_sample(
+    reply: Result<QueryPointerReply, ReplyError>,
+) -> Result<CursorSample, crate::HostError> {
+    match reply {
+        Ok(reply) if reply.same_screen => Ok(CursorSample::Available(Point::new(
+            reply.root_x.into(),
+            reply.root_y.into(),
+        ))),
+        Ok(_) | Err(ReplyError::X11Error(_)) => Ok(CursorSample::Unavailable),
+        Err(error) => Err(error.into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_position_on_this_screen_is_a_cursor_sample() {
+        let reply = |same_screen| QueryPointerReply {
+            same_screen,
+            root_x: -20,
+            root_y: 1079,
+            child: 77,
+            win_x: 5,
+            win_y: 6,
+            ..Default::default()
+        };
+        let at = CursorSample::Available(Point::new(-20, 1079));
+        assert!(cursor_sample(Ok(reply(true))).unwrap() == at);
+        assert!(cursor_sample(Ok(reply(false))).unwrap() == CursorSample::Unavailable);
+        let refused = ReplyError::X11Error(x11rb::x11_utils::X11Error {
+            error_kind: x11rb::protocol::ErrorKind::Window,
+            error_code: 3,
+            sequence: 1,
+            bad_value: 0,
+            minor_opcode: 0,
+            major_opcode: 38,
+            extension_name: None,
+            request_name: None,
+        });
+        assert!(cursor_sample(Err(refused)).unwrap() == CursorSample::Unavailable);
+        let broken = ReplyError::ConnectionError(x11rb::errors::ConnectionError::UnknownError);
+        assert!(cursor_sample(Err(broken)).is_err());
+    }
     #[test]
     fn transition_debt_covers_untracked_automatic_grabs_and_survives_repeated_failure() {
         for owner in [

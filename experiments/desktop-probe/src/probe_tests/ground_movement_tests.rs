@@ -899,6 +899,7 @@ fn enable_intent(runtime: &mut ProbeRuntime) {
             pose_transitions: crate::direct::PoseTransitions::NONE,
             pose_channels: direct::PoseChannels::NONE,
             physical: crate::direct::Physical::NONE,
+            attention: None,
         },
         0,
     ));
@@ -1254,6 +1255,7 @@ fn semantic_redundant_layout_retention_requires_a_walk_and_settled_obligations()
                 pose_transitions: crate::direct::PoseTransitions::NONE,
                 pose_channels: direct::PoseChannels::NONE,
                 physical: crate::direct::Physical::NONE,
+                attention: None,
             },
             0,
         ));
@@ -1399,6 +1401,7 @@ fn daily_pause_retires_late_step_preserves_drag_allows_pet_and_resumes_fresh() {
             pose_transitions: crate::direct::PoseTransitions::NONE,
             pose_channels: direct::PoseChannels::NONE,
             physical: crate::direct::Physical::NONE,
+            attention: None,
         },
         0,
     );
@@ -1565,6 +1568,7 @@ fn physical_fall_cuts_authored_transitions_except_an_active_held_release() {
                 ..PoseTransitions::NONE
             },
             physical: crate::direct::Physical::NONE,
+            attention: None,
         };
         runtime.intent =
             Some(Intentional::new(Some(100.), PERIOD, caps.clone(), 0).with_transitions(duration));
