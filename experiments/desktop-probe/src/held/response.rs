@@ -1,14 +1,25 @@
 //! Fixed-size, positive-pose driven follower. No input-event integration.
 use super::*;
+/// A damped follower of the carried hand along one axis.
 #[derive(Clone, Copy, Debug)]
 pub struct Spring {
+    /// 0.5 to 6.
     pub hz: f64,
+    /// 0.25 to 1, which is critical.
     pub damping: f64,
+    /// Follows y instead of x.
     pub vertical: bool,
 }
+/// Secondary motion of one Held frame, in integers so that equal frames are
+/// equal. The presenter decides what each spring moves, and by how much.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Response {
+    /// Strength of all samples, in millionths. Zero means no secondary motion.
     pub envelope: u32,
+    /// For each declared spring, its offset from the hand and its own velocity
+    /// per second, in millionths of the canvas width, or of its height for a
+    /// vertical spring. y points down. x is reversed when facing right, so a
+    /// rig authored facing left needs no case of its own. Undeclared: zero.
     pub samples: [[i64; 2]; 8],
 }
 #[derive(Default, Clone, Copy)]

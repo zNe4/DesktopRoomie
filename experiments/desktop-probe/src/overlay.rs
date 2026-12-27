@@ -6,7 +6,9 @@
 //! movement, transitions or frame pacing. ("Layer" means X11 stacking here.)
 use std::time::Duration;
 
-use crate::intentional::{ReactionRuleId, MAX_REACTION_COOLDOWN, MAX_REACTION_RULES};
+use crate::intentional::ReactionRuleId;
+use crate::reaction::{MAX_REACTION_COOLDOWN, MAX_REACTION_RULES};
+use crate::transition::smoothstep;
 use crate::HostError;
 
 /// Maximum channels a presenter may declare.
@@ -76,7 +78,8 @@ impl PoseChannels {
 }
 
 /// Whole-millisecond timing. A full overlay cuts in and out; a faded one
-/// spends its first `fade_in` and last `fade_out` at partial weight.
+/// spends its first `fade_in` and last `fade_out` at partial weight, on the
+/// curve of [`OverlayTiming::weight`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OverlayTiming {
     Full {
@@ -94,6 +97,28 @@ impl OverlayTiming {
         match self {
             Self::Full { duration } | Self::Faded { duration, .. } => duration,
         }
+    }
+
+    /// Strength at `elapsed`, always 1 for `Full`. A faded overlay rises over
+    /// `fade_in` and falls over `fade_out`, starting at `released` or, without
+    /// an early release, in time to end at `duration`. Presenters must use this
+    /// curve, because the host releases overlays along it. How a strength is
+    /// applied to the drawing is their own.
+    pub fn weight(self, elapsed: Duration, released: Option<Duration>) -> f32 {
+        let Self::Faded {
+            duration,
+            fade_in,
+            fade_out,
+        } = self
+        else {
+            return 1.0;
+        };
+        let [fade_in, fade_out] = [fade_in, fade_out].map(|fade| fade.as_secs_f64());
+        let natural = duration.as_secs_f64() - fade_out;
+        let release = released.map_or(natural, |released| released.as_secs_f64());
+        let elapsed = elapsed.as_secs_f64();
+        let rise = smoothstep(elapsed.min(release) / fade_in);
+        (rise * (1.0 - smoothstep((elapsed - release) / fade_out))) as f32
     }
 
     fn valid(self) -> bool {
@@ -153,7 +178,8 @@ impl ResolvedOverlays {
     }
 }
 
-/// One overlay of one frame. Its channel is its index in [`OverlaySamples`].
+/// One overlay of one frame. Its channel is its index in [`OverlaySamples`], and
+/// its strength is [`OverlayTiming::weight`] at `elapsed` and `released`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OverlaySample {
     /// The activation, unique for the life of the host.

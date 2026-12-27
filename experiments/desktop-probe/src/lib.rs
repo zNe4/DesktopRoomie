@@ -19,6 +19,7 @@ pub mod managed_vulkan;
 #[cfg(feature = "managed-supervisor-fixture")]
 mod managed_vulkan_evidence;
 mod movement;
+mod reaction;
 mod runtime_movement;
 pub mod settings;
 #[cfg(feature = "managed-supervisor-fixture")]
@@ -8619,3 +8620,7 @@ mod here_service_tests;
 #[cfg(all(test, feature = "managed-supervisor-fixture"))]
 #[path = "probe_tests/managed_vulkan_tests.rs"]
 mod managed_vulkan_tests;
+
+#[cfg(test)]
+#[path = "probe_tests/conformance_tests.rs"]
+mod conformance_tests;

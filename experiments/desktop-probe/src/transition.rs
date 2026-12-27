@@ -23,7 +23,8 @@ pub struct PoseLeaf {
     pub phase: Duration,
 }
 
-/// Blends the accumulated pose toward `to` by `smoothstep(elapsed / duration)`.
+/// Blends the accumulated pose toward `to` by [`BlendStage::weight`]. Properties
+/// that cannot blend switch at [`BlendStage::uses_to`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlendStage {
     pub to: PoseLeaf,
@@ -31,7 +32,22 @@ pub struct BlendStage {
     pub duration: Duration,
 }
 
+/// Eases from 0 to 1 with no slope at either end.
+pub(crate) fn smoothstep(x: f64) -> f64 {
+    let x = x.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
 impl BlendStage {
+    /// Share of `to` in the blend, exactly 0 and 1 at the ends. Presenters must
+    /// use this curve; how they blend two poses with it is their own.
+    pub fn weight(self) -> f32 {
+        if self.elapsed >= self.duration {
+            return 1.0;
+        }
+        smoothstep(self.elapsed.as_secs_f64() / self.duration.as_secs_f64()) as f32
+    }
+
     /// Exact midpoint at which every discrete property takes the `to` side.
     /// Presenters must use the same integer test.
     pub fn uses_to(self) -> bool {
@@ -39,7 +55,7 @@ impl BlendStage {
     }
 }
 
-/// A transition in progress, folded left to right over
+/// A transition in progress, folded left to right from `base` over
 /// `stages[..stage_count]`, which are `Some`; the rest are `None`. The last
 /// stage's target is the selection's own pose and phase.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

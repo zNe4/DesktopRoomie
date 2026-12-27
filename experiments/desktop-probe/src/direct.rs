@@ -16,6 +16,8 @@ use crate::{
 
 /// Host-owned, checked X11 window. The presenter may borrow it for WSI until
 /// shutdown and must stop using it and release its own connection there.
+/// `extent` is the canvas, fixed for the whole run. Its bottom edge stands on
+/// the floor, so the presenter's content places the feet.
 #[derive(Clone, Copy, Debug)]
 pub struct NativeTarget<'a> {
     pub display: &'a str,
@@ -28,10 +30,14 @@ pub struct NativeTarget<'a> {
 }
 
 /// One sample of the intended pose on this target. Each byte is the maximum
-/// composited alpha of an aligned 2×2 client-pixel block.
+/// composited alpha of an aligned 2×2 client-pixel block, top row first. It
+/// must match what was drawn for `capture`: the host takes clicks there.
 pub struct AlphaSample {
+    /// The capture the sample was requested for.
     pub capture: Capture,
+    /// Exactly half the canvas in each direction.
     pub extent: [u32; 2],
+    /// Bytes per row: the width, or up to the next multiple of 256.
     pub stride: usize,
     pub bytes: Vec<u8>,
 }
@@ -40,28 +46,55 @@ pub struct AlphaSample {
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, PartialEq, Eq)]
 pub enum Present {
+    /// Shown. A step returns its submission, a repeated frame returns `None`.
     Returned(Option<Submission>),
+    /// Nothing was shown and nothing changed. The host asks again shortly; a
+    /// second refusal in a row is an error.
     Retry,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Submission {
+    /// Exactly the capture of the step.
     pub pose: Capture,
+    /// When the alpha sample was submitted, during this call. Present if and
+    /// only if the step asked for a sample.
     pub alpha_submitted_at: Option<Instant>,
 }
 
-/// Invoked only by the owner. A presenter keeps its own X11 connection and
-/// cannot read desktop events or issue host mutations through this interface.
+/// What a rendering backend implements. Invoked only by the owner. A presenter
+/// keeps its own X11 connection and cannot read desktop events or issue host
+/// mutations through this interface.
+///
+/// The host calls `prepare` once, then `capabilities`, then any of the others,
+/// and `shutdown` last. Every call must return promptly, since the host answers
+/// nothing meanwhile. An error or a panic stops the host.
+///
+/// The host decides what is shown, and the presenter how it looks. How it
+/// loads, poses, blends and renders its content is its own, as long as each
+/// frame shows its [`Selection`].
 pub trait Presenter {
+    /// What this character can do. It never changes after `prepare`. `None`
+    /// refuses semantic presentation.
     fn capabilities(&self) -> Option<Capabilities> {
         None
     }
+    /// Load everything and submit the alpha sample of `capture`, without being
+    /// asked for it. The host waits up to 2 s for that sample before it shows
+    /// the window.
     fn prepare(&mut self, target: NativeTarget<'_>, capture: Capture) -> Result<(), HostError>;
+    /// The outstanding sample once it is ready, without waiting for it. At most
+    /// one is outstanding. After `prepare`, one is due 500 ms from its
+    /// submission.
     fn poll_alpha(&mut self) -> Result<Option<AlphaSample>, HostError>;
+    /// Draw the step, or without one repeat the last frame unchanged.
     fn present(&mut self, step: Option<RenderStep>) -> Result<Present, HostError>;
+    /// Stop using the window and release everything that refers to it.
     fn shutdown(&mut self) -> Result<(), HostError>;
-    /// Pure data-driven reaction resolution (package v3). The host calls it at
-    /// most once per admission, after admissibility, and owns every cooldown.
+    /// Answer a trigger from the character's rules. The host calls it at most
+    /// once per admission, after admissibility, and owns every cooldown. It
+    /// must be pure: the same input gives the same answer. Delegate it to
+    /// [`ReactionTable::resolve`], the one shared choice.
     fn resolve_reaction(
         &self,
         _trigger: ReactionTrigger,
@@ -82,6 +115,10 @@ pub use crate::intentional::{
 pub use crate::overlay::{
     ChannelMask, OverlayHandle, OverlaySample, OverlaySamples, OverlayTiming, PoseChannels,
     ResolvedOverlay, ResolvedOverlays, MAX_OVERLAYS, MAX_OVERLAY_CHANNELS,
+};
+pub use crate::reaction::{
+    ReactionCandidates, ReactionEffect, ReactionPerformance, ReactionRule, ReactionTable,
+    MAX_REACTION_COOLDOWN, MAX_REACTION_DURATION, MAX_REACTION_RULES, MAX_REACTION_WEIGHT,
 };
 pub use crate::transition::{
     BlendStage, PoseLeaf, TransitionExpr, MAX_TRANSITION_DURATION, MAX_TRANSITION_LEAVES,
@@ -379,6 +416,7 @@ enum ClientTransform {
 }
 
 impl Capture {
+    /// Present on every capture in semantic presentation, and on none otherwise.
     pub fn selection(self) -> Option<Selection> {
         self.selection
     }
@@ -410,11 +448,13 @@ impl Capture {
 }
 
 /// A scheduled submission, admitted by the host. A zero delta samples the
-/// retained pose. An ordinary redraw has no step.
+/// retained pose, with an unchanged selection. An ordinary redraw has no step.
 #[derive(Clone, Copy, Debug)]
 pub struct RenderStep {
     pub delta: Duration,
+    /// The frame to draw; its [`Capture::selection`] says what it shows.
     pub pose: Capture,
+    /// Submit an alpha sample of this frame. None is outstanding.
     pub sample: bool,
 }
 

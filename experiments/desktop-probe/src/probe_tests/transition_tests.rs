@@ -1042,3 +1042,24 @@ fn authored_short_blends_keep_the_first_outgoing_frame_at_each_rate() {
         }
     }
 }
+
+#[test]
+fn a_stage_eases_from_exactly_zero_to_exactly_one() {
+    let weight = |elapsed, duration| {
+        BlendStage {
+            to: PoseLeaf {
+                pose: Pose::Idle,
+                phase: Duration::ZERO,
+            },
+            elapsed: Duration::from_millis(elapsed),
+            duration: Duration::from_millis(duration),
+        }
+        .weight()
+    };
+    let expected = [0.0, 0.15625, 0.5, 0.84375, 1.0, 1.0];
+    assert_eq!(
+        [0, 50, 100, 150, 200, 250].map(|ms| weight(ms, 200)),
+        expected
+    );
+    assert_eq!(weight(0, 0), 1.0);
+}

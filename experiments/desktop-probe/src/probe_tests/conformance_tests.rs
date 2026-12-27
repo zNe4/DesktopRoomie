@@ -1,0 +1,502 @@
+//! OI-046: a complete synthetic presenter over the host's own capability check,
+//! admission, clock, selection, submission check and click region. Only the X
+//! server and its turn are absent. It draws a box and knows no asset format, so
+//! nothing here is evidence that a backend renders correctly.
+use super::*;
+// By name too: a test feature adds another `Capture` to the crate root.
+use crate::direct::{Capture, *};
+use crate::geometry::{Point, ValidOriginBounds};
+use crate::intentional::{ActionOrigin, Admission, AdmitOutcome, Command, Intentional, Rejection};
+use crate::presentation::ClientExtent;
+
+const EDGE: u32 = 380;
+const PERIOD: Duration = Duration::from_millis(16);
+fn ms(v: u64) -> Duration {
+    Duration::from_millis(v)
+}
+
+/// The declared overlay, and its handle.
+const GLOW: OverlayTiming = OverlayTiming::Faded {
+    duration: Duration::from_millis(400),
+    fade_in: Duration::from_millis(100),
+    fade_out: Duration::from_millis(100),
+};
+const GLOW_HANDLE: OverlayHandle = OverlayHandle(0);
+/// Performances, by handle.
+const PET: ReactionHandle = ReactionHandle(1);
+const POKED: ReactionHandle = ReactionHandle(2);
+
+struct Synthetic {
+    caps: Capabilities,
+    table: Option<ReactionTable>,
+    intended: Option<Capture>,
+    previous: Option<Capture>,
+    pending: Option<Capture>,
+    /// Every newly drawn selection, with the strengths of its blend and glow.
+    shown: Vec<(Selection, [f32; 2])>,
+    fault: Option<Fault>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fault {
+    /// Returns the previous capture instead of the one it was given.
+    StaleCapture,
+    /// Ignores the request for an alpha sample.
+    NoSample,
+    /// Submits a sample that nobody asked for.
+    UnaskedSample,
+    /// Returns nothing for a step, as if it repeated a frame.
+    NoSubmission,
+    /// Answers with the sample of another frame.
+    StaleAlpha,
+    /// Samples the canvas at full instead of half size.
+    FullSizeAlpha,
+    Panics,
+}
+
+impl Synthetic {
+    fn new(mut caps: Capabilities, table: Option<ReactionTable>) -> Self {
+        if let Some(table) = &table {
+            table.declare(&mut caps);
+        }
+        Self {
+            caps,
+            table,
+            intended: None,
+            previous: None,
+            pending: None,
+            shown: vec![],
+            fault: None,
+        }
+    }
+    fn declared(&self, pose: Pose) -> bool {
+        let c = &self.caps;
+        match pose {
+            Pose::Idle => true,
+            Pose::Held => c.held_pins.is_some(),
+            Pose::Walk => c.walk_edges_per_second.is_some(),
+            Pose::Sitting => c.posture.is_some(),
+            Pose::SitDown => c.posture.is_some_and(|p| p.sit_down.is_some()),
+            Pose::StandUp => c.posture.is_some_and(|p| p.stand_up.is_some()),
+            // Its table answers `Pet`, by rule or with the bound performance.
+            Pose::Pet => c.pet.is_some() && !c.reactions,
+            Pose::Airborne => c.physical.airborne.is_some(),
+            Pose::Land => c.physical.land.is_some(),
+            Pose::Reaction(handle) => c.reactions && [PET, POKED].contains(&handle),
+        }
+    }
+    /// The host's half of the contract, refused strictly. Returns the strengths
+    /// a renderer would apply, from the shared curves alone.
+    fn check(&self, s: &Selection) -> [f32; 2] {
+        assert!(self.declared(s.pose), "undeclared {s:?}");
+        assert!(s.view == View::Front || s.pose == Pose::Walk, "{s:?}");
+        if let Some(t) = &s.transition {
+            let stages = &t.stages[..usize::from(t.stage_count)];
+            assert!(self.declared(t.base.pose));
+            for stage in stages {
+                let stage = stage.expect("dense stages");
+                assert!(self.declared(stage.to.pose) && stage.elapsed < stage.duration);
+            }
+            let top = stages.last().unwrap().unwrap().to;
+            assert_eq!((top.pose, top.phase), (s.pose, s.phase));
+        }
+        if let Some(w) = s.pin_weight {
+            assert!(self.caps.held_pins.is_some() && w <= 1_000_000 && s.view == View::Front);
+        }
+        assert!(s.pose != Pose::Held || s.pin_weight == Some(1_000_000));
+        for (channel, o) in s.overlays.iter().enumerate() {
+            assert!(o.is_none() || channel < usize::from(self.caps.overlay_channels));
+            assert!(o.is_none_or(|o| o.handle == GLOW_HANDLE && s.view == View::Front));
+        }
+        let top = |t: TransitionExpr| t.stages[usize::from(t.stage_count) - 1].unwrap();
+        let blend = s.transition.map_or(1.0, |t| top(t).weight());
+        let glow = s.overlays[0].map_or(0.0, |o| GLOW.weight(o.elapsed, o.released));
+        assert!((0.0..=1.0).contains(&blend) && (0.0..=1.0).contains(&glow));
+        [blend, glow]
+    }
+}
+
+impl Presenter for Synthetic {
+    fn capabilities(&self) -> Option<Capabilities> {
+        Some(self.caps)
+    }
+    fn prepare(&mut self, _: NativeTarget<'_>, capture: Capture) -> Result<(), HostError> {
+        (self.intended, self.pending) = (Some(capture), Some(capture));
+        Ok(())
+    }
+    fn poll_alpha(&mut self) -> Result<Option<AlphaSample>, HostError> {
+        let mut capture = self.pending.take().expect("one pending sample");
+        // She stands on the side of the canvas she faces.
+        let right = capture.selection().expect("semantic").facing == Facing::Right;
+        if self.fault == Some(Fault::StaleAlpha) {
+            capture = self.previous.expect("a frame before this one");
+        }
+        let half = match self.fault {
+            Some(Fault::FullSizeAlpha) => EDGE,
+            _ => EDGE / 2,
+        };
+        let bytes = (0..half * half)
+            .map(|i| {
+                if (i % half >= half / 2) == right {
+                    255
+                } else {
+                    0
+                }
+            })
+            .collect();
+        Ok(Some(AlphaSample {
+            capture,
+            extent: [half; 2],
+            stride: half as usize,
+            bytes,
+        }))
+    }
+    fn present(&mut self, step: Option<RenderStep>) -> Result<Present, HostError> {
+        let Some(step) = step else {
+            return Ok(Present::Returned(None));
+        };
+        let old = self.intended.unwrap();
+        assert!(step.pose.follows(old, step.delta));
+        let selection = step.pose.selection().expect("semantic");
+        if step.delta.is_zero() {
+            assert_eq!(
+                Some(selection),
+                old.selection(),
+                "a resample keeps the selection"
+            );
+        } else {
+            let strengths = self.check(&selection);
+            self.shown.push((selection, strengths));
+        }
+        self.previous = Some(old);
+        self.intended = Some(step.pose);
+        if step.sample {
+            assert!(self.pending.replace(step.pose).is_none(), "one sample slot");
+        }
+        let mut submission = Submission {
+            pose: step.pose,
+            alpha_submitted_at: step.sample.then(Instant::now),
+        };
+        match self.fault {
+            Some(Fault::StaleCapture) => submission.pose = old,
+            Some(Fault::NoSample) => submission.alpha_submitted_at = None,
+            Some(Fault::UnaskedSample) => submission.alpha_submitted_at = Some(Instant::now()),
+            Some(Fault::NoSubmission) => return Ok(Present::Returned(None)),
+            Some(Fault::Panics) => panic!("synthetic fault"),
+            Some(Fault::StaleAlpha | Fault::FullSizeAlpha) | None => {}
+        }
+        Ok(Present::Returned(Some(submission)))
+    }
+    fn shutdown(&mut self) -> Result<(), HostError> {
+        Ok(())
+    }
+    fn resolve_reaction(
+        &self,
+        trigger: ReactionTrigger,
+        ctx: ReactionContext,
+        seed: u64,
+        cooling: &dyn Fn(ReactionRuleId) -> bool,
+    ) -> Result<ReactionResolution, HostError> {
+        Ok(self
+            .table
+            .as_ref()
+            .map_or(ReactionResolution::NoMatch, |t| {
+                t.resolve(trigger, ctx, seed, cooling)
+            }))
+    }
+}
+
+struct Seam {
+    p: Synthetic,
+    body: DirectBody,
+    intent: Intentional,
+    elapsed: Duration,
+}
+impl Seam {
+    fn start(mut p: Synthetic) -> Result<Self, HostError> {
+        let extent = ClientExtent::new(Size::new(EDGE, EDGE)).unwrap();
+        let now = Instant::now();
+        let mut body = DirectBody::new(extent, 1, Settings::default(), now);
+        let capture = body.initial_capture().with_selection(Selection::default());
+        let target = NativeTarget {
+            display: ":0",
+            screen: 0,
+            root: 1,
+            window: 2,
+            depth: 32,
+            visual: 3,
+            extent,
+        };
+        p.prepare(target, capture)?;
+        let caps = p.capabilities().unwrap();
+        caps.validate()?;
+        let speed = caps.speed(EDGE, 1.0, PERIOD)?;
+        let intent = Intentional::new(speed, PERIOD, caps, 7).with_transitions(ms(250));
+        body.prepared(capture, now);
+        body.note_poll(p.poll_alpha()?, Instant::now())?;
+        body.apply_sample(Instant::now, |_| Ok(()))?;
+        body.startup_sample_deadline = None;
+        let began = Instant::now();
+        body.finish_present(p.present(None)?, None, began, Instant::now())?;
+        Ok(Self {
+            p,
+            body,
+            intent,
+            elapsed: Duration::ZERO,
+        })
+    }
+    fn frame(&mut self) -> Result<Selection, HostError> {
+        self.elapsed += PERIOD;
+        let mut step = self
+            .body
+            .step(self.elapsed, PERIOD, PERIOD)?
+            .expect("coverage");
+        let size = Size::new(EDGE, EDGE);
+        let at = step.pose.pose_time();
+        let s = held::stage(
+            &mut self.intent,
+            None,
+            size,
+            PERIOD,
+            at,
+            step.delta,
+            self.elapsed,
+        )?;
+        step.pose = step.pose.with_selection(s);
+        let began = Instant::now();
+        let outcome = call("present", || self.p.present(Some(step)))?;
+        let returned = Instant::now();
+        self.body
+            .finish_present(outcome, Some((step, self.elapsed)), began, returned)?;
+        self.intent.returned(s, at, returned)?;
+        if self.body.poll_at(Instant::now()).is_some() {
+            self.body.note_poll(self.p.poll_alpha()?, Instant::now())?;
+            self.body.apply_sample(Instant::now, |_| Ok(()))?;
+        }
+        Ok(s)
+    }
+    fn run(&mut self, frames: usize) {
+        for _ in 0..frames {
+            self.frame().unwrap();
+        }
+    }
+    fn admit(&mut self, command: Command, origin: ActionOrigin) -> AdmitOutcome {
+        let host = Admission {
+            origin: Point::new(0, 0),
+            bounds: ValidOriginBounds::new(-900, 900, -900, 900),
+            ground: false,
+            paused: false,
+            ready: true,
+        };
+        let mut resolve = reaction_resolver(Some(&self.p));
+        self.intent
+            .admit(command, origin, host, &mut resolve)
+            .unwrap()
+    }
+    fn saw(&self, pose: Pose) -> bool {
+        self.p.shown.iter().any(|(s, _)| s.pose == pose)
+    }
+}
+
+fn rich() -> Synthetic {
+    let none = PerformanceTransitions::default();
+    let mask = ChannelMask(1);
+    let play = |handle| ReactionPerformance {
+        handle,
+        duration: ms(300),
+        channels: mask,
+        transitions: none,
+    };
+    let rule = |trigger, effect| ReactionRule {
+        trigger,
+        posture: None,
+        ground: None,
+        origin: None,
+        weight: 1,
+        cooldown: ms(600_000),
+        effect,
+    };
+    let mut glow = [None; MAX_OVERLAY_CHANNELS];
+    glow[0] = Some(ResolvedOverlay {
+        handle: GLOW_HANDLE,
+        channel: 0,
+        timing: GLOW,
+    });
+    let rules = vec![
+        rule(
+            ReactionTrigger::Poke,
+            ReactionEffect::Performance(play(POKED)),
+        ),
+        rule(ReactionTrigger::IdleCue, ReactionEffect::Overlays(glow)),
+    ];
+    let caps = Capabilities {
+        springs: std::array::from_fn(|i| {
+            (i < 2).then_some(crate::held::Spring {
+                hz: 2.0,
+                damping: 0.5,
+                vertical: i == 1,
+            })
+        }),
+        held_pins: Some([[190, 40], [189, 40]]),
+        walk_edges_per_second: Some(0.5),
+        // Standing up has no animation of its own.
+        posture: Some(PostureDurations {
+            sit_down: Some(ms(300)),
+            stand_up: None,
+        }),
+        pet: Some(ms(300)),
+        transitions: true,
+        overlay_channels: 1,
+        pose_channels: PoseChannels {
+            idle: mask,
+            sitting: mask,
+            ..PoseChannels::NONE
+        },
+        physical: Physical {
+            airborne: Some(Airborne {
+                transitions: none,
+                throw: Throw {
+                    gravity: 2400,
+                    launch_strength: 4000,
+                },
+            }),
+            land: Some(Landing {
+                duration: ms(400),
+                transitions: none,
+            }),
+        },
+        ..Capabilities::IDLE
+    };
+    let table = ReactionTable::new(rules, Some(play(PET)), true).unwrap();
+    Synthetic::new(caps, Some(table))
+}
+
+#[test]
+fn a_rich_presenter_takes_part_in_every_shared_behavior() {
+    use ActionOrigin::{Developer, Popup, Routine};
+    let mut s = Seam::start(rich()).unwrap();
+    let accepted = |o| assert!(matches!(o, AdmitOutcome::Accepted(_)), "{o:?}");
+    // The strengths seen since the start: some partial ones, and the end.
+    let eased = |s: &Seam, which: usize, end: f32| {
+        let seen = || s.p.shown.iter().map(|(_, strengths)| strengths[which]);
+        assert!(seen().any(|w| 0.0 < w && w < 1.0) && seen().any(|w| w == 1.0));
+        assert_eq!(seen().next_back(), Some(end));
+    };
+    s.run(5);
+    let cue = s.admit(Command::IdleCue, Routine);
+    assert!(matches!(cue, AdmitOutcome::Expressed(_)), "{cue:?}");
+    s.run(40);
+    eased(&s, 1, 0.0);
+    accepted(s.admit(Command::Poke, Developer));
+    s.run(40);
+    assert!(s.saw(Pose::Reaction(POKED)));
+    eased(&s, 0, 1.0);
+    // The only Poke rule cools down; Pet falls back to the bound performance.
+    assert_eq!(
+        s.admit(Command::Poke, Developer),
+        AdmitOutcome::Rejected(Rejection::OnCooldown)
+    );
+    accepted(s.admit(Command::Pet, Popup));
+    s.run(40);
+    assert!(s.saw(Pose::Reaction(PET)) && !s.saw(Pose::Pet));
+    accepted(s.admit(Command::Walk(Point::new(0, -500)), Developer));
+    s.run(5);
+    let (last, _) = s.p.shown.last().unwrap();
+    assert_eq!((last.pose, last.view), (Pose::Walk, View::Back));
+    accepted(s.admit(Command::Stop, Developer));
+    s.run(30);
+    accepted(s.admit(Command::Sit, Developer));
+    s.run(60);
+    assert!(s.saw(Pose::SitDown) && s.saw(Pose::Sitting));
+    accepted(s.admit(Command::Stand, Developer));
+    s.run(30);
+    assert!(!s.saw(Pose::StandUp));
+    // Carried, thrown to the right, landed.
+    assert_eq!(s.intent.acquire().unwrap(), Some([190, 40]));
+    s.run(5);
+    assert!(s.saw(Pose::Held) && s.intent.throwable());
+    s.intent.launch(1).unwrap();
+    s.run(10);
+    s.intent.land().unwrap();
+    s.run(60);
+    assert!(s.saw(Pose::Airborne));
+    // Every finite pose was drawn at exactly its declared end.
+    for (pose, end) in [
+        (Pose::Reaction(POKED), ms(300)),
+        (Pose::Reaction(PET), ms(300)),
+        (Pose::SitDown, ms(300)),
+        (Pose::Land, ms(400)),
+    ] {
+        let phases = (s.p.shown.iter()).filter_map(|(s, _)| (s.pose == pose).then_some(s.phase));
+        assert_eq!(phases.max(), Some(end), "{pose:?}");
+    }
+    let last = s.frame().unwrap();
+    assert_eq!((last.pose, last.facing), (Pose::Idle, Facing::Right));
+    // Clicks now land on the half of the canvas she was drawn on.
+    let spans = s.body.region().unwrap().spans();
+    let edge = EDGE as i32;
+    assert!(spans
+        .iter()
+        .all(|r| (r.start_x, r.end_x) == (edge / 2, edge)));
+    assert_eq!(spans.len(), EDGE as usize);
+}
+
+#[test]
+fn an_idle_only_presenter_is_complete() {
+    let mut s = Seam::start(Synthetic::new(Capabilities::IDLE, None)).unwrap();
+    s.run(5);
+    let host = ActionOrigin::Developer;
+    for command in [
+        Command::Pet,
+        Command::Poke,
+        Command::Sit,
+        Command::Stand,
+        Command::Walk(Point::new(9, 0)),
+    ] {
+        assert_eq!(
+            s.admit(command, host),
+            AdmitOutcome::Rejected(Rejection::Unsupported),
+            "{command:?}"
+        );
+    }
+    let cue = s.admit(Command::IdleCue, ActionOrigin::Routine);
+    assert!(matches!(cue, AdmitOutcome::NoOp(_)), "{cue:?}");
+    assert_eq!(s.intent.menu_items(), [None, None]);
+    assert!(s.intent.acquire().unwrap().is_none() && !s.intent.can_fly());
+    s.run(30);
+    // She can still turn, with a cut.
+    assert!(matches!(
+        s.admit(Command::Turn(Facing::Right), host),
+        AdmitOutcome::Accepted(_)
+    ));
+    s.run(5);
+    assert_eq!(s.p.shown.len(), 40);
+    for (shown, _) in &s.p.shown {
+        assert_eq!((shown.pose, shown.view), (Pose::Idle, View::Front));
+        assert!(shown.transition.is_none() && shown.pin_weight.is_none());
+        assert!(shown.overlays.iter().all(Option::is_none));
+    }
+    assert_eq!(s.p.shown.last().unwrap().0.facing, Facing::Right);
+}
+
+#[test]
+fn a_presenter_that_breaks_the_frame_contract_is_refused() {
+    const SUBMISSION: &str = "did not match the admitted pose or alpha slot";
+    for (fault, refusal) in [
+        (Fault::StaleCapture, SUBMISSION),
+        (Fault::NoSample, SUBMISSION),
+        (Fault::UnaskedSample, SUBMISSION),
+        (Fault::NoSubmission, SUBMISSION),
+        (Fault::StaleAlpha, "mismatched or out-of-order provenance"),
+        (Fault::FullSizeAlpha, "incompatible extent or stride"),
+        (Fault::Panics, "panicked: synthetic fault"),
+    ] {
+        let mut s = Seam::start(rich()).unwrap();
+        s.run(5);
+        s.p.fault = Some(fault);
+        // Long enough for a frame that asks for no sample.
+        let error = (0..40).find_map(|_| s.frame().err());
+        let error = error.unwrap_or_else(|| panic!("{fault:?} went unnoticed"));
+        assert!(error.to_string().contains(refusal), "{fault:?}: {error}");
+    }
+}

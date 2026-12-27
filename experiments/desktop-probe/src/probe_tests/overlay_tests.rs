@@ -184,6 +184,39 @@ fn released(selection: Selection) -> Option<Duration> {
 }
 
 #[test]
+fn a_faded_overlay_eases_in_and_out_and_a_release_continues_from_its_strength() {
+    let full = OverlayTiming::Full { duration: ms(300) };
+    assert_eq!(full.weight(Duration::ZERO, None), 1.0);
+    let timing = OverlayTiming::Faded {
+        duration: ms(1000),
+        fade_in: ms(200),
+        fade_out: ms(400),
+    };
+    for (elapsed, released, expected) in [
+        (0, None, 0.0),
+        (50, None, 0.15625),
+        (100, None, 0.5),
+        (200, None, 1.0),
+        (600, None, 1.0),
+        (700, None, 0.84375),
+        (800, None, 0.5),
+        (1000, None, 0.0),
+        // Released halfway up, it falls from there.
+        (100, Some(100), 0.5),
+        (300, Some(100), 0.25),
+        (500, Some(100), 0.0),
+        // A release at the natural one changes nothing.
+        (800, Some(600), 0.5),
+    ] {
+        let weight = timing.weight(ms(elapsed), released.map(ms));
+        assert!(
+            (weight - expected).abs() < 1e-6,
+            "{elapsed} {released:?}: {weight}"
+        );
+    }
+}
+
+#[test]
 fn clocks_start_at_the_first_returned_frame_and_channels_free_after_the_end() {
     let mut rig = Rig::new();
     let before = rig.peek(Duration::ZERO);

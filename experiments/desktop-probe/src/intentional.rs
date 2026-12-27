@@ -8,9 +8,11 @@ use crate::geometry::{Point, ValidOriginBounds};
 use crate::overlay::{
     ChannelMask, OverlaySamples, Overlays, PoseChannels, ResolvedOverlays, MAX_OVERLAY_CHANNELS,
 };
+use crate::reaction::{MAX_REACTION_COOLDOWN, MAX_REACTION_DURATION, MAX_REACTION_RULES};
 use crate::transition::{Committed, PoseLeaf, Transition, TransitionExpr};
 use crate::HostError;
 
+/// A direction on the screen. Changing it is a cut, never a blend.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Facing {
     #[default]
@@ -18,13 +20,18 @@ pub enum Facing {
     Right,
 }
 
+/// Changing the view is a cut, like [`Facing`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum View {
     #[default]
     Front,
+    /// Walking away from the viewer. Selected only with [`Pose::Walk`].
     Back,
 }
 
+/// `Idle`, `Held`, `Walk`, `Sitting` and `Airborne` loop: their phase grows
+/// without limit. Every other pose is finite. Its phase stops at exactly the
+/// declared duration, and that last frame must be drawable.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Pose {
     #[default]
@@ -93,7 +100,7 @@ pub struct PerformanceTransitions {
 }
 
 impl PerformanceTransitions {
-    fn valid(self) -> bool {
+    pub(crate) fn valid(self) -> bool {
         [self.entry_ms, self.exit_ms]
             .into_iter()
             .flatten()
@@ -238,16 +245,12 @@ pub struct ResolvedReaction {
 pub enum ReactionResolution {
     Resolved(ResolvedReaction),
     Overlays(ResolvedOverlays),
+    /// Every matching rule is cooling down, whether or not its channels are free.
     OnCooldown,
     /// At least one skipped rule lacked only an available overlay channel.
     Busy,
     NoMatch,
 }
-
-/// Host bounds on presenter-resolved reactions. Violations fail closed.
-pub(crate) const MAX_REACTION_DURATION: Duration = Duration::from_secs(60);
-pub(crate) const MAX_REACTION_COOLDOWN: Duration = Duration::from_secs(600);
-pub(crate) const MAX_REACTION_RULES: u32 = 64;
 
 /// The single resolver call made inside `Intentional::admit`. The owner wraps
 /// the presenter in `direct::call("reaction", ...)`.
@@ -270,14 +273,24 @@ pub(crate) fn no_reactions(
     Ok(ReactionResolution::NoMatch)
 }
 
+/// Everything one frame shows. The presenter draws exactly this, with no clock,
+/// easing or memory of behavior of its own. The host selects only what
+/// [`Capabilities`] declares; anything else is an error to return, never a
+/// reason to draw something different.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Selection {
+    /// Secondary motion while `pin_weight` is present.
     pub response: crate::held::Response,
+    /// Millionths, present only during Held and its release. At 1 000 000 the
+    /// hand is on the declared pin. Below that, the whole drawing is shifted
+    /// by that share of the distance from the hand to the pin.
     pub pin_weight: Option<u32>,
+    /// Names the selection. It carries nothing to draw.
     pub id: u64,
     pub pose: Pose,
     pub facing: Facing,
     pub view: View,
+    /// Time played in `pose`. See [`Pose`] for loops and ends.
     pub phase: Duration,
     /// Present only while a transition toward `pose` is in progress.
     pub transition: Option<TransitionExpr>,
@@ -285,17 +298,29 @@ pub struct Selection {
     pub overlays: OverlaySamples,
 }
 
+/// What the presenter promises to draw. Only a front `Idle` is required: an
+/// absent ability is never selected. Declaring one promises every selection
+/// described on [`Selection`] and [`Pose`] for it.
 #[derive(Clone, Copy, Debug)]
 pub struct Capabilities {
-    /// Client pixel indices, left then right.
+    /// Followers of the carried hand, sampled in [`crate::held::Response`] at
+    /// the same index. They need `held_pins`.
     pub springs: [Option<crate::held::Spring>; 8],
+    /// Where the hand is during Held: canvas pixels from the top left, first
+    /// facing left, then right, inside the canvas. Needs `transitions`.
+    /// Absent: this character is not carried by the hand.
     pub held_pins: Option<[[i32; 2]; 2]>,
+    /// Canvas widths per second, matching the authored steps. Declaring it
+    /// promises [`View::Back`] as well as `Front`, by whatever means: a
+    /// separate drawing, a turned model or a camera.
     /// Absent: this character does not walk.
     pub walk_edges_per_second: Option<f64>,
     /// Absent: this character does not sit.
     pub posture: Option<PostureDurations>,
+    /// Length of the bound pet performance, if there is one.
     pub pet: Option<Duration>,
-    /// The presenter implements data-driven reaction resolution (package v3).
+    /// The presenter resolves reactions. [`crate::direct::ReactionTable::declare`]
+    /// sets this and the five flags below, so they agree with the choice.
     pub reactions: bool,
     /// At least one admitted `idle_cue` rule admits standing routine context.
     pub idle_cue_standing: bool,
@@ -311,7 +336,8 @@ pub struct Capabilities {
     pub stroke_pet: bool,
     /// The presenter evaluates `Selection::transition`.
     pub transitions: bool,
-    /// Declared overlay channels, at most eight. Zero disables overlays.
+    /// Declared overlay channels, at most eight. Zero disables overlays; more
+    /// need `reactions`.
     pub overlay_channels: u8,
     pub pose_channels: PoseChannels,
     pub pose_transitions: PoseTransitions,
@@ -327,6 +353,26 @@ pub struct PostureDurations {
 }
 
 impl Capabilities {
+    /// A character who only stands there: every optional ability is absent.
+    pub const IDLE: Self = Self {
+        springs: [None; 8],
+        held_pins: None,
+        walk_edges_per_second: None,
+        posture: None,
+        pet: None,
+        reactions: false,
+        idle_cue_standing: false,
+        idle_cue_sitting: false,
+        seated_pet: false,
+        standing_pet: false,
+        stroke_pet: false,
+        transitions: false,
+        overlay_channels: 0,
+        pose_channels: PoseChannels::NONE,
+        pose_transitions: PoseTransitions::NONE,
+        physical: Physical::NONE,
+    };
+
     pub(crate) fn validate(self) -> Result<(), HostError> {
         for s in self.springs.iter().flatten() {
             if self.held_pins.is_none()
