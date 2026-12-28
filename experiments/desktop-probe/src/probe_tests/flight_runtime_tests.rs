@@ -114,7 +114,7 @@ impl Rig {
         );
         let mut routine = autonomy::QuietRoutine::new(1);
         routine.settled(0, START);
-        r.routine = Some(routine);
+        r.brain.routine = Some(routine);
         r.preferences = Some(settings::Preferences::load(
             std::env::temp_dir().join("missing-roomie-flight/settings.conf"),
             false,
@@ -142,7 +142,7 @@ impl Rig {
     }
 
     fn home(&self) -> Option<Point> {
-        self.r.routine.as_ref().unwrap().anchor()
+        self.r.brain.routine.as_ref().unwrap().anchor()
     }
 
     /// One positive returned frame.

@@ -52,7 +52,7 @@ fn admit(
     else {
         panic!("expected action admission")
     };
-    if let Some(routine) = &mut runtime.routine {
+    if let Some(routine) = &mut runtime.brain.routine {
         if source == ActionOrigin::Routine {
             routine.accepted(id, command);
         }
@@ -302,7 +302,7 @@ fn popup_selection_interrupts_routine_walk_sit_and_stand_and_developer_walk_with
 fn dismissal_returns_committed_pose_and_arms_new_grace() {
     let now = Instant::now();
     let (mut runtime, mut window) = semantic(now);
-    runtime.routine = Some(autonomy::QuietRoutine::new(3));
+    runtime.brain.routine = Some(autonomy::QuietRoutine::new(3));
     admit(&mut runtime, &window, Command::Sit, ActionOrigin::Routine);
     return_selection(&mut runtime, PERIOD, now);
     assert_eq!(
@@ -329,7 +329,7 @@ fn dismissal_returns_committed_pose_and_arms_new_grace() {
 fn popup_admits_return_of_the_committed_pose_without_admitting_the_routine() {
     let now = Instant::now();
     let (mut runtime, mut window) = semantic(now);
-    runtime.routine = Some(autonomy::QuietRoutine::new(3));
+    runtime.brain.routine = Some(autonomy::QuietRoutine::new(3));
     let id = admit(&mut runtime, &window, Command::Sit, ActionOrigin::Routine);
     assert_eq!(
         return_selection(&mut runtime, PERIOD, now),
@@ -617,7 +617,7 @@ fn strokes_never_supersede_a_developer_walk() {
 fn routine_has_no_deadline_for_gravity_manual_sitting_or_control_debt_and_rearms_when_ready() {
     let now = Instant::now();
     let (mut runtime, mut window) = semantic(now);
-    runtime.routine = Some(autonomy::QuietRoutine::new(2));
+    runtime.brain.routine = Some(autonomy::QuietRoutine::new(2));
     runtime.ground = MovementSettings::new(MovementMode::Ground, None, Some(10))
         .unwrap()
         .ground();
@@ -765,13 +765,13 @@ fn stroke_motion_checks_native_provenance_and_committed_hit_region() {
 fn confirmed_owner_placement_and_drag_reanchor_once_without_workspace_drift() {
     let now = Instant::now();
     let (mut runtime, mut window) = semantic(now);
-    runtime.routine = Some(autonomy::QuietRoutine::new(2));
+    runtime.brain.routine = Some(autonomy::QuietRoutine::new(2));
     let home = window.confirmed_origin();
     let at = |runtime: &mut ProbeRuntime, window: &ManagedProbeWindow, desktop| {
         runtime
             .routine_turn(window, BOUNDS, desktop, false, now, None)
             .unwrap();
-        runtime.routine.as_ref().unwrap().anchor()
+        runtime.brain.routine.as_ref().unwrap().anchor()
     };
     assert_eq!(at(&mut runtime, &window, 0), Some(home));
     let target = Point::new(140, 100);
@@ -820,8 +820,9 @@ fn confirmed_owner_placement_and_drag_reanchor_once_without_workspace_drift() {
 fn walk_refusal_inhibition_uses_genuine_bounds_changes_or_confirmed_placement() {
     let now = Instant::now();
     let (mut runtime, mut window) = semantic(now);
-    runtime.routine = Some(autonomy::QuietRoutine::new(2));
-    let inhibited = |runtime: &ProbeRuntime| runtime.routine.as_ref().unwrap().walk_inhibited();
+    runtime.brain.routine = Some(autonomy::QuietRoutine::new(2));
+    let inhibited =
+        |runtime: &ProbeRuntime| runtime.brain.routine.as_ref().unwrap().walk_inhibited();
     let home = window.confirmed_origin();
     runtime
         .routine_turn(&window, BOUNDS, 0, false, now, None)
@@ -867,12 +868,15 @@ fn walk_refusal_inhibition_uses_genuine_bounds_changes_or_confirmed_placement() 
         1,
     );
     assert!(!inhibited(&runtime));
-    assert_eq!(runtime.routine.as_ref().unwrap().anchor(), Some(home));
+    assert_eq!(runtime.brain.routine.as_ref().unwrap().anchor(), Some(home));
     fail_walk(&mut runtime, &mut window, now + PERIOD * 3);
     let settled = window.confirmed_origin();
     runtime.finish_drag_placement(&window, settled, now + PERIOD * 4);
     assert!(!inhibited(&runtime));
-    assert_eq!(runtime.routine.as_ref().unwrap().anchor(), Some(settled));
+    assert_eq!(
+        runtime.brain.routine.as_ref().unwrap().anchor(),
+        Some(settled)
+    );
 }
 
 // Reduced from the independent I1 review's due-decision probe.
@@ -881,7 +885,7 @@ fn due_routine_actions_complete_and_rearm_through_owner_service() {
     let start = Instant::now();
     for (seed, first_pose) in [(3, direct::Pose::Walk), (0, direct::Pose::SitDown)] {
         let (mut runtime, mut window) = semantic(start);
-        runtime.routine = Some(autonomy::QuietRoutine::new(seed));
+        runtime.brain.routine = Some(autonomy::QuietRoutine::new(seed));
         let mut now = runtime
             .routine_turn(&window, BOUNDS, 0, false, start, None)
             .unwrap()
@@ -985,7 +989,10 @@ fn due_routine_actions_complete_and_rearm_through_owner_service() {
         }
         if first_pose == direct::Pose::Walk {
             assert_ne!(window.confirmed_origin(), origin);
-            assert_eq!(runtime.routine.as_ref().unwrap().anchor(), Some(origin));
+            assert_eq!(
+                runtime.brain.routine.as_ref().unwrap().anchor(),
+                Some(origin)
+            );
         }
     }
 }
@@ -995,7 +1002,7 @@ fn due_routine_actions_complete_and_rearm_through_owner_service() {
 fn one_seed_repeats_its_written_decisions() {
     let (mut now, mut pose_time) = (Instant::now(), Duration::ZERO);
     let (mut runtime, mut window) = semantic(now);
-    runtime.routine = Some(autonomy::QuietRoutine::new(13));
+    runtime.brain.routine = Some(autonomy::QuietRoutine::new(13));
     let mut seen = Vec::new();
     while seen.len() < 24 {
         let (accepted, due) = runtime
@@ -1037,7 +1044,7 @@ fn a_press_that_interrupts_nothing_and_an_accepted_stroke_reset_the_routine() {
     for stroked in [false, true] {
         let now = Instant::now();
         let (mut runtime, mut window) = reactive(now);
-        runtime.routine = Some(autonomy::QuietRoutine::new(1));
+        runtime.brain.routine = Some(autonomy::QuietRoutine::new(1));
         let presenter = Reactor::new(&[resolved(1)]);
         admit(&mut runtime, &window, Command::Sit, ActionOrigin::Routine);
         for frame in 1..=3 {
@@ -1046,7 +1053,7 @@ fn a_press_that_interrupts_nothing_and_an_accepted_stroke_reset_the_routine() {
         let (_, due) = runtime
             .routine_turn(&window, BOUNDS, 0, false, now, Some(&presenter))
             .unwrap();
-        assert!(due.is_some() && !runtime.routine.as_ref().unwrap().reset_already());
+        assert!(due.is_some() && !runtime.brain.routine.as_ref().unwrap().reset_already());
         assert!(!runtime.intent.as_ref().unwrap().press_interrupts());
         if stroked {
             stroke_with(&mut runtime, &window, 100, now, Some(&presenter));
@@ -1054,7 +1061,7 @@ fn a_press_that_interrupts_nothing_and_an_accepted_stroke_reset_the_routine() {
         } else {
             left_press(&mut runtime, &mut window, 100, now);
         }
-        assert!(runtime.routine.as_ref().unwrap().reset_already());
+        assert!(runtime.brain.routine.as_ref().unwrap().reset_already());
     }
 }
 
@@ -1079,7 +1086,7 @@ fn the_routine_and_the_carry_work_in_every_combination() {
         };
         caps.validate().unwrap();
         runtime.intent = Some(intentional::Intentional::new(Some(100.0), PERIOD, caps, 0));
-        runtime.routine = alone.then(|| autonomy::QuietRoutine::new(3));
+        runtime.brain.routine = alone.then(|| autonomy::QuietRoutine::new(3));
         let seeds = |runtime: &ProbeRuntime| runtime.intent.as_ref().unwrap().seeds();
         let (mut now, mut pose_time) = (start, Duration::ZERO);
         let mut time = 1000;
@@ -1089,7 +1096,11 @@ fn the_routine_and_the_carry_work_in_every_combination() {
                 .unwrap();
             assert_eq!((accepted, due.is_some()), (false, alone));
             waits.extend(due.map(|due| (carries, due - now)));
-            let drawn = runtime.routine.as_ref().map(autonomy::QuietRoutine::state);
+            let drawn = runtime
+                .brain
+                .routine
+                .as_ref()
+                .map(autonomy::QuietRoutine::state);
             let [reactions, mut state] = seeds(&runtime);
 
             let at = window.confirmed_origin() + (15, 17);
@@ -1132,7 +1143,7 @@ fn the_routine_and_the_carry_work_in_every_combination() {
                 "{alone} {carries}"
             );
             assert_eq!(seeds(&runtime), [reactions, state]);
-            if let Some(routine) = &runtime.routine {
+            if let Some(routine) = &runtime.brain.routine {
                 assert!(routine.reset_already() && Some(routine.state()) == drawn);
             }
             for _ in 0..2 {
@@ -1456,7 +1467,7 @@ fn q1_standing_routine_emits_idle_cue_through_the_presenter_and_rearms() {
     let mut cued = 0;
     for seed in 0..24 {
         let (mut runtime, window) = reactive(start);
-        runtime.routine = Some(autonomy::QuietRoutine::new(seed));
+        runtime.brain.routine = Some(autonomy::QuietRoutine::new(seed));
         let presenter = Reactor::new(&[resolved(1)]);
         let due = runtime
             .routine_turn(&window, BOUNDS, 0, false, start, Some(&presenter))
@@ -1662,7 +1673,7 @@ fn body_unavailability_clears_even_without_an_action() {
 fn an_expressed_stroke_rests_the_detector_and_keeps_the_routine_walk() {
     let now = Instant::now();
     let (mut runtime, window) = expressive(now);
-    runtime.routine = Some(autonomy::QuietRoutine::new(3));
+    runtime.brain.routine = Some(autonomy::QuietRoutine::new(3));
     let walk = admit(
         &mut runtime,
         &window,
@@ -1692,7 +1703,7 @@ fn an_expressed_idle_cue_uses_one_routine_opportunity() {
     let mut expressed = 0;
     for seed in 0..24 {
         let (mut runtime, window) = expressive(start);
-        runtime.routine = Some(autonomy::QuietRoutine::new(seed));
+        runtime.brain.routine = Some(autonomy::QuietRoutine::new(seed));
         let presenter = Reactor::new(&[overlay()]);
         let turn = |runtime: &mut ProbeRuntime, at| {
             runtime

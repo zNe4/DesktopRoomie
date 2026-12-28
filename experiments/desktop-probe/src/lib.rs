@@ -787,7 +787,7 @@ fn start_body(
             let seed = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(u64::from(probe_window.window), |t| t.as_nanos() as u64);
-            runtime.routine = Some(autonomy::QuietRoutine::new(seed));
+            runtime.brain.routine = Some(autonomy::QuietRoutine::new(seed));
         }
         runtime.movement_period = launch.movement.period();
         runtime.developer_input = launch.controller.take();
@@ -1130,7 +1130,8 @@ struct ProbeRuntime {
     pet_stroke: Option<pet_gesture::PetStroke>,
     pending_pet: Option<(u64, u64)>, // Active routine Walk ID and its outstanding step number.
     left_click: Option<runtime_input::LeftClick>,
-    routine: Option<autonomy::QuietRoutine>,
+    /// What she chooses. Only its routine is optional.
+    brain: brain::Brain,
     intent_options: direct::IntentOptions,
     movement_period: Duration,
     developer_input: Option<developer_input::Controller>,
@@ -1273,6 +1274,7 @@ macro_rules! frame_host_state {
 }
 
 mod autonomy;
+mod brain;
 mod developer_input;
 mod intentional;
 mod overlay;
@@ -1308,7 +1310,7 @@ impl ProbeRuntime {
             pet_stroke: None,
             pending_pet: None,
             left_click: None,
-            routine: None,
+            brain: brain::Brain::default(),
             intent_options: direct::IntentOptions::default(),
             movement_period: movement::MovementSettings::default().period(),
             developer_input: None,
@@ -5929,7 +5931,7 @@ fn route_owner_request<C: Connection>(
         |owner, host| {
             if let Some(op) = owner.active() {
                 if user_placement(op) {
-                    if let Some(routine) = &mut host.runtime.routine {
+                    if let Some(routine) = &mut host.runtime.brain.routine {
                         routine.placement(None);
                     }
                 }
@@ -6091,7 +6093,7 @@ impl ProbeRuntime {
         status: control::Status,
     ) -> Result<(), HostError> {
         if user_placement(op) {
-            if let Some(routine) = &mut self.routine {
+            if let Some(routine) = &mut self.brain.routine {
                 routine.placement(
                     (status == control::Status::Success)
                         .then_some(op.placement.destination_desktop),
@@ -7592,7 +7594,7 @@ fn run_probe(
                             if !runtime.grip_motion(pointer, bounds, true)? {
                                 runtime.reset_intent_standing("drag started")?;
                             }
-                            if let Some(routine) = &mut runtime.routine {
+                            if let Some(routine) = &mut runtime.brain.routine {
                                 routine.placement(None);
                             }
                             if runtime.carry.active() {
@@ -8154,7 +8156,7 @@ fn run_probe(
                     }
                 }
                 if !owner.is_starting()
-                    && (runtime.pending_pet.is_some() || runtime.routine.is_some())
+                    && (runtime.pending_pet.is_some() || runtime.brain.routine.is_some())
                 {
                     // Ground/developer work may have consumed time or buffered input.
                     if let Some(event) = conn.poll_for_event_with_sequence()? {

@@ -198,7 +198,7 @@ impl ProbeRuntime {
         if self.preferences.is_some() {
             self.drag_save = Some(origin);
         }
-        if let Some(routine) = &mut self.routine {
+        if let Some(routine) = &mut self.brain.routine {
             routine.placed(origin);
         }
     }
@@ -597,7 +597,7 @@ impl ProbeRuntime {
     }
 
     pub(super) fn invalidate_routine(&mut self) {
-        if let Some(routine) = &mut self.routine {
+        if let Some(routine) = &mut self.brain.routine {
             routine.invalidate();
         }
     }
@@ -608,7 +608,7 @@ impl ProbeRuntime {
         after: ValidOriginBounds,
     ) {
         if before != after {
-            if let Some(routine) = &mut self.routine {
+            if let Some(routine) = &mut self.brain.routine {
                 routine.bounds_changed();
             }
         }
@@ -629,7 +629,7 @@ impl ProbeRuntime {
             .ground
             .as_ref()
             .is_none_or(|g| !g.needs_evaluation() && !g.falling());
-        let (Some(routine), Some(intent)) = (&mut self.routine, &mut self.intent) else {
+        let (Some(routine), Some(intent)) = (&mut self.brain.routine, &mut self.intent) else {
             return Ok((false, None));
         };
         if let Some(outcome) = intent.take_routine_terminal() {
