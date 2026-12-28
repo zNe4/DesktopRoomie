@@ -384,6 +384,28 @@ fn clicks_menus_drags_and_hiding() {
 }
 
 #[test]
+fn crossing_her_while_she_leaves_never_brings_her_back() {
+    let mut s = Scene::petted();
+    s.cross(false);
+    s.wait(800);
+    assert_eq!(s.hold(), Some(Hold::Leaving));
+    // In, along one way and out again.
+    s.cross(true);
+    s.turn();
+    assert_eq!(s.hold(), Some(Hold::Leaving));
+    for x in (35..80).step_by(3) {
+        s.motion(x, 0);
+        s.turn();
+        assert_eq!(s.hold(), Some(Hold::Leaving));
+    }
+    s.cross(false);
+    s.cross(true);
+    s.wait(100);
+    assert_eq!(s.hold(), Some(Hold::Leaving));
+    assert!(s.r.contact.is_none());
+}
+
+#[test]
 fn after_the_longest_contact_the_same_hand_has_to_leave_first() {
     let mut s = Scene::new(Some(Sustain {
         max: Some(ms(3000)),
