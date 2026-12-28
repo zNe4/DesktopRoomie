@@ -293,6 +293,10 @@ impl ProbeRuntime {
                         elapsed,
                     )?;
                     let selection = intent.attend(selection, pose_time, step.delta, &scene)?;
+                    let hand = crate::contact::hand(&self.contact);
+                    let canvas = scene.canvas();
+                    let selection =
+                        intent.touched(selection, pose_time, step.delta, hand, canvas)?;
                     step.pose = step.pose.with_selection(selection);
                 }
                 Some((step, elapsed))

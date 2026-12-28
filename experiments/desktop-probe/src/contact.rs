@@ -4,6 +4,7 @@ use std::time::Instant;
 use crate::geometry::Point;
 use crate::intentional::{Hold, Intentional, Sustain};
 use crate::pet_gesture::{dead_zone, offset, PetStroke, Seek};
+use crate::touch::Hand;
 use crate::HostError;
 
 mod replay;
@@ -18,6 +19,8 @@ pub(crate) struct Contact {
     anchor: Point,
     moved_at: Instant,
     away_since: Option<Instant>,
+    /// Where it is now, on her. Only for a performance that answers it.
+    at: Option<Point>,
 }
 
 impl Contact {
@@ -28,6 +31,7 @@ impl Contact {
             anchor: root,
             moved_at: now,
             away_since: None,
+            at: sustain.response.is_some().then_some(root),
         }
     }
 
@@ -35,6 +39,7 @@ impl Contact {
     /// pass under a resting hand.
     pub(crate) fn touch(&mut self, root: Point, now: Instant) {
         self.away_since = None;
+        self.at = self.sustain.response.is_some().then_some(root);
         let (dx, dy) = offset(self.anchor, root);
         if dx.hypot(dy) >= self.dead_zone {
             (self.anchor, self.moved_at) = (root, now);
@@ -44,6 +49,7 @@ impl Contact {
     /// It left her, or a button or the menu took it.
     pub(crate) fn away(&mut self, now: Instant) {
         self.away_since.get_or_insert(now);
+        self.at = None;
     }
 
     /// It rested or was away for too long, whichever came first.
@@ -51,6 +57,14 @@ impl Contact {
         let since = |at| now.saturating_duration_since(at);
         since(self.moved_at) >= self.sustain.still
             || (self.away_since).is_some_and(|at| since(at) >= self.sustain.away)
+    }
+}
+
+/// What the next frame may know of the hand.
+pub(crate) fn hand(contact: &Option<Contact>) -> Hand {
+    match contact {
+        None => Hand::Gone,
+        Some(contact) => contact.at.map_or(Hand::Away, Hand::At),
     }
 }
 

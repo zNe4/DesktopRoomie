@@ -12,6 +12,7 @@ use crate::overlay::{
     ChannelMask, OverlaySamples, Overlays, PoseChannels, ResolvedOverlays, MAX_OVERLAY_CHANNELS,
 };
 use crate::reaction::{MAX_REACTION_COOLDOWN, MAX_REACTION_DURATION, MAX_REACTION_RULES};
+use crate::touch::{Canvas, Hand, Stroked, Touch, TouchResponse, TouchSample};
 use crate::transition::{Committed, PoseLeaf, Track, Transition, TransitionExpr};
 use crate::HostError;
 
@@ -275,6 +276,9 @@ pub struct Sustain {
     /// Longest contact, in time played. Afterwards this hand must first leave or
     /// rest before it can start again. Absent: no limit.
     pub max: Option<Duration>,
+    /// How the hand moves her meanwhile. Declaring it promises to draw
+    /// [`Selection::touch`]. Absent: she only plays.
+    pub response: Option<TouchResponse>,
 }
 
 impl Sustain {
@@ -293,6 +297,7 @@ impl Sustain {
             && within(100, 600_000, self.still)
             && self.away <= self.still
             && (self.max).is_none_or(|max| within(1_000, 600_000, max))
+            && self.response.is_none_or(|response| response.valid())
     }
 
     fn track(&self) -> Track {
@@ -343,7 +348,7 @@ pub(crate) fn no_reactions(
 /// reason to draw something different.
 ///
 /// One frame is built in this order: the pose or its blend, `attention`,
-/// `overlays`, then the motion of being held.
+/// `touch`, `overlays`, then the motion of being held.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Selection {
     /// Secondary motion of the performance that `pin` names. Zero without one.
@@ -366,10 +371,14 @@ pub struct Selection {
     /// Where she looks because of the cursor. Only with
     /// [`Capabilities::attention`], in the front view and without a pin.
     pub attention: Option<AttentionSample>,
+    /// How the hand that strokes her moves her. Only for a performance with a
+    /// [`Sustain::response`], in the front view and without a pin. The shares of
+    /// this and of `attention` in one frame add up to at most one.
+    pub touch: Option<TouchSample>,
 }
 
-/// Frames reach the logs. This leaves `attention` out, even whether there is
-/// any, because it derives from the cursor.
+/// Frames reach the logs. This leaves `attention` and `touch` out, even whether
+/// there is any, because they derive from the cursor.
 impl std::fmt::Debug for Selection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self {
@@ -383,6 +392,7 @@ impl std::fmt::Debug for Selection {
             transition,
             overlays,
             attention: _,
+            touch: _,
         } = self;
         f.debug_struct("Selection")
             .field("response", response)
@@ -989,6 +999,8 @@ pub(crate) struct Intentional {
     brief: bool,
     overlays: Overlays,
     pub(crate) attention: Attention,
+    pub(crate) touch: Touch,
+    /// The last returned frame, without its `touch`.
     submitted: Selection,
     /// Facts of `submitted`; absent until the first positive frame returns.
     committed: Option<Committed>,
@@ -1051,6 +1063,7 @@ impl Intentional {
             brief: false,
             overlays: Overlays::default(),
             attention: Attention::default(),
+            touch: Touch::default(),
             submitted: Selection::default(),
             committed: None,
             shows_seated: false,
@@ -1152,6 +1165,7 @@ impl Intentional {
             transition: None,
             overlays: OverlaySamples::default(),
             attention: None,
+            touch: None,
         };
         self.planned_track = track;
         self.planned_exit_ms = transitions.exit_ms;
@@ -1244,6 +1258,44 @@ impl Intentional {
             let cut = selection.transition.is_none() && selection.id != self.submitted.id;
             let times = [pose_time, delta];
             selection.attention = self.attention.stage(caps, &selection, cut, times, scene)?;
+        }
+        Ok(selection)
+    }
+
+    /// Forget the hand and her answer to it, at once.
+    pub(crate) fn reset_touch(&mut self) {
+        self.touch = Touch::default();
+    }
+
+    /// Add her answer to a hand to a sampled frame. `contact` is the hand that
+    /// may keep her going.
+    pub(crate) fn touched(
+        &mut self,
+        mut selection: Selection,
+        pose_time: Duration,
+        delta: Duration,
+        contact: Hand,
+        canvas: Canvas,
+    ) -> Result<Selection, HostError> {
+        // A repeated frame is the image already drawn, and carries none.
+        if !delta.is_zero() {
+            let cut = selection.transition.is_none() && selection.id != self.submitted.id;
+            let stroked = self.sustained().and_then(|(sustain, hold)| {
+                let Pose::Reaction(handle) = self.planned.pose else {
+                    return None;
+                };
+                Some(Stroked {
+                    handle,
+                    response: sustain.response?,
+                    hand: if hold == Hold::Looping {
+                        contact
+                    } else {
+                        Hand::Gone
+                    },
+                })
+            });
+            let times = [pose_time, delta];
+            selection.touch = (self.touch).stage(stroked, &selection, cut, canvas, times)?;
         }
         Ok(selection)
     }
@@ -1834,6 +1886,8 @@ impl Intentional {
             return self.reset_standing(reason);
         }
         self.reject_deferred(reason);
+        // Her answer fades with the blend, but no longer knows a hand.
+        self.touch.forget_hand();
         if self.active.is_some() {
             self.finish(Terminal::Cancelled(reason), Instant::now());
             self.restore(self.posture)?;
@@ -1884,6 +1938,7 @@ impl Intentional {
         self.reject_deferred("held");
         self.finish(Terminal::Cancelled("held"), Instant::now());
         self.overlays.clear();
+        self.reset_touch();
         // One combined cut, including Back and interrupted release sources.
         // The first positive submission supplies the fresh pointer baseline.
         self.motion = Default::default();
@@ -1984,6 +2039,7 @@ impl Intentional {
         self.pending_hard_cut = true;
         self.transition = None;
         self.overlays.clear();
+        self.reset_touch();
         self.restore(Posture::Standing)
     }
 
@@ -2058,6 +2114,7 @@ impl Intentional {
         };
         petting.hold = if spent { Hold::Spent } else { Hold::Leaving };
         let Petting { sustain, shown, .. } = *petting;
+        self.touch.forget_hand();
         match sustain.exit.filter(|_| shown) {
             Some(exit) => self.within(exit, sustain),
             None => {
@@ -2131,6 +2188,7 @@ impl Intentional {
     }
 
     pub(crate) fn close(&mut self, fatal: bool) {
+        self.reset_touch();
         self.reject_deferred("owner closing");
         self.finish(
             if fatal {
@@ -2192,6 +2250,7 @@ impl Intentional {
         // First, so a successor selected below sees what this frame showed.
         self.overlays.returned(&selection.overlays, pose_time)?;
         self.attention.commit(pose_time);
+        self.touch.commit(pose_time);
         let planned = selection.id == self.planned.id;
         let visible_exit_ms = match selection
             .transition
@@ -2224,7 +2283,10 @@ impl Intentional {
             Pose::Reaction(_) if self.posture == Posture::Sitting => true,
             _ => self.shows_seated && selection.transition.is_some(),
         };
-        self.submitted = selection;
+        self.submitted = Selection {
+            touch: None,
+            ..selection
+        };
         // An older frame that shows another facing leaves the launch pending.
         self.launch_facing = self
             .launch_facing

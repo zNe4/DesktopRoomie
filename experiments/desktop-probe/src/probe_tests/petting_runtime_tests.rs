@@ -1,6 +1,6 @@
 //! A hand on her, through the runtime's own event handlers. Synthetic input only.
 use super::*;
-use crate::contact::tests::{table, CROWN};
+use crate::contact::tests::{table, touch_tests::RESPONSE, CROWN};
 use crate::direct::{Capture, ReactionTable, Sustain};
 use crate::intentional::Hold;
 
@@ -92,6 +92,14 @@ impl Scene {
         let Some(mut step) = step else { return };
         let intent = self.r.intent.as_mut().unwrap();
         let s = intent.sample(time, delta).unwrap();
+        // As the owner loop does for every frame.
+        let canvas = crate::touch::Canvas {
+            origin: self.w.confirmed_origin(),
+            size: self.r.committed_size().unwrap(),
+        };
+        let intent = self.r.intent.as_mut().unwrap();
+        let hand = crate::contact::hand(&self.r.contact);
+        let s = intent.touched(s, time, delta, hand, canvas).unwrap();
         step.pose = step.pose.with_selection(s);
         let scheduled = Some((step, time));
         let direct = self.r.direct.as_mut().unwrap();
@@ -186,7 +194,25 @@ impl Scene {
         self.r.intent.as_ref().unwrap().sustained().map(|s| s.1)
     }
     fn petted() -> Self {
-        let mut s = Self::new(Some(CROWN));
+        Self::petted_as(CROWN)
+    }
+    /// Petted by a hand that she answers fully.
+    fn answering() -> Self {
+        let mut s = Self::petted_as(Sustain {
+            response: Some(RESPONSE),
+            ..CROWN
+        });
+        s.rub(1.0, 1000);
+        assert_eq!(s.shown.touch.unwrap().strength, direct::TOUCH_UNIT);
+        assert_eq!(s.answer(), [true; 2]);
+        s
+    }
+    /// Whether anything of her answer is left, and of the hand in it.
+    fn answer(&self) -> [bool; 2] {
+        self.r.intent.as_ref().unwrap().touch.remembers()
+    }
+    fn petted_as(sustain: Sustain) -> Self {
+        let mut s = Self::new(Some(sustain));
         s.wait(100);
         s.rub(0.6, 1500);
         assert_eq!(s.hold(), Some(Hold::Looping));
@@ -501,6 +527,70 @@ fn nothing_about_a_hand_is_kept_longer_than_it_is_used() {
     }
 }
 
+#[test]
+fn she_answers_the_hand_that_strokes_her_and_forgets_it_with_it() {
+    let mut s = Scene::answering();
+    // One stroke a second, from side to side.
+    let mut sides = [0_i32; 2];
+    for k in 0..120 {
+        let phase = f64::from(k) * 0.016 * std::f64::consts::TAU;
+        s.motion((56.5 - 21.5 * phase.cos()).round() as i32, 0);
+        s.turn();
+        let x = s.shown.touch.unwrap().place[0];
+        sides = [sides[0].min(x), sides[1].max(x)];
+    }
+    assert!(sides[1] - sides[0] > 100_000, "{sides:?}");
+    // Resting: the place stays, the movement ends.
+    s.wait(900);
+    let resting = s.shown.touch.unwrap();
+    assert!(resting.motion.iter().all(|v| v.abs() < 2_000));
+    assert_eq!(resting.strength, direct::TOUCH_UNIT);
+    // Off her, she knows no position, and after `away` fades the answer out.
+    s.cross(false);
+    s.turn();
+    assert_eq!(s.answer(), [true, false]);
+    assert_eq!(s.shown.touch.unwrap().place, resting.place);
+    s.wait(1600);
+    assert!(s.forgotten() && s.answer() == [false; 2]);
+}
+
+#[test]
+fn every_event_that_takes_her_from_the_hand_erases_it_before_the_next_frame() {
+    let mut s = Scene::answering();
+    let now = s.now();
+    s.r.fence_visibility_input_with(&mut s.w, || Ok(8), |_, _| Ok(()), |_| Ok(()))
+        .unwrap();
+    assert!(s.forgotten() && s.answer() == [false; 2], "hidden");
+
+    let mut s = Scene::answering();
+    s.r.leave_view();
+    assert!(s.forgotten() && s.answer() == [false; 2], "display off");
+
+    let mut s = Scene::answering();
+    let time = 1000 + s.t as u32;
+    left_press(&mut s.r, &mut s.w, time, now + ms(s.t));
+    (s.r.interaction).handle_motion(Point::new(400, 400), time + 20, &BOUNDS);
+    assert!(s.r.grip_motion(Point::new(400, 400), BOUNDS, true).unwrap());
+    assert!(s.forgotten() && s.answer() == [false; 2], "picked up");
+
+    let mut s = Scene::answering();
+    s.r.reset_intent_standing("ground fall").unwrap();
+    assert!(s.forgotten() && s.answer() == [false; 2], "falling");
+
+    let mut s = Scene::answering();
+    s.r.intent.as_mut().unwrap().close(false);
+    assert_eq!(s.answer(), [false; 2], "closing");
+
+    // An interruption forgets the hand, and only her answer fades.
+    let mut s = Scene::answering();
+    s.r.interrupt_intent("layer changed").unwrap();
+    assert!(s.forgotten() && s.answer() == [true, false]);
+    s.turn();
+    assert!(s.shown.touch.is_some());
+    s.wait(400);
+    assert_eq!((s.answer(), s.shown.touch), ([false; 2], None));
+}
+
 /// Prints one session to stderr. The next test compares them.
 #[test]
 #[ignore = "started by the_log_does_not_depend_on_the_hand"]
@@ -510,6 +600,7 @@ fn log_session() {
     };
     let (ending, hand) = session.split_once(' ').unwrap();
     let mut s = Scene::new(Some(Sustain {
+        response: Some(RESPONSE),
         max: (ending == "maximum").then_some(ms(9000)),
         ..CROWN
     }));
@@ -583,6 +674,10 @@ fn the_log_does_not_depend_on_the_hand() {
                         .any(|p| word.starts_with(p))
                 })
         };
+        let lower = text.to_lowercase();
+        for word in ["touch", "redacted", "strength", "motion", "place", "hand "] {
+            assert!(!lower.contains(word), "{word}: {text}");
+        }
         let (_, after) = text.split_once("MARK").unwrap();
         assert_eq!(after.lines().find(private), None);
         // The clock of the machine; `eligible_elapsed` keeps the time of each line.

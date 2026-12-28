@@ -10,6 +10,7 @@ use crate::direct::{Capture, *};
 use crate::geometry::{Point, ValidOriginBounds};
 use crate::intentional::{ActionOrigin, Admission, AdmitOutcome, Command, Intentional, Rejection};
 use crate::presentation::ClientExtent;
+use crate::touch::Hand;
 
 const EDGE: u32 = 380;
 const PERIOD: Duration = Duration::from_millis(16);
@@ -114,6 +115,25 @@ fn check_attention(caps: &Capabilities, s: &Selection) {
     }
 }
 
+/// What the host promises about the hand: only for a performance that declares a
+/// response and is in the pose or its blend, in the front view without a pin,
+/// never without strength, and together with attention no stronger than one.
+fn check_touch(table: Option<&ReactionTable>, s: &Selection) {
+    let Some(sample) = s.touch else { return };
+    assert!(s.view == View::Front && s.pin.is_none(), "{s:?}");
+    assert_eq!((sample.handle, table.is_some()), (PET, true));
+    let blend = (s.transition.iter()).flat_map(|t| {
+        std::iter::once(t.base.pose).chain(t.stages.iter().flatten().map(|stage| stage.to.pose))
+    });
+    let mut poses = std::iter::once(s.pose).chain(blend);
+    assert!(poses.any(|pose| pose == Pose::Reaction(sample.handle)));
+    for [x, y] in [sample.place, sample.motion].map(|v| v.map(i64::from)) {
+        assert!(x * x + y * y <= i64::from(TOUCH_UNIT).pow(2));
+    }
+    let looks = s.attention.map_or(0, |a| a.head.ownership);
+    assert!(sample.strength > 0 && sample.strength + looks <= TOUCH_UNIT + 1);
+}
+
 /// The unit direction of a channel in the frame of the body, `z` toward the
 /// viewer, at its amplitude.
 fn direction(channel: AttentionChannel) -> [f64; 3] {
@@ -216,6 +236,7 @@ impl Synthetic {
         }
         check_held(&self.caps, s);
         check_attention(&self.caps, s);
+        check_touch(self.table.as_ref(), s);
         for (channel, o) in s.overlays.iter().enumerate() {
             assert!(o.is_none() || channel < usize::from(self.caps.overlay_channels));
             assert!(o.is_none_or(|o| o.handle == GLOW_HANDLE && s.view == View::Front));
@@ -281,9 +302,13 @@ impl Presenter for Synthetic {
             self.shown.push((selection, strengths));
         }
         self.previous = Some(old);
-        self.intended = Some(step.pose);
+        // All it may keep of a frame.
+        self.intended = Some(step.pose.retained());
         if step.sample {
-            assert!(self.pending.replace(step.pose).is_none(), "one sample slot");
+            assert!(
+                self.pending.replace(step.pose.retained()).is_none(),
+                "one sample slot"
+            );
         }
         let mut submission = Submission {
             pose: step.pose,
@@ -325,6 +350,7 @@ struct Seam {
     brain: Brain,
     elapsed: Duration,
     cursor: Option<[i32; 2]>,
+    hand: Hand,
 }
 impl Seam {
     fn start(mut p: Synthetic) -> Result<Self, HostError> {
@@ -361,14 +387,17 @@ impl Seam {
             brain,
             elapsed: Duration::ZERO,
             cursor: None,
+            hand: Hand::Gone,
         })
     }
     fn frame(&mut self) -> Result<Selection, HostError> {
         self.elapsed += PERIOD;
-        let mut step = self
-            .body
-            .step(self.elapsed, PERIOD, PERIOD)?
-            .expect("coverage");
+        let step = self.body.step(self.elapsed, PERIOD, PERIOD)?;
+        let shown = self.show(step.expect("coverage"))?;
+        self.poll()?;
+        Ok(shown)
+    }
+    fn show(&mut self, mut step: RenderStep) -> Result<Selection, HostError> {
         let size = Size::new(EDGE, EDGE);
         let at = step.pose.pose_time();
         let s = held::stage(
@@ -391,18 +420,26 @@ impl Seam {
             }),
         };
         let s = self.intent.attend(s, at, step.delta, &scene)?;
+        let canvas = scene.canvas();
+        let s = (self.intent).touched(s, at, step.delta, self.hand, canvas)?;
         step.pose = step.pose.with_selection(s);
         let began = Instant::now();
         let outcome = call("present", || self.p.present(Some(step)))?;
         let returned = Instant::now();
         self.body
             .finish_present(outcome, Some((step, self.elapsed)), began, returned)?;
-        self.intent.returned(s, at, returned)?;
+        // As the owner loop does: a repeated frame moves nothing on.
+        if !step.delta.is_zero() {
+            self.intent.returned(s, at, returned)?;
+        }
+        Ok(s)
+    }
+    fn poll(&mut self) -> Result<(), HostError> {
         if self.body.poll_at(Instant::now()).is_some() {
             self.body.note_poll(self.p.poll_alpha()?, Instant::now())?;
             self.body.apply_sample(Instant::now, |_| Ok(()))?;
         }
-        Ok(s)
+        Ok(())
     }
     fn run(&mut self, frames: usize) {
         for _ in 0..frames {
@@ -734,6 +771,7 @@ fn a_petted_presenter_only_sees_phases_of_its_own_performance() {
         away: ms(700),
         still: ms(1500),
         max: None,
+        response: None,
     };
     let start = |sustain| {
         let pet = ReactionPerformance {
@@ -803,6 +841,162 @@ fn a_petted_presenter_only_sees_phases_of_its_own_performance() {
     s.run(40);
     assert_eq!(phases(&s).last(), Some(&ms(1000)));
     assert_eq!(s.frame().unwrap().pose, Pose::Idle);
+}
+
+/// A flat character that leans to the hand and looks at the cursor. She needs
+/// only the finished pose, the two samples and arithmetic of her own.
+#[test]
+fn any_presenter_can_answer_the_hand() {
+    let response = TouchResponse {
+        origin: [500_000; 2],
+        reach: 250_000,
+        speed: 700_000,
+        fade_in_ms: 200,
+        fade_out_ms: 300,
+        place_smooth_ms: 60,
+        motion_smooth_ms: 60,
+    };
+    let sustain = Sustain {
+        loop_start: ms(200),
+        loop_end: ms(600),
+        exit: Some(ms(600)),
+        blend_ms: None,
+        slow_strokes: false,
+        away: ms(700),
+        still: ms(1500),
+        max: None,
+        response: Some(response),
+    };
+    let start = |sustain| {
+        let pet = ReactionPerformance {
+            handle: PET,
+            duration: ms(1000),
+            channels: ChannelMask::NONE,
+            transitions: PerformanceTransitions::default(),
+            sustain: Some(sustain),
+        };
+        let rule = ReactionRule {
+            trigger: ReactionTrigger::Pet,
+            posture: None,
+            ground: None,
+            origin: None,
+            weight: 1,
+            cooldown: ms(0),
+            effect: ReactionEffect::Performance(pet),
+        };
+        let table = ReactionTable::new(vec![rule], None, false).unwrap();
+        let mut looks = attentive(false, true).caps.attention.unwrap();
+        looks.poses.sitting = None;
+        let caps = Capabilities {
+            transitions: true,
+            attention: Some(looks),
+            ..Capabilities::IDLE
+        };
+        let mut s = Seam::start(Synthetic::new(caps, Some(table))).unwrap();
+        s.run(5);
+        s
+    };
+    // One session: she looks, is petted, picked up again while leaving, and looks.
+    let session = |sustain, facing| {
+        let mut s = start(sustain);
+        s.admit(Command::Turn(facing), ActionOrigin::Developer);
+        s.run(5);
+        for k in 0..60 {
+            s.cursor = Some([300 + 40 * (k % 2), 60]);
+            s.run(1);
+        }
+        s.admit(Command::Pet, ActionOrigin::Stroke);
+        for k in 0..180 {
+            // Mostly on the right half of the canvas, above the middle.
+            let x = 290 + (60.0 * (f64::from(k) / 20.0).sin()) as i32;
+            s.hand = Hand::At(Point::new(x, 120));
+            s.run(1);
+        }
+        s.hand = Hand::Gone;
+        s.intent.leave(false).unwrap();
+        for k in 0..120 {
+            s.cursor = Some([300 + 40 * (k % 2), 60]);
+            s.run(1);
+        }
+        s
+    };
+    // How far she leans sideways, by a limit of her own.
+    let lean = |(s, _): &(Selection, _)| {
+        let touch = s.touch?;
+        let share = f64::from(touch.strength) / 1e6;
+        Some(20.0 * share * f64::from(touch.place[0]) / 1e6)
+    };
+    for (facing, side) in [(Facing::Left, -1.0), (Facing::Right, 1.0)] {
+        let s = session(sustain, facing);
+        let leans: Vec<f64> = s.p.shown.iter().filter_map(lean).collect();
+        assert!(leans
+            .iter()
+            .all(|lean| lean * side >= 0.0 && lean.abs() <= 20.0));
+        let most = leans
+            .iter()
+            .fold(0.0_f64, |most, lean| most.max(lean.abs()));
+        assert!(leans.len() > 150 && most > 10.0, "{most}");
+        let both = |s: &Selection| s.touch.is_some() && s.attention.is_some();
+        assert!(s.p.shown.iter().any(|(s, _)| both(s)), "a handover");
+        assert!(s.p.shown.last().unwrap().0.touch.is_none());
+        // Undeclared, nothing else of the session changes.
+        let plain = Sustain {
+            response: None,
+            ..sustain
+        };
+        let other = session(plain, facing);
+        assert_eq!(s.p.shown.len(), other.p.shown.len());
+        for ((with, _), (without, _)) in s.p.shown.iter().zip(&other.p.shown) {
+            assert!(without.touch.is_none());
+            let with = Selection {
+                touch: None,
+                ..*with
+            };
+            assert_eq!(with, *without);
+        }
+    }
+    // Her click region is late: the same picture is sampled again, and it keeps
+    // nothing of the hand, although she is at the height of her answer.
+    let mut s = start(sustain);
+    s.admit(Command::Pet, ActionOrigin::Stroke);
+    s.hand = Hand::At(Point::new(300, 100));
+    s.run(60);
+    let mut repeated = 0;
+    for _ in 0..4 {
+        // No sample is read until she has to wait for one.
+        let held = (0..60).any(|_| {
+            s.elapsed += PERIOD;
+            let step = s.body.step(s.elapsed, PERIOD, PERIOD).unwrap();
+            step.map(|step| s.show(step).unwrap()).is_none()
+        });
+        assert!(held);
+        // As hiding does, so that the sample still on its way is refused.
+        s.body.revoke_application().unwrap();
+        assert!(s.p.shown.last().unwrap().0.touch.is_some());
+        for _ in 0..60 {
+            s.poll().unwrap();
+            s.elapsed += PERIOD;
+            let Some(step) = s.body.step(s.elapsed, PERIOD, PERIOD).unwrap() else {
+                continue;
+            };
+            let shown = s.show(step).unwrap();
+            if !step.delta.is_zero() {
+                break;
+            }
+            assert!(shown.touch.is_none());
+            // Losing the hand right now changes nothing about the repetition.
+            s.intent.reset_touch();
+            repeated += 1;
+        }
+        for _ in 0..60 {
+            s.poll().unwrap();
+            s.elapsed += PERIOD;
+            if let Some(step) = s.body.step(s.elapsed, PERIOD, PERIOD).unwrap() {
+                s.show(step).unwrap();
+            }
+        }
+    }
+    assert!(repeated > 0);
 }
 
 #[test]

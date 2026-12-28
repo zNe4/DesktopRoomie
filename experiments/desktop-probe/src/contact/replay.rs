@@ -2,7 +2,7 @@
 use std::time::{Duration, Instant};
 
 use super::Contact;
-use crate::attention::ReplayResolver;
+use crate::attention::{CursorSample, Gate, ReplayResolver, Scene};
 use crate::geometry::{Point, Size, ValidOriginBounds};
 use crate::intentional::{
     ActionOrigin, Admission, AdmitOutcome, Capabilities, Command, Hold, Intentional, Selection,
@@ -12,10 +12,14 @@ use crate::HostError;
 
 /// The runtime's own strokes, contact and sustained Pet on a synthetic clock and
 /// hand. It opens no display. Every position given to it counts as on her body.
+/// The hand is also the desktop cursor: she looks at it, if she looks at any,
+/// until it leaves her and is nowhere.
 pub struct PettingReplay {
     intent: Intentional,
     stroke: PetStroke,
     contact: Option<Contact>,
+    at: Option<Point>,
+    size: Size,
     epoch: Instant,
     last: Duration,
 }
@@ -35,9 +39,9 @@ impl PettingReplay {
         if transition > crate::transition::MAX_TRANSITION_DURATION {
             return Err("Transition is too long".into());
         }
+        let size = Size::new(edge, edge);
         crate::direct::validate_extent(
-            crate::presentation::ClientExtent::new(Size::new(edge, edge))
-                .map_err(|_| "invalid extent")?,
+            crate::presentation::ClientExtent::new(size).map_err(|_| "invalid extent")?,
         )?;
         let period = Duration::from_millis(10);
         let mut intent = Intentional::new(None, period, caps, 0).with_transitions(transition);
@@ -46,6 +50,8 @@ impl PettingReplay {
             intent,
             stroke: PetStroke::new(edge),
             contact: None,
+            at: None,
+            size,
             epoch: Instant::now(),
             last: Duration::ZERO,
         })
@@ -62,6 +68,7 @@ impl PettingReplay {
         let now = self.epoch + time;
         let event = u32::try_from(time.as_millis()).map_err(|_| "Replay is too long")?;
         let root = at.map(|[x, y]| Point::new(x, y));
+        self.at = root;
         let (intent, stroke) = (&mut self.intent, &mut self.stroke);
         if super::has_hand(&self.contact, intent) {
             super::event(&mut self.contact, stroke, intent, root, event, true, now)?;
@@ -129,6 +136,17 @@ impl PettingReplay {
         let delta = time.checked_sub(self.last).ok_or("reversed frame")?;
         super::serve(&mut self.contact, &mut self.stroke, &mut self.intent, now)?;
         let selection = self.intent.sample(time, delta)?;
+        let senses = self.intent.senses_cursor() && !delta.is_zero();
+        let cursor = (self.at).map_or(CursorSample::Unavailable, CursorSample::Available);
+        let scene = Scene {
+            origin: Point::new(0, 0),
+            size: self.size,
+            gate: Gate::Open,
+            cursor: senses.then_some(cursor),
+        };
+        let selection = self.intent.attend(selection, time, delta, &scene)?;
+        let (hand, canvas) = (super::hand(&self.contact), scene.canvas());
+        let selection = (self.intent).touched(selection, time, delta, hand, canvas)?;
         if !delta.is_zero() {
             self.intent.returned(selection, time, now)?;
         }

@@ -127,6 +127,7 @@ pub use crate::reaction::{
     ReactionCandidates, ReactionEffect, ReactionPerformance, ReactionRule, ReactionTable,
     MAX_REACTION_COOLDOWN, MAX_REACTION_DURATION, MAX_REACTION_RULES, MAX_REACTION_WEIGHT,
 };
+pub use crate::touch::{TouchResponse, TouchSample, TOUCH_UNIT};
 pub use crate::transition::{
     BlendStage, PoseLeaf, TransitionExpr, MAX_TRANSITION_DURATION, MAX_TRANSITION_LEAVES,
     MAX_TRANSITION_STAGES,
@@ -433,6 +434,15 @@ impl Capture {
         self
     }
 
+    /// What the host and a presenter may keep of a frame that has been drawn:
+    /// everything but the answer to a hand, which is forgotten with the hand.
+    pub fn retained(mut self) -> Self {
+        if let Some(selection) = &mut self.selection {
+            selection.touch = None;
+        }
+        self
+    }
+
     pub fn ordinal(self) -> u64 {
         self.ordinal
     }
@@ -455,7 +465,8 @@ impl Capture {
 }
 
 /// A scheduled submission, admitted by the host. A zero delta samples the
-/// retained pose, with an unchanged selection. An ordinary redraw has no step.
+/// retained pose: the image that is already drawn, with the unchanged selection
+/// of its [`Capture::retained`]. An ordinary redraw has no step.
 #[derive(Clone, Copy, Debug)]
 pub struct RenderStep {
     pub delta: Duration,
@@ -645,7 +656,7 @@ impl DirectBody {
         debug_assert!(self.outstanding.is_none());
         self.outstanding = Some(Outstanding {
             retirement: None,
-            capture,
+            capture: capture.retained(),
             allowance: self.lag_limit,
             expires,
             poll_at: now,
@@ -696,7 +707,7 @@ impl DirectBody {
     ) -> Result<(), HostError> {
         let mut slot = self.outstanding.take().expect("completed direct capture");
         let sample = slot.completed.take().expect("completed direct alpha");
-        let capture = sample.capture;
+        let capture = sample.capture.retained();
         if capture != slot.capture
             || capture.ordinal > self.ordinal
             || self
@@ -919,7 +930,7 @@ impl DirectBody {
                                 self.retire_cut("superseded");
                                 self.latest_selection_id = selection.id;
                                 self.logged_seq = selection.id;
-                                self.pending_cut = Some((step.pose, returned));
+                                self.pending_cut = Some((step.pose.retained(), returned));
                                 self.log_cut(format_args!(
                                     "returned={returned:?} selection={selection:?} ordinal={} eligible_elapsed={elapsed:?} presents={} evaluations={} alpha_accepted={} checked_sets={}",
                                     step.pose.ordinal, self.presents, self.positive_evaluations, self.applied, self.shape_sets,
@@ -1056,7 +1067,8 @@ impl DirectBody {
             ));
         }
         self.latest_selection_id = selection.id;
-        self.pending_cut = (self.telling == Telling::Brief).then_some((capture, returned));
+        self.pending_cut =
+            (self.telling == Telling::Brief).then_some((capture.retained(), returned));
     }
 
     fn log_cut(&self, message: std::fmt::Arguments<'_>) {

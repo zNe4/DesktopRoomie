@@ -13,6 +13,7 @@ use crate::intentional::{
     ActionOrigin, Admission, AdmitOutcome, Capabilities, Command, Facing, Intentional, Pose,
     ReactionContext, ReactionResolution, ReactionRuleId, ReactionTrigger, Selection, View,
 };
+use crate::touch::Canvas;
 use crate::transition::smoothstep;
 use crate::HostError;
 
@@ -252,6 +253,15 @@ pub(crate) struct Scene {
     pub gate: Gate,
     /// Absent on a frame that became eligible only after the query point.
     pub cursor: Option<CursorSample>,
+}
+
+impl Scene {
+    pub(crate) fn canvas(&self) -> Canvas {
+        Canvas {
+            origin: self.origin,
+            size: self.size,
+        }
+    }
 }
 
 /// What the poses of one frame allow, weighted by their share of the blend.

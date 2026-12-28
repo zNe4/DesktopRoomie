@@ -478,13 +478,14 @@ impl ProbeRuntime {
     }
 
     /// The body is hidden or its display is off: nothing expressive survives,
-    /// and she forgets the cursor.
+    /// and she forgets the cursor and the hand.
     pub(super) fn leave_view(&mut self) {
         self.clear_overlays();
         self.cached_cursor = None;
         self.forget_hand();
         if let Some(intent) = &mut self.intent {
             intent.reset_attention();
+            intent.reset_touch();
         }
     }
 

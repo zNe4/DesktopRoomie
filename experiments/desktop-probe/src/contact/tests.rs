@@ -20,6 +20,7 @@ pub(crate) const CROWN: Sustain = Sustain {
     away: ms(700),
     still: ms(1500),
     max: None,
+    response: None,
 };
 fn rule(trigger: ReactionTrigger, sustain: Option<Sustain>) -> ReactionRule {
     ReactionRule {
@@ -731,3 +732,6 @@ fn the_replay_runs_the_same_petting_without_a_desktop() {
     let (_, seen) = run(&mut replay, 11.0, true);
     assert_eq!(seen, ["none"]);
 }
+
+#[path = "touch_tests.rs"]
+pub(crate) mod touch_tests;

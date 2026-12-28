@@ -1285,6 +1285,7 @@ mod pet_gesture;
 mod runtime_flight;
 mod runtime_input;
 mod runtime_presentation;
+mod touch;
 mod transition;
 
 impl ProbeRuntime {

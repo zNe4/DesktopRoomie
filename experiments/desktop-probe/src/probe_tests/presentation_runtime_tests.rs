@@ -1021,6 +1021,7 @@ fn native_loop_routes_expose_and_buffered_events_before_frame_wait() {
         "let began = Instant::now();",
         "direct_recheck_due(",
         "intent.attend(",
+        "intent.touched(",
     ];
     let places = order.map(|step| after_query.find(step).unwrap());
     assert!(places.is_sorted(), "{places:?}");
