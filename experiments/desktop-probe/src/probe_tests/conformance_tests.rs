@@ -435,6 +435,7 @@ fn rich() -> Synthetic {
         duration: ms(300),
         channels: mask,
         transitions: none,
+        sustain: None,
     };
     let rule = |trigger, effect| ReactionRule {
         trigger,
@@ -671,6 +672,7 @@ fn pickups_choose_from_two_performances_and_leave_the_reactions_alone() {
                 duration: ms(100),
                 channels: ChannelMask::NONE,
                 transitions: PerformanceTransitions::default(),
+                sustain: None,
             })
         };
         let rule = |effect| ReactionRule {
@@ -717,6 +719,90 @@ fn pickups_choose_from_two_performances_and_leave_the_reactions_alone() {
     for carry in two_carries() {
         assert!(chosen.contains(&carry.handle));
     }
+}
+
+/// A backend draws the phases it is given: it needs to know nothing of loops,
+/// hands or whether the character declares any.
+#[test]
+fn a_petted_presenter_only_sees_phases_of_its_own_performance() {
+    let sustain = Sustain {
+        loop_start: ms(200),
+        loop_end: ms(600),
+        exit: Some(ms(600)),
+        blend_ms: None,
+        slow_strokes: false,
+        away: ms(700),
+        still: ms(1500),
+        max: None,
+    };
+    let start = |sustain| {
+        let pet = ReactionPerformance {
+            handle: PET,
+            duration: ms(1000),
+            channels: ChannelMask::NONE,
+            transitions: PerformanceTransitions::default(),
+            sustain,
+        };
+        let rule = ReactionRule {
+            trigger: ReactionTrigger::Pet,
+            posture: None,
+            ground: None,
+            origin: None,
+            weight: 1,
+            cooldown: ms(0),
+            effect: ReactionEffect::Performance(pet),
+        };
+        let table = ReactionTable::new(vec![rule], None, false).unwrap();
+        let caps = Capabilities {
+            transitions: true,
+            ..Capabilities::IDLE
+        };
+        let mut s = Seam::start(Synthetic::new(caps, Some(table))).unwrap();
+        s.run(5);
+        s
+    };
+    let phases = |s: &Seam| -> Vec<Duration> {
+        let drawn = s.p.shown.iter().map(|(s, _)| s);
+        let pet = drawn.filter(|s| s.pose == Pose::Reaction(PET));
+        pet.map(|s| s.phase).collect()
+    };
+    // Declared or not, from the menu it is the same performance, once.
+    let once = [None, Some(sustain)].map(|sustain| {
+        let mut s = start(sustain);
+        let pet = s.admit(Command::Pet, ActionOrigin::Popup);
+        assert!(matches!(pet, AdmitOutcome::Accepted(_)), "{pet:?}");
+        assert!(s.intent.sustained().is_none());
+        s.run(90);
+        assert_eq!(s.frame().unwrap().pose, Pose::Idle);
+        let seen = phases(&s);
+        assert!(seen.is_sorted() && seen.last() == Some(&ms(1000)));
+        seen
+    });
+    assert_eq!(once[0], once[1]);
+    // Without a declaration a stroke does the same.
+    let mut s = start(None);
+    s.admit(Command::Pet, ActionOrigin::Stroke);
+    assert!(s.intent.sustained().is_none());
+    s.run(91);
+    assert_eq!(phases(&s), once[0]);
+    // With it she goes on, leaves, comes back and leaves again.
+    let mut s = start(Some(sustain));
+    s.admit(Command::Pet, ActionOrigin::Stroke);
+    s.run(300);
+    let held = phases(&s);
+    let repeats = held.windows(2).filter(|w| w[1] < w[0]).count();
+    assert!(repeats >= 10 && held.iter().all(|phase| *phase < ms(600)));
+    s.intent.leave(false).unwrap();
+    s.run(10);
+    assert!(phases(&s).last().unwrap() > &ms(600));
+    assert!(s.intent.resume().unwrap().is_some());
+    s.run(40);
+    let back = *phases(&s).last().unwrap();
+    assert!((ms(200)..ms(600)).contains(&back), "{back:?}");
+    s.intent.leave(false).unwrap();
+    s.run(40);
+    assert_eq!(phases(&s).last(), Some(&ms(1000)));
+    assert_eq!(s.frame().unwrap().pose, Pose::Idle);
 }
 
 #[test]

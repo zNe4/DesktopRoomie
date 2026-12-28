@@ -235,7 +235,7 @@ impl ProbeRuntime {
                 return Ok(false);
             };
             let [x, y] = intent.acquire(held)?;
-            self.reset_pet_stroke();
+            self.forget_hand();
             self.invalidate_routine();
             let k = Point::new(x, y);
             let limit = envelope(b, self.committed_size()?, k, &self.carry.others);
@@ -672,6 +672,9 @@ mod tests {
             seated_pet: false,
             standing_pet: false,
             stroke_pet: false,
+            sustained_pet: false,
+            slow_stroke_standing: false,
+            slow_stroke_sitting: false,
             transitions: true,
             overlay_channels: 0,
             pose_channels: direct::PoseChannels::NONE,
@@ -1394,6 +1397,9 @@ mod tests {
             seated_pet: false,
             standing_pet: false,
             stroke_pet: false,
+            sustained_pet: false,
+            slow_stroke_standing: false,
+            slow_stroke_sitting: false,
             transitions: true,
             overlay_channels: 0,
             pose_transitions: crate::direct::PoseTransitions::NONE,

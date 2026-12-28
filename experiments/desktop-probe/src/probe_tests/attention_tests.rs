@@ -837,6 +837,7 @@ fn a_cut_reaction_without_blends_starts_from_nothing_again() {
                 entry_ms: Some(0),
                 exit_ms: Some(0),
             },
+            sustain: None,
         }))
     };
     let mut rig = Rig::with(c, Pose::Idle, 10).engaged();

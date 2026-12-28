@@ -462,7 +462,7 @@ impl ProbeRuntime {
     }
 
     pub(super) fn interrupt_intent(&mut self, reason: &'static str) -> Result<(), HostError> {
-        self.reset_pet_stroke();
+        self.forget_hand();
         self.invalidate_routine();
         self.intent
             .as_mut()
@@ -482,13 +482,14 @@ impl ProbeRuntime {
     pub(super) fn leave_view(&mut self) {
         self.clear_overlays();
         self.cached_cursor = None;
+        self.forget_hand();
         if let Some(intent) = &mut self.intent {
             intent.reset_attention();
         }
     }
 
     pub(super) fn reset_intent_standing(&mut self, reason: &'static str) -> Result<(), HostError> {
-        self.reset_pet_stroke();
+        self.forget_hand();
         self.invalidate_routine();
         self.intent
             .as_mut()

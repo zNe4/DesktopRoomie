@@ -20,6 +20,9 @@ const CAPS: Capabilities = Capabilities {
     seated_pet: false,
     standing_pet: false,
     stroke_pet: false,
+    sustained_pet: false,
+    slow_stroke_standing: false,
+    slow_stroke_sitting: false,
     transitions: true,
     overlay_channels: 0,
     pose_transitions: crate::direct::PoseTransitions::NONE,
@@ -35,6 +38,9 @@ fn react() -> Capabilities {
         seated_pet: true,
         standing_pet: true,
         stroke_pet: true,
+        sustained_pet: false,
+        slow_stroke_standing: false,
+        slow_stroke_sitting: false,
         ..CAPS
     }
 }
@@ -261,6 +267,7 @@ fn short_reaction_bounds_its_own_blend_and_keeps_one_resolution() {
                     cooldown: Duration::ZERO,
                     transitions: Default::default(),
                     channels: ChannelMask::NONE,
+                    sustain: None,
                 }))
             },
         )
@@ -301,6 +308,7 @@ fn interrupted_reaction_clamps_its_live_phase_to_the_resolved_duration() {
                     cooldown: Duration::ZERO,
                     transitions: Default::default(),
                     channels: ChannelMask::NONE,
+                    sustain: None,
                 }))
             },
         )
@@ -398,6 +406,7 @@ fn routine_cue_path_fits_four_leaves() {
                     cooldown: Duration::ZERO,
                     transitions: Default::default(),
                     channels: ChannelMask::NONE,
+                    sustain: None,
                 }))
             })
             .unwrap();
@@ -999,6 +1008,7 @@ fn host_rejects_out_of_range_durations_on_both_routes() {
                     cooldown: Duration::ZERO,
                     channels: ChannelMask::NONE,
                     transitions,
+                    sustain: None,
                 }))
             },
         );

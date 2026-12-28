@@ -24,6 +24,9 @@ fn semantic(now: Instant) -> (ProbeRuntime, ManagedProbeWindow) {
             seated_pet: false,
             standing_pet: false,
             stroke_pet: false,
+            sustained_pet: false,
+            slow_stroke_standing: false,
+            slow_stroke_sitting: false,
             transitions: false,
             overlay_channels: 0,
             pose_transitions: crate::direct::PoseTransitions::NONE,
@@ -490,15 +493,15 @@ fn pending_pet_drops_on_invalidated_provenance_step_failure_or_new_step_identity
         };
         let requested = window.requested_origin();
         match invalidation {
-            "leave" => runtime.stroke_crossing(&crossing, 1, false),
+            "leave" => runtime.stroke_crossing(&crossing, 1, false, now),
             "grab-crossing" => {
                 crossing.mode = NotifyMode::GRAB;
-                runtime.stroke_crossing(&crossing, 1, false);
+                runtime.stroke_crossing(&crossing, 1, false, now);
             }
             "late-entry" => {
-                runtime.stroke_crossing(&crossing, 1, false);
+                runtime.stroke_crossing(&crossing, 1, false, now);
                 crossing.time = 600;
-                runtime.stroke_crossing(&crossing, 1, true);
+                runtime.stroke_crossing(&crossing, 1, true, now);
             }
             "failure" => {
                 assert_eq!(
@@ -698,9 +701,9 @@ fn pending_pet_accepts_brief_reentry_and_rejects_lost_committed_coverage() {
             root_y: 160,
             ..Default::default()
         };
-        runtime.stroke_crossing(&crossing, 1, false);
+        runtime.stroke_crossing(&crossing, 1, false, now);
         crossing.time += 30;
-        runtime.stroke_crossing(&crossing, 1, true);
+        runtime.stroke_crossing(&crossing, 1, true, now);
         let requested = window.requested_origin();
         assert_eq!(notify(&mut runtime, &mut window, requested, now), None);
         if !still_covered {
@@ -1252,6 +1255,7 @@ fn resolved(handle: u32) -> direct::ReactionResolution {
         cooldown: Duration::from_secs(1),
         transitions: Default::default(),
         channels: direct::ChannelMask::NONE,
+        sustain: None,
     })
 }
 
@@ -1271,6 +1275,9 @@ fn reactive(now: Instant) -> (ProbeRuntime, ManagedProbeWindow) {
         seated_pet: true,
         standing_pet: true,
         stroke_pet: true,
+        sustained_pet: false,
+        slow_stroke_standing: false,
+        slow_stroke_sitting: false,
         transitions: false,
         overlay_channels: 0,
         pose_transitions: crate::direct::PoseTransitions::NONE,
@@ -1541,6 +1548,9 @@ fn expressive(now: Instant) -> (ProbeRuntime, ManagedProbeWindow) {
         seated_pet: true,
         standing_pet: true,
         stroke_pet: true,
+        sustained_pet: false,
+        slow_stroke_standing: false,
+        slow_stroke_sitting: false,
         transitions: false,
         overlay_channels: 1,
         pose_transitions: crate::direct::PoseTransitions::NONE,
@@ -1759,3 +1769,6 @@ fn without_a_stroke_answer_no_part_of_the_gesture_runs() {
 
 #[path = "attention_runtime_tests.rs"]
 mod attention_runtime_tests;
+
+#[path = "petting_runtime_tests.rs"]
+mod petting_runtime_tests;

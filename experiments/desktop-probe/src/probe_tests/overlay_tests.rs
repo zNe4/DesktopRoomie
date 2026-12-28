@@ -24,6 +24,9 @@ const CAPS: Capabilities = Capabilities {
     seated_pet: true,
     standing_pet: true,
     stroke_pet: true,
+    sustained_pet: false,
+    slow_stroke_standing: false,
+    slow_stroke_sitting: false,
     transitions: true,
     overlay_channels: 2,
     pose_transitions: crate::direct::PoseTransitions::NONE,
@@ -140,6 +143,7 @@ impl Rig {
                 cooldown: Duration::ZERO,
                 channels,
                 transitions: Default::default(),
+                sustain: None,
             }),
         );
         assert!(matches!(outcome, Ok(AdmitOutcome::Accepted(_))));
@@ -599,6 +603,7 @@ fn invalid_resolutions_change_nothing() {
         cooldown: Duration::ZERO,
         transitions: Default::default(),
         channels: ChannelMask(0b100),
+        sustain: None,
     });
     assert!(rig
         .resolve(Command::Poke, ActionOrigin::Click, wide)
@@ -638,6 +643,9 @@ fn capabilities_bound_channels_and_a_reversed_clock_fails() {
             seated_pet: false,
             standing_pet: false,
             stroke_pet: false,
+            sustained_pet: false,
+            slow_stroke_standing: false,
+            slow_stroke_sitting: false,
             ..CAPS
         },
     ] {
@@ -709,6 +717,7 @@ fn random_sequences_only_emit_frames_the_evaluator_accepts() {
                             cooldown: Duration::ZERO,
                             transitions: Default::default(),
                             channels: ChannelMask::NONE,
+                            sustain: None,
                         }))
                     },
                 )),

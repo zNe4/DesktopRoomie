@@ -11,6 +11,7 @@ fn play(handle: u32) -> ReactionPerformance {
         duration: Duration::from_secs(1),
         channels: ChannelMask(1),
         transitions: PerformanceTransitions::default(),
+        sustain: None,
     }
 }
 
@@ -51,6 +52,7 @@ fn at(posture: ReactionPosture, origin: ReactionOrigin, channels: u8) -> Reactio
         ground: false,
         origin,
         channels: ChannelMask(channels),
+        slow_stroke: false,
     }
 }
 
@@ -120,6 +122,7 @@ fn the_seed_picks_by_weight_in_table_order_among_matching_rules() {
             cooldown: Duration::from_millis(2),
             channels: ChannelMask(1),
             transitions: PerformanceTransitions::default(),
+            sustain: None
         })
     );
 }

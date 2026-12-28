@@ -9,6 +9,9 @@ The [stroke detector](../experiments/desktop-probe/src/pet_gesture.rs) and
 boundary. [`Brain`](../experiments/desktop-probe/src/brain.rs) owns the routine and
 the choice of how a pickup carries her. [C5 host tests](../experiments/desktop-probe/src/probe_tests/c5_tests.rs)
 exercise popup replacement, stroke admission and step settlement.
+A Pet that a hand keeps going adds the [contact](../experiments/desktop-probe/src/contact.rs);
+its [lifecycle](../experiments/desktop-probe/src/contact/tests.rs) and
+[runtime and log](../experiments/desktop-probe/src/probe_tests/petting_runtime_tests.rs) tests need no renderer.
 
 Use these entry points to find the implementation and its existing checks. The
 [architecture](ARCHITECTURE.md), [invariants](INVARIANTS.md) and [mission records](INDEX.md)

@@ -312,6 +312,13 @@ impl ProbeRuntime {
             let decision = match outcome {
                 direct::Present::Retry => Decision::Retry(scheduled.is_some()),
                 returned_pose => {
+                    if let Some(intent) = &self.intent {
+                        let selection =
+                            (scheduled.as_ref()).and_then(|(step, _)| step.pose.selection());
+                        if let Some(shown) = selection {
+                            state.tell(intent.telling(&shown));
+                        }
+                    }
                     state.finish_present(returned_pose, scheduled, began, returned)?;
                     if opportunity.flatten().is_some() {
                         self.display.first_step = false;

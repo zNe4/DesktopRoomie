@@ -122,6 +122,40 @@ impl TransitionExpr {
     }
 }
 
+/// How the phase of one performance advances with time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Track {
+    /// Grows without limit.
+    #[default]
+    Open,
+    /// Stops at exactly this phase.
+    Ends(Duration),
+    /// Repeats `start..end` once it gets there. `end` itself is never shown.
+    Loops { start: Duration, end: Duration },
+}
+
+impl Track {
+    pub(crate) fn at(self, played: Duration) -> Duration {
+        match self {
+            Self::Open => played,
+            Self::Ends(end) => played.min(end),
+            Self::Loops { start, end } if played >= end => {
+                let cycle = (end - start).as_nanos();
+                // The remainder is below one cycle, which is at most a minute.
+                start + Duration::from_nanos(((played - start).as_nanos() % cycle) as u64)
+            }
+            Self::Loops { .. } => played,
+        }
+    }
+    /// What is left of a performance that ends.
+    pub(crate) fn left(self, phase: Duration) -> Option<Duration> {
+        match self {
+            Self::Ends(end) => Some(end.saturating_sub(phase)),
+            _ => None,
+        }
+    }
+}
+
 /// What an incoming pose blends from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Source {
@@ -130,7 +164,7 @@ enum Source {
         origin: PoseLeaf,
         origin_pose_time: Duration,
         /// Retained because the action that declared it may already be gone.
-        finite: Option<Duration>,
+        track: Track,
     },
     /// An interrupted blend, held at its last committed frame.
     Frozen(TransitionExpr),
@@ -148,7 +182,7 @@ pub(crate) struct Transition {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Committed {
     pub pose_time: Duration,
-    pub finite: Option<Duration>,
+    pub track: Track,
     pub visible_exit_ms: Option<u16>,
 }
 
@@ -159,7 +193,7 @@ impl Transition {
         selection: Selection,
         committed: Committed,
         configured: Duration,
-        incoming_finite: Option<Duration>,
+        incoming_left: Option<Duration>,
     ) -> Self {
         let source = match selection.transition {
             Some(expression) => Source::Frozen(expression),
@@ -169,13 +203,13 @@ impl Transition {
                     phase: selection.phase,
                 },
                 origin_pose_time: committed.pose_time,
-                finite: committed.finite,
+                track: committed.track,
             },
         };
         Self {
             source,
             source_exit_ms: committed.visible_exit_ms,
-            duration: incoming_finite.map_or(configured, |end| configured.min(end)),
+            duration: incoming_left.map_or(configured, |end| configured.min(end)),
         }
     }
 
@@ -210,7 +244,7 @@ impl Transition {
             Source::Live {
                 mut origin,
                 origin_pose_time,
-                finite,
+                track,
             } => {
                 let played = pose_time
                     .checked_sub(origin_pose_time)
@@ -219,7 +253,7 @@ impl Transition {
                     .phase
                     .checked_add(played)
                     .ok_or("Direct transition phase exhausted")?;
-                origin.phase = finite.map_or(phase, |end| phase.min(end));
+                origin.phase = track.at(phase);
                 TransitionExpr::new(origin, stage)
             }
             Source::Frozen(committed) => committed.interrupted_by(stage),

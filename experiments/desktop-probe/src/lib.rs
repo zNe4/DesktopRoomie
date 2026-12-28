@@ -1128,6 +1128,8 @@ struct ProbeRuntime {
     /// been returned. This keeps it to one query for each drawn frame.
     cached_cursor: Option<attention::CursorSample>,
     pet_stroke: Option<pet_gesture::PetStroke>,
+    /// The hand on her during a sustained Pet, until it is over.
+    contact: Option<contact::Contact>,
     pending_pet: Option<(u64, u64)>, // Active routine Walk ID and its outstanding step number.
     left_click: Option<runtime_input::LeftClick>,
     /// What she chooses. Only its routine is optional.
@@ -1275,6 +1277,7 @@ macro_rules! frame_host_state {
 
 mod autonomy;
 mod brain;
+mod contact;
 mod developer_input;
 mod intentional;
 mod overlay;
@@ -1308,6 +1311,7 @@ impl ProbeRuntime {
             intent: None,
             cached_cursor: None,
             pet_stroke: None,
+            contact: None,
             pending_pet: None,
             left_click: None,
             brain: brain::Brain::default(),
@@ -1537,7 +1541,7 @@ impl ProbeRuntime {
         window: &mut ManagedProbeWindow,
         release: impl FnOnce(&mut PointerCaptureTracker) -> Result<(), HostError>,
     ) -> Result<(), HostError> {
-        self.reset_pet_stroke();
+        self.forget_hand();
         self.invalidate_routine();
         self.throw = None;
         let flight = self.end_flight(window, "cancelled");
@@ -7555,10 +7559,10 @@ fn run_probe(
                     }
                 }
                 Event::EnterNotify(ev) if ev.event == window.window => {
-                    runtime.stroke_crossing(&ev, root, true)
+                    runtime.stroke_crossing(&ev, root, true, Instant::now())
                 }
                 Event::LeaveNotify(ev) if ev.event == window.window => {
-                    runtime.stroke_crossing(&ev, root, false)
+                    runtime.stroke_crossing(&ev, root, false, Instant::now())
                 }
                 Event::MotionNotify(ev) if ev.event == window.window => {
                     runtime.stroke_motion(
@@ -7742,6 +7746,10 @@ fn run_probe(
                             runtime.safety.clear();
                         }
                         _ => {}
+                    }
+                    if on_body {
+                        let hand = Point::new(ev.root_x.into(), ev.root_y.into());
+                        runtime.hand_released(hand, Instant::now());
                     }
                 }
                 Event::Expose(ev) if ev.window == window.window && ev.count == 0 => {
@@ -8156,7 +8164,9 @@ fn run_probe(
                     }
                 }
                 if !owner.is_starting()
-                    && (runtime.pending_pet.is_some() || runtime.brain.routine.is_some())
+                    && (runtime.pending_pet.is_some()
+                        || runtime.brain.routine.is_some()
+                        || runtime.follows_hand())
                 {
                     // Ground/developer work may have consumed time or buffered input.
                     if let Some(event) = conn.poll_for_event_with_sequence()? {
@@ -8171,6 +8181,7 @@ fn run_probe(
                     {
                         continue;
                     }
+                    runtime.service_contact(now)?;
                     if runtime.service_pending_pet(
                         window,
                         bounds,

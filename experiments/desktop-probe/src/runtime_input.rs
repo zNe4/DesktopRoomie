@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::intentional::{ActionOrigin, AdmitOutcome, Command};
+use crate::pet_gesture::{Seek, Stroke};
 use x11rb::protocol::xproto::{ButtonPressEvent, EnterNotifyEvent, MotionNotifyEvent, NotifyMode};
 
 fn stroke_event(
@@ -94,6 +95,7 @@ impl ProbeRuntime {
         };
         self.invalidate_routine();
         self.reset_pet_stroke();
+        self.hand_away(now());
         // Captured once, immediately before interruption clears the action.
         let interrupted_action = self
             .intent
@@ -222,32 +224,108 @@ impl ProbeRuntime {
         }
     }
 
-    fn stroke_input_ready(&self) -> bool {
+    /// The hand is gone as far as she is concerned: picked up, hidden,
+    /// interrupted or replaced.
+    pub(super) fn forget_hand(&mut self) {
+        self.reset_pet_stroke();
+        self.contact = None;
+    }
+
+    fn hand_away(&mut self, now: Instant) {
+        if let Some(contact) = &mut self.contact {
+            contact.away(now);
+        }
+    }
+
+    /// The button that took the hand is up again, on her body: a press shorter
+    /// than `Sustain::away` ends nothing.
+    pub(super) fn hand_released(&mut self, root: Point, now: Instant) {
+        if self.hand_input_ready() {
+            if let Some(contact) = &mut self.contact {
+                contact.touch(root, now);
+            }
+        }
+    }
+
+    fn has_hand(&self) -> bool {
+        (self.intent.as_ref()).is_some_and(|intent| contact::has_hand(&self.contact, intent))
+    }
+
+    /// Whether the owner loop has a hand to look after. Never for a character
+    /// that no hand can keep going, whose strokes work as they always did.
+    pub(super) fn follows_hand(&self) -> bool {
+        (self.intent.as_ref()).is_some_and(intentional::Intentional::sustains)
+    }
+
+    pub(super) fn service_contact(&mut self, now: Instant) -> Result<(), HostError> {
+        if self.follows_hand() {
+            if let (Some(intent), Some(stroke)) = (&mut self.intent, &mut self.pet_stroke) {
+                contact::serve(&mut self.contact, stroke, intent, now)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// An event for the hand of a sustained Pet. `root`: on her body.
+    fn hand_event(
+        &mut self,
+        root: Option<Point>,
+        time: u32,
+        moved: bool,
+        now: Instant,
+    ) -> Result<(), HostError> {
+        let root = root.filter(|_| self.hand_input_ready());
+        let stroke = self.pet_stroke.as_mut().expect("stroke enabled");
+        let intent = self.intent.as_mut().expect("sustained");
+        contact::event(&mut self.contact, stroke, intent, root, time, moved, now)
+    }
+
+    fn hand_input_ready(&self) -> bool {
         self.interaction.is_idle()
             && !self.pointer.is_grabbed()
             && self.accepts_input()
             && !self.display.reconciling()
+    }
+
+    fn stroke_input_ready(&self) -> bool {
+        self.hand_input_ready()
             && self
                 .intent
                 .as_ref()
                 .is_some_and(|intent| !intent.manual_reaction_active())
     }
 
-    pub(super) fn stroke_crossing(&mut self, ev: &EnterNotifyEvent, root: u32, entered: bool) {
+    pub(super) fn stroke_crossing(
+        &mut self,
+        ev: &EnterNotifyEvent,
+        root: u32,
+        entered: bool,
+        now: Instant,
+    ) {
         if self.pet_stroke.is_none() {
             return;
         }
         // Enter/LeaveNotify packs same-screen in bit 1 and focus in bit 0.
-        if ev.mode != NotifyMode::NORMAL
-            || !stroke_event(
+        // The end of another grab may find the hand still on her.
+        let back = ev.mode == NotifyMode::UNGRAB && entered && self.has_hand();
+        let genuine = (ev.mode == NotifyMode::NORMAL || back)
+            && stroke_event(
                 ev.response_type,
                 ev.same_screen_focus & 0b10 != 0,
                 ev.root,
                 root,
                 held_buttons(ev.state),
-            )
-            || !self.stroke_input_ready()
-        {
+            );
+        if self.has_hand() {
+            let inside = genuine
+                && entered
+                && self.body_hit(Point::new(ev.event_x.into(), ev.event_y.into()));
+            let at = inside.then(|| Point::new(ev.root_x.into(), ev.root_y.into()));
+            // A crossing never brings her back, so it cannot fail.
+            let _ = self.hand_event(at, ev.time, false, now);
+            return;
+        }
+        if !genuine || !self.stroke_input_ready() {
             self.reset_pet_stroke();
             return;
         }
@@ -274,14 +352,20 @@ impl ProbeRuntime {
         if self.pet_stroke.is_none() {
             return Ok(());
         }
-        if !stroke_event(
+        let genuine = stroke_event(
             event.response_type,
             event.same_screen,
             event.root,
             root,
             held_buttons(event.state),
-        ) || !self.stroke_input_ready()
-        {
+        );
+        if self.has_hand() {
+            let inside =
+                genuine && self.body_hit(Point::new(event.event_x.into(), event.event_y.into()));
+            let at = inside.then(|| Point::new(event.root_x.into(), event.root_y.into()));
+            return self.hand_event(at, event.time, true, now);
+        }
+        if !genuine || !self.stroke_input_ready() {
             self.reset_pet_stroke();
             return Ok(());
         }
@@ -292,12 +376,18 @@ impl ProbeRuntime {
             stroke.leave(event.time);
             return Ok(());
         }
-        if !stroke.motion(
-            Point::new(event.root_x.into(), event.root_y.into()),
-            event.time,
-            now,
-            intent.pet_terminal(),
-        ) {
+        if stroke
+            .motion(
+                Point::new(event.root_x.into(), event.root_y.into()),
+                event.time,
+                now,
+                intent.pet_terminal(),
+                Seek::Start {
+                    slow: intent.seeks_slow(),
+                },
+            )
+            .is_none()
+        {
             return Ok(());
         }
         let directed_pending = self.movement_owner == runtime_movement::MovementOwner::Directed;
@@ -327,15 +417,18 @@ impl ProbeRuntime {
     ) -> Result<bool, HostError> {
         let host = self.settled_semantic_admission(window, bounds, owner_busy);
         let mut resolve = direct::reaction_resolver(presenter);
-        let outcome = self.intent.as_mut().expect("stroke enabled").admit(
-            Command::Pet,
-            ActionOrigin::Stroke,
-            host,
-            &mut resolve,
-        )?;
+        let stroke = self.pet_stroke.as_mut().expect("stroke enabled");
+        let slow = stroke.recognized() == Some(Stroke::Slow);
+        let intent = self.intent.as_mut().expect("stroke enabled");
+        let outcome = if slow {
+            intent.admit_slow_stroke(host, &mut resolve, Instant::now())?
+        } else {
+            intent.admit(Command::Pet, ActionOrigin::Stroke, host, &mut resolve)?
+        };
         match outcome {
             AdmitOutcome::Accepted(_) => {
-                self.reset_pet_stroke();
+                self.contact = contact::begin(intent, stroke, now);
+                self.pending_pet = None;
                 self.invalidate_routine();
                 Ok(true)
             }

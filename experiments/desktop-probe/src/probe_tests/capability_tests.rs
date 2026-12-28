@@ -36,6 +36,9 @@ const FULL: Capabilities = Capabilities {
     seated_pet: false,
     standing_pet: false,
     stroke_pet: false,
+    sustained_pet: false,
+    slow_stroke_standing: false,
+    slow_stroke_sitting: false,
     transitions: true,
     overlay_channels: 0,
     pose_transitions: crate::direct::PoseTransitions::NONE,
@@ -66,6 +69,9 @@ fn reacts() -> Capabilities {
         seated_pet: true,
         standing_pet: true,
         stroke_pet: true,
+        sustained_pet: false,
+        slow_stroke_standing: false,
+        slow_stroke_sitting: false,
         ..FULL
     }
 }
@@ -90,6 +96,7 @@ fn react(trigger: ReactionTrigger, ctx: ReactionContext) -> ReactionResolution {
         cooldown: Duration::ZERO,
         channels: ChannelMask::NONE,
         transitions: PerformanceTransitions::default(),
+        sustain: None,
     })
 }
 
@@ -481,6 +488,9 @@ fn capabilities_that_contradict_a_missing_ability_are_refused() {
         },
         Capabilities {
             stroke_pet: true,
+            sustained_pet: false,
+            slow_stroke_standing: false,
+            slow_stroke_sitting: false,
             ..FULL
         },
         Capabilities {

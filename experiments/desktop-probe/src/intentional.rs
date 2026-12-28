@@ -12,7 +12,7 @@ use crate::overlay::{
     ChannelMask, OverlaySamples, Overlays, PoseChannels, ResolvedOverlays, MAX_OVERLAY_CHANNELS,
 };
 use crate::reaction::{MAX_REACTION_COOLDOWN, MAX_REACTION_DURATION, MAX_REACTION_RULES};
-use crate::transition::{Committed, PoseLeaf, Transition, TransitionExpr};
+use crate::transition::{Committed, PoseLeaf, Track, Transition, TransitionExpr};
 use crate::HostError;
 
 /// A direction on the screen. Changing it is a cut, never a blend.
@@ -87,6 +87,9 @@ pub struct ReactionContext {
     pub origin: ReactionOrigin,
     /// Overlay channels this admission may use.
     pub channels: ChannelMask,
+    /// Only the slow rule recognized this stroke, so only a performance whose
+    /// [`Sustain::slow_strokes`] is set may answer.
+    pub slow_stroke: bool,
 }
 
 /// Opaque presenter-issued handle to an admitted finite performance.
@@ -242,6 +245,62 @@ pub struct ResolvedReaction {
     /// Overlay channels the performance allows.
     pub channels: ChannelMask,
     pub transitions: PerformanceTransitions,
+    /// Absent: it always plays once, for `duration`.
+    pub sustain: Option<Sustain>,
+}
+
+/// A `Pet` that a hand can keep going. While a stroke lasts, the host repeats the
+/// loop, then plays the exit. From any other origin the performance plays once,
+/// for its whole length.
+///
+/// A presenter needs nothing new to draw it, but two things follow: the phase of
+/// a performance may go back, and one blend may contain the same performance at
+/// several phases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sustain {
+    /// Phases of the performance. The entry comes before the loop.
+    pub loop_start: Duration,
+    /// Looks like `loop_start`, so the loop itself never shows it.
+    pub loop_end: Duration,
+    /// Where leaving begins. Absent: she goes straight back to her posture.
+    pub exit: Option<Duration>,
+    /// Blend between loop and exit. Absent: the host's ordinary one.
+    pub blend_ms: Option<u16>,
+    /// Slow strokes start it too, not only the ordinary ones.
+    pub slow_strokes: bool,
+    /// How long the hand may be away from her.
+    pub away: Duration,
+    /// How long it may rest on her. Not shorter than `away`.
+    pub still: Duration,
+    /// Longest contact, in time played. Afterwards this hand must first leave or
+    /// rest before it can start again. Absent: no limit.
+    pub max: Option<Duration>,
+}
+
+impl Sustain {
+    pub(crate) fn valid(&self, duration: Duration) -> bool {
+        let within = |low, high, d: Duration| {
+            (Duration::from_millis(low)..=Duration::from_millis(high)).contains(&d)
+        };
+        self.loop_start < self.loop_end
+            && self.loop_end <= duration
+            && within(100, 60_000, self.loop_end - self.loop_start)
+            && (self.exit).is_none_or(|exit| self.loop_start <= exit && exit < duration)
+            && (self.blend_ms).is_none_or(|ms| {
+                Duration::from_millis(ms.into()) <= crate::transition::MAX_TRANSITION_DURATION
+            })
+            && within(100, 5_000, self.away)
+            && within(100, 600_000, self.still)
+            && self.away <= self.still
+            && (self.max).is_none_or(|max| within(1_000, 600_000, max))
+    }
+
+    fn track(&self) -> Track {
+        Track::Loops {
+            start: self.loop_start,
+            end: self.loop_end,
+        }
+    }
 }
 
 // A `Copy` result resolved once per request; boxing would give that up.
@@ -365,7 +424,7 @@ pub struct Capabilities {
     /// Length of the bound pet performance, if there is one.
     pub pet: Option<Duration>,
     /// The presenter resolves reactions. [`crate::direct::ReactionTable::declare`]
-    /// sets this and the five flags below, so they agree with the choice.
+    /// sets this and the eight flags below, so they agree with the choice.
     pub reactions: bool,
     /// At least one admitted `idle_cue` rule admits standing routine context.
     pub idle_cue_standing: bool,
@@ -379,6 +438,13 @@ pub struct Capabilities {
     /// With `reactions`: a stroke can structurally select something, the bound
     /// pet performance or a `pet` rule. Otherwise the host never looks for one.
     pub stroke_pet: bool,
+    /// With `stroke_pet`: a stroke can select a performance with a [`Sustain`].
+    /// For such a character the host also forgets every unfinished stroke.
+    pub sustained_pet: bool,
+    /// With `sustained_pet`: a slow stroke can start one while she stands.
+    pub slow_stroke_standing: bool,
+    /// The same while she sits.
+    pub slow_stroke_sitting: bool,
     /// The presenter evaluates `Selection::transition`.
     pub transitions: bool,
     /// Declared overlay channels, at most eight. Zero disables overlays; more
@@ -413,6 +479,9 @@ impl Capabilities {
         seated_pet: false,
         standing_pet: false,
         stroke_pet: false,
+        sustained_pet: false,
+        slow_stroke_standing: false,
+        slow_stroke_sitting: false,
         transitions: false,
         overlay_channels: 0,
         pose_channels: PoseChannels::NONE,
@@ -454,6 +523,15 @@ impl Capabilities {
                 || self.stroke_pet)
         {
             return Err("Reaction capabilities require reaction resolution".into());
+        }
+        if self.sustained_pet && !self.stroke_pet {
+            return Err("Sustained petting requires stroke petting".into());
+        }
+        if (self.slow_stroke_standing || self.slow_stroke_sitting) && !self.sustained_pet {
+            return Err("Slow strokes require sustained petting".into());
+        }
+        if self.slow_stroke_sitting && self.posture.is_none() {
+            return Err("Seated slow strokes require sitting".into());
         }
         if self.posture.is_none() && (self.idle_cue_sitting || self.seated_pet) {
             return Err("Seated reactions require sitting".into());
@@ -767,6 +845,7 @@ enum Action {
     Reaction {
         handle: ReactionHandle,
         duration: Duration,
+        petting: Option<Petting>,
     },
     Turn,
     Stop,
@@ -793,6 +872,67 @@ impl Posture {
             Self::Sitting => ReactionPosture::Sitting,
         }
     }
+}
+
+/// What keeps a sustained performance going, or no longer does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Hold {
+    /// The hand does, and the loop repeats.
+    Looping,
+    /// The hand is gone. A stroke can still bring her back.
+    Leaving,
+    /// Its time was up, so this hand cannot continue it.
+    Spent,
+}
+
+/// A sustained performance that a stroke started.
+#[derive(Clone, Copy)]
+struct Petting {
+    sustain: Sustain,
+    hold: Hold,
+    /// A frame of it has returned.
+    shown: bool,
+    /// Pose time of the first returned frame of this contact.
+    since: Option<Duration>,
+}
+
+impl Petting {
+    /// Only a stroke has a hand that can keep a performance going.
+    fn new(resolved: &ResolvedReaction, origin: ActionOrigin) -> Option<Self> {
+        let sustain = resolved
+            .sustain
+            .filter(|_| origin == ActionOrigin::Stroke)?;
+        Some(Self {
+            sustain,
+            hold: Hold::Looping,
+            shown: false,
+            since: None,
+        })
+    }
+}
+
+/// Which length the blend into a new selection takes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Blend {
+    Ordinary,
+    /// The fixed one out of the hand.
+    Release,
+    /// Between two places of one performance.
+    Within(Option<u16>),
+}
+
+/// How much the log may tell about a selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Telling {
+    Everything,
+    /// No phase, blend or measured outline, which would show how long an earlier
+    /// contact lasted.
+    Brief,
+    /// A sustained Pet begins. Brief, and nothing about its first coverage: that
+    /// a hand left before it came in would show.
+    Begins,
+    /// She left, came back or was petted enough.
+    Nothing,
 }
 
 struct Active {
@@ -839,10 +979,14 @@ pub(crate) struct Intentional {
     action_id: u64,
     active: Option<Active>,
     planned: Selection,
-    planned_finite: Option<Duration>,
+    planned_track: Track,
     planned_exit_ms: Option<u16>,
     /// Overlay channels allowed by `planned`; none on the Back view.
     planned_channels: ChannelMask,
+    /// The latest selections in a row that the log leaves out.
+    untold: std::ops::Range<u64>,
+    /// A stroke has started a sustained Pet in this run.
+    brief: bool,
     overlays: Overlays,
     pub(crate) attention: Attention,
     submitted: Selection,
@@ -874,7 +1018,7 @@ pub(crate) struct Intentional {
 impl Intentional {
     pub(crate) fn replay_source(&mut self, source: Selection) -> Result<(), HostError> {
         self.planned = source;
-        self.planned_finite = self.finite_duration(source.pose);
+        self.planned_track = self.track(source.pose);
         self.planned_exit_ms = self.capabilities.transitions_of(source.pose).exit_ms;
         self.returned(source, Duration::ZERO, Instant::now())
     }
@@ -899,10 +1043,12 @@ impl Intentional {
             action_id: 0,
             active: None,
             planned: Selection::default(),
-            planned_finite: None,
+            planned_track: Track::Open,
             planned_exit_ms: capabilities.pose_transitions.idle.exit_ms,
             planned_channels: capabilities.pose_channels.idle,
             capabilities,
+            untold: 0..0,
+            brief: false,
             overlays: Overlays::default(),
             attention: Attention::default(),
             submitted: Selection::default(),
@@ -948,10 +1094,10 @@ impl Intentional {
         facing: Facing,
         view: View,
         phase: Duration,
-        performance: (Option<Duration>, ChannelMask, PerformanceTransitions),
-        release_selection: bool,
+        performance: (Track, ChannelMask, PerformanceTransitions),
+        blend: Blend,
     ) -> Result<(), HostError> {
-        let (finite, channels, transitions) = performance;
+        let (track, channels, transitions) = performance;
         // Any other facing chosen from here on replaces the one of the launch.
         self.launch_facing = self.launch_facing.filter(|&launched| launched == facing);
         let same_orientation = (self.submitted.view, self.submitted.facing) == (view, facing);
@@ -972,7 +1118,7 @@ impl Intentional {
             || pose == Pose::Walk && self.shows_seated
         {
             Duration::ZERO
-        } else if release_selection {
+        } else if blend == Blend::Release {
             GRIP_TIME
         } else if self.exiting() {
             if shortest_declared(outgoing_exit, transitions.entry_ms) == Some(0) {
@@ -984,11 +1130,12 @@ impl Intentional {
                 GRIP_TIME
             }
         } else {
-            PerformanceTransitions::ordinary_duration(
-                self.transition_duration,
-                outgoing_exit,
-                transitions.entry_ms,
-            )
+            let (exit, entry) = match blend {
+                // Inside one performance its ends do not count.
+                Blend::Within(ms) => (None, ms),
+                _ => (outgoing_exit, transitions.entry_ms),
+            };
+            PerformanceTransitions::ordinary_duration(self.transition_duration, exit, entry)
         };
         self.planned = Selection {
             response: Default::default(),
@@ -1006,7 +1153,7 @@ impl Intentional {
             overlays: OverlaySamples::default(),
             attention: None,
         };
-        self.planned_finite = finite;
+        self.planned_track = track;
         self.planned_exit_ms = transitions.exit_ms;
         if view == View::Back {
             self.planned_channels = ChannelMask::NONE;
@@ -1020,21 +1167,21 @@ impl Intentional {
             .committed
             .filter(|_| !duration.is_zero())
             .map(|committed| {
-                Transition::from_committed(self.submitted, committed, duration, finite)
+                Transition::from_committed(self.submitted, committed, duration, track.left(phase))
             });
         Ok(())
     }
 
     fn front(&mut self, pose: Pose, facing: Facing) -> Result<(), HostError> {
-        let finite = self.finite_duration(pose);
+        let track = self.track(pose);
         let channels = self.pose_channels(pose);
         self.select(
             pose,
             facing,
             View::Front,
             Duration::ZERO,
-            (finite, channels, self.capabilities.transitions_of(pose)),
-            false,
+            (track, channels, self.capabilities.transitions_of(pose)),
+            Blend::Ordinary,
         )
     }
 
@@ -1139,11 +1286,23 @@ impl Intentional {
             if outcome.command == Command::Pet {
                 self.pet_terminal = Some(now);
             }
-            diagnostic(format_args!(
-                "source={} id={} {terminal:?}",
-                active.origin.label(),
-                active.id
-            ));
+            // Ended by the hand or by its own limit: the log does not say when.
+            let by_itself = terminal == Terminal::Completed;
+            if !by_itself
+                || !matches!(
+                    &active.action,
+                    Action::Reaction {
+                        petting: Some(_),
+                        ..
+                    }
+                )
+            {
+                diagnostic(format_args!(
+                    "source={} id={} {terminal:?}",
+                    active.origin.label(),
+                    active.id
+                ));
+            }
             if let Action::Walk(walk) = active.action {
                 diagnostic(format_args!(
                     "id={} directed_requests={} directed_confirmations={} arrived={}",
@@ -1263,6 +1422,17 @@ impl Intentional {
         self.admit_at(command, origin, host, resolve, Instant::now())
     }
 
+    /// A `Pet` by a stroke that only the slow rule recognized. If it is refused,
+    /// the log says nothing, because that would show a hand moving over her.
+    pub(crate) fn admit_slow_stroke(
+        &mut self,
+        host: Admission,
+        resolve: &mut ReactionResolver<'_>,
+        now: Instant,
+    ) -> Result<AdmitOutcome, HostError> {
+        self.request(Command::Pet, ActionOrigin::Stroke, host, resolve, now, true)
+    }
+
     /// Two-phase admission: admissibility, then at most one resolver call,
     /// then atomic commitment of the action, selection and cooldown.
     pub(crate) fn admit_at(
@@ -1273,9 +1443,23 @@ impl Intentional {
         resolve: &mut ReactionResolver<'_>,
         now: Instant,
     ) -> Result<AdmitOutcome, HostError> {
+        self.request(command, origin, host, resolve, now, false)
+    }
+
+    fn request(
+        &mut self,
+        command: Command,
+        origin: ActionOrigin,
+        host: Admission,
+        resolve: &mut ReactionResolver<'_>,
+        now: Instant,
+        slow_stroke: bool,
+    ) -> Result<AdmitOutcome, HostError> {
         let source = origin.label();
         if let Err(reason) = self.validate(command, origin, host) {
-            reject(source, reason);
+            if !slow_stroke {
+                reject(source, reason);
+            }
             return Ok(AdmitOutcome::Rejected(reason));
         }
         let trigger = match command {
@@ -1292,6 +1476,7 @@ impl Intentional {
                     ground: host.ground,
                     origin: origin.reaction(),
                     channels: self.available_channels(),
+                    slow_stroke,
                 };
                 let seed = self.next_reaction_seed();
                 let cooldowns = &self.cooldowns;
@@ -1299,7 +1484,8 @@ impl Intentional {
                 let resolved = match resolve(trigger, ctx, seed, &active)? {
                     ReactionResolution::Resolved(resolved) => resolved,
                     ReactionResolution::Overlays(resolved) => {
-                        if !resolved.valid(self.capabilities.overlay_channels, ctx.channels)
+                        if slow_stroke
+                            || !resolved.valid(self.capabilities.overlay_channels, ctx.channels)
                             || active(resolved.rule_id)
                         {
                             return Err(format!("Invalid resolved overlays {resolved:?}").into());
@@ -1315,14 +1501,23 @@ impl Intentional {
                             ReactionResolution::Busy => Rejection::Busy,
                             _ => Rejection::Unsupported,
                         };
-                        reject(source, reason);
+                        if !slow_stroke {
+                            reject(source, reason);
+                        }
                         return Ok(AdmitOutcome::Rejected(reason));
                     }
                 };
-                if resolved.duration.is_zero()
+                let petting = Petting::new(&resolved, origin);
+                if resolved.sustain.is_some() && command != Command::Pet
+                    || petting.is_some() && !self.capabilities.sustained_pet
+                    || slow_stroke && !resolved.sustain.is_some_and(|s| s.slow_strokes)
+                    || resolved.duration.is_zero()
                     || resolved.duration > MAX_REACTION_DURATION
                     || resolved.cooldown > MAX_REACTION_COOLDOWN
                     || !resolved.transitions.valid()
+                    || resolved
+                        .sustain
+                        .is_some_and(|s| !s.valid(resolved.duration))
                     || !resolved.channels.within(self.capabilities.overlay_channels)
                     || resolved
                         .rule_id
@@ -1411,8 +1606,12 @@ impl Intentional {
                     Action::Reaction {
                         handle: resolved.handle,
                         duration: resolved.duration,
+                        petting: Petting::new(&resolved, origin),
                     },
                 )
+            }
+            Command::Pet if slow_stroke => {
+                return Ok(AdmitOutcome::Rejected(Rejection::Unsupported))
             }
             Command::Pet => (Pose::Pet, facing, View::Front, Duration::ZERO, Action::Pet),
             _ => return self.noop(command, origin),
@@ -1438,17 +1637,18 @@ impl Intentional {
             // comes from its own resolution.
             let performance = match reaction {
                 Some(resolved) => (
-                    Some(resolved.duration),
+                    Petting::new(&resolved, origin)
+                        .map_or(Track::Ends(resolved.duration), |p| p.sustain.track()),
                     resolved.channels,
                     resolved.transitions,
                 ),
                 None => (
-                    self.finite_duration(pose),
+                    self.track(pose),
                     self.pose_channels(pose),
                     self.capabilities.pose_transitions.get(pose),
                 ),
             };
-            self.select(pose, facing, view, phase, performance, false)?;
+            self.select(pose, facing, view, phase, performance, Blend::Ordinary)?;
         }
         self.finish(Terminal::Cancelled("superseded"), now);
         self.restoring = false;
@@ -1468,6 +1668,7 @@ impl Intentional {
             command,
             action,
         });
+        self.brief |= self.petting().is_some();
         self.start_cooldown(cooldown_end, now);
         Ok(AdmitOutcome::Accepted(id))
     }
@@ -1716,11 +1917,11 @@ impl Intentional {
             View::Front,
             Duration::ZERO,
             (
-                None,
+                Track::Open,
                 self.pose_channels(pose),
                 self.capabilities.transitions_of(pose),
             ),
-            true,
+            Blend::Release,
         )
     }
     pub(crate) fn can_fly(&self) -> bool {
@@ -1810,10 +2011,122 @@ impl Intentional {
                 Some(&Action::Reaction {
                     handle: active,
                     duration,
+                    ..
                 }) if active == handle => Some(duration),
                 _ => None,
             },
             _ => None,
+        }
+    }
+
+    fn track(&self, pose: Pose) -> Track {
+        match self.petting() {
+            Some(petting) if petting.hold == Hold::Looping && pose == self.planned.pose => {
+                petting.sustain.track()
+            }
+            _ => self.finite_duration(pose).map_or(Track::Open, Track::Ends),
+        }
+    }
+
+    fn petting(&self) -> Option<Petting> {
+        match self.current_action() {
+            Some(&Action::Reaction { petting, .. }) => petting,
+            _ => None,
+        }
+    }
+
+    fn petting_mut(&mut self) -> Option<&mut Petting> {
+        match &mut self.active.as_mut()?.action {
+            Action::Reaction { petting, .. } => petting.as_mut(),
+            _ => None,
+        }
+    }
+
+    /// The limits of the sustained Pet that is playing and what keeps it going.
+    /// `None` once she has begun to go back to her posture.
+    pub(crate) fn sustained(&self) -> Option<(Sustain, Hold)> {
+        self.petting()
+            .filter(|_| matches!(self.planned.pose, Pose::Reaction(_)))
+            .map(|petting| (petting.sustain, petting.hold))
+    }
+
+    /// The hand is gone or, with `spent`, its time is up. This is no
+    /// interruption: the action lasts until her posture is back.
+    pub(crate) fn leave(&mut self, spent: bool) -> Result<(), HostError> {
+        let Some(petting) = self.petting_mut().filter(|p| p.hold == Hold::Looping) else {
+            return Ok(());
+        };
+        petting.hold = if spent { Hold::Spent } else { Hold::Leaving };
+        let Petting { sustain, shown, .. } = *petting;
+        match sustain.exit.filter(|_| shown) {
+            Some(exit) => self.within(exit, sustain),
+            None => {
+                self.front(self.posture.pose(), self.planned.facing)?;
+                self.leave_untold();
+                Ok(())
+            }
+        }
+    }
+
+    /// She was leaving, and a new contact brings her back. Its limits, or `None`
+    /// if there is nothing to come back to.
+    pub(crate) fn resume(&mut self) -> Result<Option<Sustain>, HostError> {
+        if !matches!(self.sustained(), Some((_, Hold::Leaving))) {
+            return Ok(None);
+        }
+        let petting = self.petting_mut().expect("sustained");
+        petting.hold = Hold::Looping;
+        petting.since = None;
+        let sustain = petting.sustain;
+        self.within(sustain.loop_start, sustain)?;
+        Ok(Some(sustain))
+    }
+
+    /// Go to another place in the same performance.
+    fn within(&mut self, phase: Duration, sustain: Sustain) -> Result<(), HostError> {
+        let Selection { pose, facing, .. } = self.planned;
+        let transitions = PerformanceTransitions {
+            entry_ms: None,
+            exit_ms: self.planned_exit_ms,
+        };
+        let performance = (self.track(pose), self.planned_channels, transitions);
+        let blend = Blend::Within(sustain.blend_ms);
+        self.select(pose, facing, View::Front, phase, performance, blend)?;
+        self.leave_untold();
+        Ok(())
+    }
+
+    /// The log says nothing about the selection just planned.
+    fn leave_untold(&mut self) {
+        let id = self.planned.id;
+        if self.untold.end != id {
+            self.untold.start = id;
+        }
+        self.untold.end = id + 1;
+    }
+
+    pub(crate) fn telling(&self, selection: &Selection) -> Telling {
+        if self.untold.contains(&selection.id) {
+            Telling::Nothing
+        } else if self.petting().is_some() && matches!(selection.pose, Pose::Reaction(_)) {
+            Telling::Begins
+        } else if self.brief {
+            Telling::Brief
+        } else {
+            Telling::Everything
+        }
+    }
+
+    /// Whether a hand can keep her going at all.
+    pub(crate) fn sustains(&self) -> bool {
+        self.capabilities.sustained_pet
+    }
+
+    /// Whether a slow stroke can start something in the posture she has.
+    pub(crate) fn seeks_slow(&self) -> bool {
+        match self.posture {
+            Posture::Standing => self.capabilities.slow_stroke_standing,
+            Posture::Sitting => self.capabilities.slow_stroke_sitting,
         }
     }
 
@@ -1849,9 +2162,7 @@ impl Intentional {
             .phase
             .checked_add(elapsed)
             .ok_or("Direct selection phase exhausted")?;
-        if let Some(end) = self.finite_duration(sample.pose) {
-            sample.phase = sample.phase.min(end);
-        }
+        sample.phase = self.track(sample.pose).at(sample.phase);
         if let Some(transition) = &self.transition {
             let incoming = PoseLeaf {
                 pose: sample.pose,
@@ -1893,13 +2204,18 @@ impl Intentional {
             None if planned => self.planned_exit_ms,
             None => self.capabilities.transitions_of(selection.pose).exit_ms,
         };
+        // An older frame of a loop that has just ended was still drawn from it.
+        let looped = (self.committed.as_ref())
+            .map(|shown| shown.track)
+            .filter(|track| matches!(track, Track::Loops { .. }))
+            .filter(|_| selection.id == self.submitted.id);
         self.committed = Some(Committed {
             pose_time,
             visible_exit_ms,
-            finite: if planned {
-                self.planned_finite
+            track: if planned {
+                self.planned_track
             } else {
-                self.finite_duration(selection.pose)
+                looped.unwrap_or_else(|| self.track(selection.pose))
             },
         });
         // Posture changes only below, so a reaction played in this one.
@@ -1960,11 +2276,22 @@ impl Intentional {
                 // lagging superseded frame never does.
                 let complete = matches!(
                     self.current_action(),
-                    Some(&Action::Reaction { handle: active, duration })
+                    Some(&Action::Reaction { handle: active, duration, .. })
                         if active == handle && selection.phase == duration
                 ) && selection.id == self.planned.id;
                 if complete {
+                    let untold = self.petting().is_some();
                     self.front(self.posture.pose(), selection.facing)?;
+                    if untold {
+                        self.leave_untold();
+                    }
+                } else if let Some(petting) = self.petting_mut().filter(|_| planned) {
+                    petting.shown = true;
+                    let since = *petting.since.get_or_insert(pose_time);
+                    let played = pose_time.saturating_sub(since);
+                    if petting.sustain.max.is_some_and(|max| played >= max) {
+                        self.leave(true)?;
+                    }
                 }
             }
             Pose::Idle | Pose::Sitting => {
@@ -1992,8 +2319,12 @@ impl Intentional {
                         facing,
                         view,
                         Duration::ZERO,
-                        (None, channels, self.capabilities.pose_transitions.walk),
-                        false,
+                        (
+                            Track::Open,
+                            channels,
+                            self.capabilities.pose_transitions.walk,
+                        ),
+                        Blend::Ordinary,
                     )?;
                 } else {
                     self.finish(Terminal::Completed, now);
@@ -2090,6 +2421,9 @@ mod tests {
         seated_pet: false,
         standing_pet: false,
         stroke_pet: false,
+        sustained_pet: false,
+        slow_stroke_standing: false,
+        slow_stroke_sitting: false,
         transitions: false,
         overlay_channels: 0,
         pose_transitions: crate::direct::PoseTransitions::NONE,
@@ -2576,6 +2910,9 @@ mod tests {
             seated_pet: true,
             standing_pet: true,
             stroke_pet: true,
+            sustained_pet: false,
+            slow_stroke_standing: false,
+            slow_stroke_sitting: false,
             ..CAPS
         }
     }
@@ -2639,6 +2976,7 @@ mod tests {
             cooldown,
             transitions: Default::default(),
             channels: ChannelMask::NONE,
+            sustain: None,
         })
     }
 
@@ -2720,6 +3058,7 @@ mod tests {
                 ground: false,
                 origin: ReactionOrigin::Developer,
                 channels: ChannelMask::NONE,
+                slow_stroke: false
             }
         );
         assert!(cooling.is_empty());
@@ -2928,6 +3267,7 @@ mod tests {
                 cooldown,
                 transitions: Default::default(),
                 channels: ChannelMask::NONE,
+                sustain: None,
             })]);
             assert!(intent
                 .admit_at(
@@ -2949,6 +3289,7 @@ mod tests {
             cooldown: MAX_REACTION_COOLDOWN,
             transitions: Default::default(),
             channels: ChannelMask::NONE,
+            sustain: None,
         })]);
         assert!(matches!(
             intent

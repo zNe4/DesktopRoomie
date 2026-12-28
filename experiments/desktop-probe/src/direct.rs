@@ -110,12 +110,14 @@ pub use crate::attention::{
     AttentionCapabilities, AttentionChannel, AttentionChannelConfig, AttentionFatigue,
     AttentionPoses, AttentionSample, PoseAttention, ATTENTION_UNIT,
 };
+pub use crate::contact::PettingReplay;
 pub use crate::held::{HeldHandle, HeldPerformance, HeldPin};
+use crate::intentional::Telling;
 pub use crate::intentional::{
     Airborne, Capabilities, Facing, Landing, PerformanceTransitions, Physical, Pose,
     PoseTransitions, PostureDurations, ReactionContext, ReactionHandle, ReactionOrigin,
     ReactionPosture, ReactionResolution, ReactionRuleId, ReactionTrigger, ResolvedReaction,
-    Selection, Throw, View,
+    Selection, Sustain, Throw, View,
 };
 pub use crate::overlay::{
     ChannelMask, OverlayHandle, OverlaySample, OverlaySamples, OverlayTiming, PoseChannels,
@@ -524,6 +526,11 @@ pub(crate) struct DirectBody {
     shape_sets: u64,
     discarded: u64,
     latest_selection_id: u64,
+    /// The number of the last selection the log tells about. Those it leaves out
+    /// take none, so no gap shows that there was one.
+    logged_seq: u64,
+    /// What the log may tell about the frame that is returning.
+    telling: Telling,
     pending_cut: Option<(Capture, Instant)>,
 }
 
@@ -561,6 +568,8 @@ impl DirectBody {
             shape_sets: 0,
             discarded: 0,
             latest_selection_id: 0,
+            logged_seq: 0,
+            telling: Telling::Everything,
             pending_cut: None,
         }
     }
@@ -727,11 +736,19 @@ impl DirectBody {
         }
         if self.matches_pending_cut(capture) {
             let (cut, returned) = self.pending_cut.take().expect("matching cut");
-            if let Some(old) = &self.coverage {
+            if self.telling != Telling::Everything {
+                self.log_cut(format_args!(
+                    "fresh selection={} cut_ordinal={} sample_ordinal={} wall={:?}",
+                    self.logged_seq,
+                    cut.ordinal,
+                    capture.ordinal,
+                    now().saturating_duration_since(returned),
+                ));
+            } else if let Some(old) = &self.coverage {
                 let (interception, pass_through) = coverage_difference(&old.region, &region);
                 self.log_cut(format_args!(
                     "fresh selection={} cut_ordinal={} sample_ordinal={} wall={:?} cut_pose={:?} old_pose={:?} sample_pose={:?} interception_px={interception} pass_through_px={pass_through}",
-                    self.latest_selection_id, cut.ordinal, capture.ordinal,
+                    self.logged_seq, cut.ordinal, capture.ordinal,
                     now().saturating_duration_since(returned), cut.pose_time, old.provenance.pose_time,
                     capture.pose_time,
                 ));
@@ -894,9 +911,14 @@ impl DirectBody {
                     } else {
                         self.positive_evaluations += 1;
                         if let Some(selection) = step.pose.selection {
-                            if selection.id != self.latest_selection_id {
+                            if selection.id != self.latest_selection_id
+                                && self.telling != Telling::Everything
+                            {
+                                self.log_privately(step.pose, selection, returned, elapsed);
+                            } else if selection.id != self.latest_selection_id {
                                 self.retire_cut("superseded");
                                 self.latest_selection_id = selection.id;
+                                self.logged_seq = selection.id;
                                 self.pending_cut = Some((step.pose, returned));
                                 self.log_cut(format_args!(
                                     "returned={returned:?} selection={selection:?} ordinal={} eligible_elapsed={elapsed:?} presents={} evaluations={} alpha_accepted={} checked_sets={}",
@@ -1012,6 +1034,31 @@ impl DirectBody {
         })
     }
 
+    /// What the log may tell about the frame about to be recorded.
+    pub(crate) fn tell(&mut self, telling: Telling) {
+        self.telling = telling;
+    }
+
+    /// A new selection in a run in which a hand could keep her going.
+    fn log_privately(
+        &mut self,
+        capture: Capture,
+        selection: Selection,
+        returned: Instant,
+        elapsed: Duration,
+    ) {
+        if self.telling != Telling::Nothing {
+            self.retire_cut("superseded");
+            self.logged_seq += 1;
+            self.log_cut(format_args!(
+                "returned={returned:?} selection={} pose={:?} facing={:?} view={:?} ordinal={} eligible_elapsed={elapsed:?}",
+                self.logged_seq, selection.pose, selection.facing, selection.view, capture.ordinal,
+            ));
+        }
+        self.latest_selection_id = selection.id;
+        self.pending_cut = (self.telling == Telling::Brief).then_some((capture, returned));
+    }
+
     fn log_cut(&self, message: std::fmt::Arguments<'_>) {
         crate::developer_input::diagnostic(format_args!("coverage {message}"));
     }
@@ -1020,7 +1067,7 @@ impl DirectBody {
         if let Some((capture, _)) = self.pending_cut.take() {
             self.log_cut(format_args!(
                 "selection={} ordinal={} {reason}",
-                self.latest_selection_id, capture.ordinal
+                self.logged_seq, capture.ordinal
             ));
         }
     }

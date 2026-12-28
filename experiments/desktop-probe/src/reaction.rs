@@ -10,6 +10,7 @@ use crate::draw;
 use crate::intentional::{
     Capabilities, PerformanceTransitions, ReactionContext, ReactionHandle, ReactionOrigin,
     ReactionPosture, ReactionResolution, ReactionRuleId, ReactionTrigger, ResolvedReaction,
+    Sustain,
 };
 use crate::overlay::{ChannelMask, ResolvedOverlay, ResolvedOverlays, MAX_OVERLAY_CHANNELS};
 use crate::HostError;
@@ -41,13 +42,20 @@ pub struct ReactionPerformance {
     /// Overlay channels the performance allows.
     pub channels: ChannelMask,
     pub transitions: PerformanceTransitions,
+    /// Only for a performance that a `Pet` rule, or `bound_pet`, selects.
+    pub sustain: Option<Sustain>,
 }
 
 impl ReactionPerformance {
+    fn slow(&self) -> bool {
+        self.sustain.is_some_and(|s| s.slow_strokes)
+    }
+
     fn valid(&self) -> bool {
         !self.duration.is_zero()
             && self.duration <= MAX_REACTION_DURATION
             && self.transitions.valid()
+            && self.sustain.is_none_or(|s| s.valid(self.duration))
     }
 
     fn resolved(&self, rule_id: Option<ReactionRuleId>, cooldown: Duration) -> ReactionResolution {
@@ -58,6 +66,7 @@ impl ReactionPerformance {
             cooldown,
             channels: self.channels,
             transitions: self.transitions,
+            sustain: self.sustain,
         })
     }
 }
@@ -88,6 +97,8 @@ impl ReactionRule {
     fn admits(&self, trigger: ReactionTrigger, ctx: &ReactionContext) -> bool {
         self.matches(trigger, ctx.posture, ctx.origin)
             && self.ground.is_none_or(|g| g == ctx.ground)
+            && (!ctx.slow_stroke
+                || matches!(&self.effect, ReactionEffect::Performance(p) if p.slow()))
     }
 
     fn matches(
@@ -112,7 +123,11 @@ impl ReactionRule {
 
     fn valid(&self, id: ReactionRuleId) -> bool {
         let effect = match self.effect {
-            ReactionEffect::Performance(performance) => performance.valid(),
+            // Only petting has a hand that can keep it going.
+            ReactionEffect::Performance(performance) => {
+                performance.valid()
+                    && (performance.sustain.is_none() || self.trigger == ReactionTrigger::Pet)
+            }
             ReactionEffect::Overlays(overlays) => ResolvedOverlays {
                 rule_id: id,
                 cooldown: self.cooldown,
@@ -189,6 +204,7 @@ impl ReactionTable {
     ) -> Option<&ReactionPerformance> {
         self.bound_pet
             .as_ref()
+            .filter(|pet| !ctx.slow_stroke || pet.slow())
             .filter(|_| trigger == ReactionTrigger::Pet && ctx.posture == ReactionPosture::Standing)
     }
 
@@ -267,6 +283,23 @@ impl ReactionTable {
         capabilities.idle_cue_sitting = any(IdleCue, Sitting, Routine);
         capabilities.seated_pet = any(Pet, Sitting, Popup);
         capabilities.standing_pet = bound || any(Pet, Standing, Popup);
+        // Every performance that a stroke can select in this posture.
+        let stroked = |posture| {
+            let bound = self.bound_pet.filter(|_| posture == Standing);
+            let rules = (self.rules.iter())
+                .filter(move |rule| self.takes(posture) && rule.matches(Pet, posture, Stroke));
+            rules
+                .filter_map(|rule| match rule.effect {
+                    ReactionEffect::Performance(performance) => Some(performance),
+                    _ => None,
+                })
+                .chain(bound)
+        };
+        let slow = |posture| stroked(posture).any(|performance| performance.slow());
+        capabilities.sustained_pet = (stroked(Standing).chain(stroked(Sitting)))
+            .any(|performance| performance.sustain.is_some());
+        capabilities.slow_stroke_standing = slow(Standing);
+        capabilities.slow_stroke_sitting = slow(Sitting);
         capabilities.stroke_pet = bound || any(Pet, Standing, Stroke) || any(Pet, Sitting, Stroke);
     }
 }
