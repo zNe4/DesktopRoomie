@@ -232,6 +232,15 @@ fn a_menu_pet_and_a_pet_without_a_response_have_no_answer() {
         let t = sim.t;
         assert_eq!(sim.intent.touched(s, t, ms(16), ON, CANVAS).unwrap(), s);
     }
+    // Without a response nothing asks where the hand is, so it is not kept.
+    let now = Instant::now();
+    for (sustain, kept) in [(CROWN, false), (answering(CROWN), true)] {
+        let root = Point::new(330, 150);
+        let mut contact = Contact::new(sustain, 360, root, now);
+        assert!(contact.at.is_some() == kept);
+        contact.touch(root, now);
+        assert!(contact.at.is_some() == kept);
+    }
 }
 
 #[test]
