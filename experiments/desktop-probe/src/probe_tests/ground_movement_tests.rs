@@ -1581,8 +1581,7 @@ fn physical_fall_cuts_authored_transitions_except_an_active_held_release() {
         let intent = runtime.intent.as_mut().unwrap();
         commit(intent, PERIOD);
         if releasing {
-            intent.hold_next = Some(held.handle);
-            intent.acquire().unwrap();
+            intent.acquire(held.handle).unwrap();
             assert_eq!(commit(intent, PERIOD * 2).transition, None);
             intent.release_grip().unwrap();
             let first = commit(intent, PERIOD * 3);

@@ -112,6 +112,7 @@ impl Rig {
         r.intent = Some(
             intentional::Intentional::new(Some(1.0), ms(8), caps, 0).with_transitions(ms(250)),
         );
+        r.brain.seed_held(0);
         let mut routine = autonomy::QuietRoutine::new(1);
         routine.settled(0, START);
         r.brain.routine = Some(routine);
@@ -139,6 +140,11 @@ impl Rig {
 
     fn intent(&self) -> &intentional::Intentional {
         self.r.intent.as_ref().unwrap()
+    }
+
+    /// The reaction and the Held state.
+    fn seeds(&self) -> [u64; 2] {
+        [self.intent().reaction_state(), self.r.brain.held_state()]
     }
 
     fn home(&self) -> Option<Point> {
@@ -1290,7 +1296,9 @@ fn the_release_into_airborne_equals_the_release_into_idle() {
                 let mut frames = Vec::new();
                 for time in (8..=600).step_by(8) {
                     match time {
-                        104 => assert!(intent.acquire().unwrap().is_some()),
+                        104 => {
+                            assert_eq!(intent.acquire(crate::held::ONE).unwrap(), [PIN.x, PIN.y])
+                        }
                         208 if thrown => {
                             assert!(intent.throwable());
                             assert_eq!(intent.launch(-1).unwrap(), Facing::Left);
@@ -1469,7 +1477,7 @@ fn each_pickup_draws_once_and_a_press_or_a_click_never() {
     for ground in [false, true] {
         let mut rig = Rig::with(ground, caps.clone());
         rig.frame();
-        let [reactions, mut state] = rig.intent().seeds();
+        let [reactions, mut state] = rig.seeds();
         let mut seen = std::collections::BTreeSet::new();
         // A click, held still and let go.
         rig.pointer = rig.w.confirmed_origin() + (80, 80);
@@ -1488,7 +1496,7 @@ fn each_pickup_draws_once_and_a_press_or_a_click_never() {
         rig.r.pointer.release_with(|| Ok(())).unwrap();
         rig.r.safety.clear();
         rig.r.left_click = None;
-        assert_eq!(rig.intent().seeds(), [reactions, state]);
+        assert_eq!(rig.seeds(), [reactions, state]);
         for pickup in 0..24 {
             // Regrabbed at once, during the release, after it, or in flight.
             for _ in 0..[0, 5, 60][pickup % 3] {
@@ -1497,11 +1505,11 @@ fn each_pickup_draws_once_and_a_press_or_a_click_never() {
             rig.time += 100;
             rig.pointer = rig.w.requested_origin() + (80, 80);
             rig.press(1);
-            assert_eq!(rig.intent().seeds(), [reactions, state], "pressed");
+            assert_eq!(rig.seeds(), [reactions, state], "pressed");
             let shown = rig.intent().sample(ms(rig.time), Duration::ZERO).unwrap();
             rig.motion(rig.pointer + (12, 0));
             let expected = both[(crate::draw::next(&mut state) % 2) as usize];
-            assert_eq!(rig.intent().seeds(), [reactions, state], "picked up");
+            assert_eq!(rig.seeds(), [reactions, state], "picked up");
             // Nothing moves to the new pin before its first frame returns.
             assert_eq!(
                 rig.intent().sample(ms(rig.time), Duration::ZERO).unwrap(),
@@ -1528,7 +1536,7 @@ fn each_pickup_draws_once_and_a_press_or_a_click_never() {
                 rig.release();
                 assert!(rig.r.flight.is_none());
             }
-            assert_eq!(rig.intent().seeds(), [reactions, state], "released");
+            assert_eq!(rig.seeds(), [reactions, state], "released");
             seen.insert(expected.handle.0);
         }
         assert_eq!(seen.len(), 2);

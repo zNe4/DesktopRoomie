@@ -576,7 +576,7 @@ fn every_cut_and_every_foreign_state_ends_it_at_once() {
     assert!(rig.frame().attention.is_none());
 
     let mut rig = Rig::new(attention(), 10).engaged();
-    rig.r.intent.acquire().unwrap();
+    rig.r.intent.acquire(crate::held::ONE).unwrap();
     for _ in 0..5 {
         assert!(!rig.r.intent.senses_cursor());
         assert!(rig.frame().attention.is_none());
@@ -719,7 +719,7 @@ fn a_refused_frame_leaves_nothing_behind_even_if_she_is_replaced_before_the_retr
     let cases: [(&str, Replace); 4] = [
         ("Turn", |rig| rig.act(AttentionAction::Turn(Facing::Right))),
         ("Held", |rig| {
-            rig.r.intent.acquire().unwrap();
+            rig.r.intent.acquire(crate::held::ONE).unwrap();
         }),
         ("Back", |rig| {
             // Up the screen, so that she walks away from the viewer.

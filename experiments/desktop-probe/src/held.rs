@@ -231,9 +231,10 @@ impl ProbeRuntime {
             let Some(intent) = &mut self.intent else {
                 return Ok(false);
             };
-            let Some((held, [x, y])) = intent.acquire()? else {
+            let Some(held) = self.brain.carry(intent.carries()) else {
                 return Ok(false);
             };
+            let [x, y] = intent.acquire(held)?;
             self.reset_pet_stroke();
             self.invalidate_routine();
             let k = Point::new(x, y);
@@ -391,6 +392,9 @@ impl ProbeRuntime {
 /// Immediate-confirmation model for the diagnostic Workbench.
 pub struct Replay {
     intent: intentional::Intentional,
+    brain: crate::brain::Brain,
+    /// What the next grab uses instead of a choice.
+    next: Option<HeldHandle>,
     bounds: Bounds,
     size: Size,
     origin: Point,
@@ -429,6 +433,8 @@ impl Replay {
         intent.replay_source(source)?;
         Ok(Self {
             intent,
+            brain: Default::default(),
+            next: None,
             bounds,
             size,
             origin,
@@ -519,7 +525,9 @@ impl Replay {
                 {
                     return Err("grab outside client".into());
                 }
-                let (_, [x, y]) = self.intent.acquire()?.ok_or("Held unavailable")?;
+                let fixed = self.next.take();
+                let held = fixed.or_else(|| self.brain.carry(self.intent.carries()));
+                let [x, y] = self.intent.acquire(held.ok_or("Held unavailable")?)?;
                 let k = Point::new(x, y);
                 let limit = if self.isolated {
                     envelope(self.bounds, self.size, k, &[]).unwrap_or(self.bounds)
@@ -560,7 +568,7 @@ impl Replay {
                 self.press = None;
                 self.gesture = None;
                 self.flight = None;
-                self.intent.hold_next = None;
+                self.next = None;
                 self.intent.reset_standing("cancel")?;
                 self.drag = None;
                 self.ease = None;
@@ -572,10 +580,10 @@ impl Replay {
     }
     /// Fix how the next grab carries her, instead of drawing it.
     pub fn hold_next(&mut self, held: HeldHandle) -> Result<(), HostError> {
-        if !self.intent.can_hold(held) {
+        if !self.intent.carries().iter().any(|h| h.handle == held) {
             return Err("Unknown Held performance".into());
         }
-        self.intent.hold_next = Some(held);
+        self.next = Some(held);
         Ok(())
     }
     pub fn set_period(&mut self, p: Duration) {

@@ -784,7 +784,7 @@ fn held_cuts_active_layers_and_never_resurrects_them() {
     rig.start(&[gaze(1), eyes(2)]);
     let before = rig.frame(PERIOD);
     assert!(before.overlays[GAZE].is_some() && before.overlays[EYES].is_some());
-    rig.intent.acquire().unwrap();
+    rig.intent.acquire(crate::held::ONE).unwrap();
     assert_eq!(rig.peek(Duration::ZERO), before);
     let first = rig.frame(PERIOD);
     assert_eq!(first.pose, Pose::Held(crate::held::ONE));
@@ -803,7 +803,7 @@ fn promotion_cuts_a_running_reaction_even_with_pending_hard_cut() {
     r.react(BOTH);
     assert!(matches!(r.frame(PERIOD).pose, Pose::Reaction(_)));
     r.intent.reset_standing("prior interruption").unwrap();
-    r.intent.acquire().unwrap();
+    r.intent.acquire(crate::held::ONE).unwrap();
     let sel = r.frame(PERIOD);
     assert_eq!(sel.pose, Pose::Held(crate::held::ONE));
     assert_eq!(sel.pin_weight(), Some(1_000_000));

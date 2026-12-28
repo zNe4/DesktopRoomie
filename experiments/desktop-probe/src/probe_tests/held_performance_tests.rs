@@ -1,6 +1,7 @@
 //! Several ways to carry her: which one a pickup chooses, and what every frame
 //! says about it afterwards. All frames pass the check of a synthetic backend.
 use super::*;
+use crate::brain::Brain;
 use crate::conformance_tests::{check_held, two_carries};
 use crate::direct::{
     Airborne, Capabilities, Facing, Landing, PerformanceTransitions, Physical, Pose, Selection,
@@ -389,7 +390,23 @@ fn one_frame_longer_than_the_release_shows_its_start_and_then_nothing_of_it() {
     assert_eq!((second.pin, second.transition), (None, None));
 }
 
-fn intent(held: Vec<HeldPerformance>, seed: u64) -> Intentional {
+/// The choice and the pickup, as every owner of both joins them.
+struct Carrier {
+    brain: Brain,
+    intent: Intentional,
+}
+impl Carrier {
+    fn pick_up(&mut self) -> Option<(HeldHandle, [i32; 2])> {
+        let held = self.brain.carry(self.intent.carries())?;
+        Some((held, self.intent.acquire(held).unwrap()))
+    }
+    /// The reaction and the Held state.
+    fn seeds(&self) -> [u64; 2] {
+        [self.intent.reaction_state(), self.brain.held_state()]
+    }
+}
+
+fn carrier(held: Vec<HeldPerformance>, seed: u64) -> Carrier {
     let transitions = !held.is_empty();
     let caps = Capabilities {
         held,
@@ -397,38 +414,105 @@ fn intent(held: Vec<HeldPerformance>, seed: u64) -> Intentional {
         ..Capabilities::IDLE
     };
     caps.validate().unwrap();
-    Intentional::new(None, ms(16), caps, seed)
+    let mut brain = Brain::default();
+    brain.seed_held(seed);
+    Carrier {
+        brain,
+        intent: Intentional::new(None, ms(16), caps, seed),
+    }
 }
 
 #[test]
 fn only_a_choice_uses_a_random_number_and_never_a_reaction_number() {
     for seed in [0, 1, 7, u64::MAX] {
-        let mut none = intent(vec![], seed);
+        let mut none = carrier(vec![], seed);
         let before = none.seeds();
-        assert_eq!(none.acquire().unwrap(), None);
+        assert_eq!(none.pick_up(), None);
         assert_eq!(none.seeds(), before);
         let [a, b] = two_carries();
-        let mut one = intent(vec![b], seed);
+        let mut one = carrier(vec![b], seed);
         for _ in 0..5 {
-            assert_eq!(one.acquire().unwrap(), Some((b.handle, b.pins[0])));
+            assert_eq!(one.pick_up(), Some((b.handle, b.pins[0])));
         }
         assert_eq!(one.seeds(), before);
 
-        let mut two = intent(vec![a, b], seed);
+        let mut two = carrier(vec![a, b], seed);
         let [reactions, mut state] = two.seeds();
         for _ in 0..50 {
             let expected = [a, b][(draw::next(&mut state) % 2) as usize];
-            let chosen = two.acquire().unwrap();
+            let chosen = two.pick_up();
             assert_eq!(chosen, Some((expected.handle, expected.pins[0])));
             assert_eq!(two.seeds(), [reactions, state]);
         }
-        // A replay fixes one pickup, without a draw.
-        for held in [a, b, a] {
-            two.hold_next = Some(held.handle);
-            assert_eq!(two.acquire().unwrap().unwrap().0, held.handle);
-            assert_eq!(two.seeds(), [reactions, state]);
+    }
+}
+
+#[test]
+fn a_replay_fixes_one_pickup_without_a_draw_and_chooses_the_next() {
+    let [a, b] = two_carries();
+    let mut c = Carried::new(Facing::Left, 16, 1000);
+    let mut grab = |fixed: Option<HeldHandle>| {
+        c.frame();
+        if let Some(held) = fixed {
+            c.replay.hold_next(held).unwrap();
         }
-        assert_eq!(two.hold_next, None);
+        let before = c.replay.brain.held_state();
+        c.input("grab");
+        assert_eq!(c.replay.next, None);
+        let Pose::Held(held) = c.frame().pose else {
+            panic!("not carried")
+        };
+        c.input("release");
+        (held, before, c.replay.brain.held_state())
+    };
+    let mut state = draw::mix(u64::from_be_bytes(*b"HeldDraw"));
+    let mut drawn = std::collections::BTreeSet::new();
+    for _ in 0..12 {
+        for fixed in [a, b, a] {
+            assert_eq!(grab(Some(fixed.handle)), (fixed.handle, state, state));
+        }
+        let before = state;
+        let chosen = [a, b][(draw::next(&mut state) % 2) as usize].handle;
+        assert_eq!(grab(None), (chosen, before, state));
+        drawn.insert(chosen.0);
+    }
+    assert_eq!(drawn.len(), 2);
+}
+
+#[test]
+fn an_undeclared_performance_is_refused_before_anything_changes() {
+    let [a, b] = two_carries();
+    for declared in [vec![], vec![a], vec![a, b]] {
+        let caps = Capabilities {
+            transitions: true,
+            held: declared,
+            pet: Some(ms(1000)),
+            ..Capabilities::IDLE
+        };
+        let mut intent = Intentional::new(None, ms(16), caps, 0).with_transitions(ms(250));
+        let host = Admission {
+            origin: Point::new(0, 0),
+            bounds: Bounds::new(0, 9, 0, 9),
+            ground: false,
+            paused: false,
+            ready: true,
+        };
+        let none = &mut intentional::no_reactions;
+        let pet = intent.admit(Command::Pet, ActionOrigin::Popup, host, none);
+        assert!(matches!(pet, Ok(AdmitOutcome::Accepted(_))));
+        let shown = intent.sample(ms(16), ms(16)).unwrap();
+        intent.returned(shown, ms(16), Instant::now()).unwrap();
+        let next = intent.sample(ms(32), ms(16)).unwrap();
+        assert_eq!(next.pose, Pose::Pet);
+        for foreign in [HeldHandle(0), HeldHandle(11), HeldHandle(u32::MAX)] {
+            assert!(intent.acquire(foreign).is_err());
+            assert!(!intent.grip_active());
+            assert_eq!(intent.sample(ms(32), ms(16)).unwrap(), next);
+            // The petting has not ended, so nothing else may start.
+            assert_eq!(intent.pet_terminal(), None);
+            let refused = intent.validate(Command::Pet, ActionOrigin::Popup, host);
+            assert_eq!(refused, Err(intentional::Rejection::Busy));
+        }
     }
 }
 
@@ -436,8 +520,8 @@ fn only_a_choice_uses_a_random_number_and_never_a_reaction_number() {
 fn equal_seeds_repeat_the_sequence_and_the_weights_hold() {
     let [mut a, b] = two_carries();
     let sequence = |held: Vec<HeldPerformance>, seed, n| {
-        let mut intent = intent(held, seed);
-        let next = |_| intent.acquire().unwrap().unwrap().0 .0;
+        let mut two = carrier(held, seed);
+        let next = |_| two.pick_up().unwrap().0 .0;
         (0..n).map(next).collect::<Vec<_>>()
     };
     let first = |seed| sequence(vec![a, b], seed, 12);
@@ -457,7 +541,7 @@ fn equal_seeds_repeat_the_sequence_and_the_weights_hold() {
 fn the_two_random_streams_never_coincide() {
     let domain = u64::from_be_bytes(*b"HeldDraw");
     for seed in [0, 1, 7, u64::MAX, domain, 0x9e37_79b9_7f4a_7c15] {
-        let [mut reactions, mut held] = intent(vec![], seed).seeds();
+        let [mut reactions, mut held] = carrier(vec![], seed).seeds();
         assert_eq!(reactions, seed);
         assert_ne!(reactions, held);
         let numbers = |state: &mut u64| -> std::collections::BTreeSet<u64> {
@@ -465,6 +549,29 @@ fn the_two_random_streams_never_coincide() {
         };
         assert!(numbers(&mut reactions).is_disjoint(&numbers(&mut held)));
     }
+}
+
+/// A runtime that has not prepared a character yet, and every replay.
+#[test]
+fn an_unseeded_brain_has_the_held_stream_of_seed_zero() {
+    let mut seeded = Brain::default();
+    seeded.seed_held(0);
+    let unseeded = Brain::default().held_state();
+    assert_eq!(unseeded, seeded.held_state());
+    assert_ne!(unseeded, 0);
+}
+
+/// Preparing a character needs a live connection, so pin its source instead.
+#[test]
+fn the_held_stream_is_seeded_with_the_reactions_of_the_same_character() {
+    let source = include_str!("../runtime_presentation.rs");
+    let (_, prepare) = source.split_once("let reaction_seed = ").unwrap();
+    let (prepare, _) = prepare.split_once("state.prepared(").unwrap();
+    let (before, after) = prepare
+        .split_once("self.brain.seed_held(reaction_seed);")
+        .unwrap();
+    assert!(before.contains(".rotate_left(17);"));
+    assert!(after.contains("Intentional::new(") && after.contains("reaction_seed,"));
 }
 
 #[test]
@@ -530,7 +637,7 @@ fn a_replay_refuses_an_unknown_performance_and_forgets_a_cancelled_one() {
     assert!(c.replay.hold_next(HeldHandle(1)).is_err());
     c.replay.hold_next(HeldHandle(10)).unwrap();
     c.input("cancel");
-    assert_eq!(c.replay.intent.hold_next, None);
+    assert_eq!(c.replay.next, None);
 }
 
 #[test]

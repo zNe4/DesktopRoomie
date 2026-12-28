@@ -805,8 +805,6 @@ struct Active {
 const GRIP_TIME: Duration = Duration::from_millis(250);
 /// The range that reaction weights have too.
 const MAX_HELD_WEIGHT: u32 = crate::reaction::MAX_REACTION_WEIGHT;
-/// Separates the Held stream from the reaction stream of the same seed.
-const HELD_DOMAIN: u64 = u64::from_be_bytes(*b"HeldDraw");
 #[derive(Clone, Copy)]
 struct GripBlend {
     /// What this pickup chose, until its release has faded. Nothing else keeps
@@ -869,10 +867,6 @@ pub(crate) struct Intentional {
     deferred: Option<(u64, Command)>,
     /// Owner-supplied SplitMix64 state, advanced only after admissibility.
     reaction_seed: u64,
-    /// A second state, advanced only by a pickup that has a choice.
-    held_seed: u64,
-    /// Replay only: what the next pickup uses instead of a draw.
-    pub(crate) hold_next: Option<HeldHandle>,
     /// Per-rule cooldown expiry, committed only with an admitted reaction.
     cooldowns: BTreeMap<ReactionRuleId, Instant>,
 }
@@ -922,8 +916,6 @@ impl Intentional {
             launch_facing: None,
             deferred: None,
             reaction_seed,
-            held_seed: draw::mix(reaction_seed ^ HELD_DOMAIN),
-            hold_next: None,
             cooldowns: BTreeMap::new(),
         }
     }
@@ -940,28 +932,14 @@ impl Intentional {
         draw::next(&mut self.reaction_seed)
     }
 
-    /// How this pickup carries her. The only place that chooses it: everything
-    /// later reads the grip. A single performance needs no draw.
-    fn choose_held(&mut self) -> Option<HeldPerformance> {
-        let held = &self.capabilities.held;
-        if let Some(fixed) = self.hold_next.take() {
-            return held.iter().find(|h| h.handle == fixed).copied();
-        }
-        if held.len() < 2 {
-            return held.first().copied();
-        }
-        let seed = draw::next(&mut self.held_seed);
-        draw::weighted(held.iter().map(|h| h.weight), seed).map(|index| held[index])
-    }
-
-    /// The reaction and the Held state.
     #[cfg(test)]
-    pub(crate) fn seeds(&self) -> [u64; 2] {
-        [self.reaction_seed, self.held_seed]
+    pub(crate) fn reaction_state(&self) -> u64 {
+        self.reaction_seed
     }
 
-    pub(crate) fn can_hold(&self, held: HeldHandle) -> bool {
-        self.capabilities.held.iter().any(|h| h.handle == held)
+    /// The declared ways of being carried, for the choice of a pickup.
+    pub(crate) fn carries(&self) -> &[HeldPerformance] {
+        &self.capabilities.held
     }
 
     fn select(
@@ -1696,12 +1674,11 @@ impl Intentional {
     pub(crate) fn attached(&self) -> bool {
         self.grip.is_some_and(|g| g.enter && g.start.is_some())
     }
-    /// Choose how she is carried, and select it. Returns the choice and its pin
-    /// for her facing, or `None` if she is not carried by the hand.
-    pub(crate) fn acquire(&mut self) -> Result<Option<(HeldHandle, [i32; 2])>, HostError> {
-        let Some(held) = self.choose_held() else {
-            return Ok(None);
-        };
+    /// Carry her by the hand as chosen, and return the pin for her facing. A
+    /// performance that is not declared changes nothing.
+    pub(crate) fn acquire(&mut self, held: HeldHandle) -> Result<[i32; 2], HostError> {
+        let declared = self.carries().iter().find(|h| h.handle == held).copied();
+        let held = declared.ok_or("Unknown Held performance")?;
         let facing = self.facing();
         self.reject_deferred("held");
         self.finish(Terminal::Cancelled("held"), Instant::now());
@@ -1716,8 +1693,7 @@ impl Intentional {
         });
         self.restoring = false;
         self.front(Pose::Held(held.handle), facing)?;
-        let pin = held.pins[usize::from(facing == Facing::Right)];
-        Ok(Some((held.handle, pin)))
+        Ok(held.pins[usize::from(facing == Facing::Right)])
     }
     pub(crate) fn release_grip(&mut self) -> Result<(), HostError> {
         self.overlays.clear();

@@ -117,6 +117,7 @@ impl ProbeRuntime {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(u64::from(target.window), |t| t.as_nanos() as u64)
                     .rotate_left(17);
+                self.brain.seed_held(reaction_seed);
                 self.intent = Some(
                     crate::intentional::Intentional::new(
                         speed,

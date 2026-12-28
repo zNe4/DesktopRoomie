@@ -5,6 +5,7 @@
 use super::*;
 // By name too: a test feature adds another `Capture` to the crate root.
 use crate::attention::{AttentionAction, AttentionReplay, CursorSample, Gate, Scene};
+use crate::brain::Brain;
 use crate::direct::{Capture, *};
 use crate::geometry::{Point, ValidOriginBounds};
 use crate::intentional::{ActionOrigin, Admission, AdmitOutcome, Command, Intentional, Rejection};
@@ -321,6 +322,7 @@ struct Seam {
     p: Synthetic,
     body: DirectBody,
     intent: Intentional,
+    brain: Brain,
     elapsed: Duration,
     cursor: Option<[i32; 2]>,
 }
@@ -344,6 +346,8 @@ impl Seam {
         caps.validate()?;
         let speed = caps.speed(EDGE, 1.0, PERIOD)?;
         let intent = Intentional::new(speed, PERIOD, caps, 7).with_transitions(ms(250));
+        let mut brain = Brain::default();
+        brain.seed_held(7);
         body.prepared(capture, now);
         body.note_poll(p.poll_alpha()?, Instant::now())?;
         body.apply_sample(Instant::now, |_| Ok(()))?;
@@ -354,6 +358,7 @@ impl Seam {
             p,
             body,
             intent,
+            brain,
             elapsed: Duration::ZERO,
             cursor: None,
         })
@@ -530,8 +535,7 @@ fn a_rich_presenter_takes_part_in_every_shared_behavior() {
     assert!(!s.saw(Pose::StandUp));
     // Carried, thrown to the right, landed.
     let [_, b] = two_carries();
-    s.intent.hold_next = Some(b.handle);
-    assert_eq!(s.intent.acquire().unwrap(), Some((b.handle, b.pins[0])));
+    assert_eq!(s.intent.acquire(b.handle).unwrap(), b.pins[0]);
     s.run(5);
     assert!(s.saw(Pose::Held(b.handle)) && s.intent.throwable());
     s.intent.launch(1).unwrap();
@@ -688,7 +692,9 @@ fn pickups_choose_from_two_performances_and_leave_the_reactions_alone() {
         let reactions: Vec<_> = (0..40)
             .map(|_| {
                 for _ in 0..pickups {
-                    chosen.push(s.intent.acquire().unwrap().unwrap().0);
+                    let held = s.brain.carry(s.intent.carries()).unwrap();
+                    s.intent.acquire(held).unwrap();
+                    chosen.push(held);
                     s.run(3);
                     s.intent.release_grip().unwrap();
                     s.run(2);
@@ -734,7 +740,7 @@ fn an_idle_only_presenter_is_complete() {
     let cue = s.admit(Command::IdleCue, ActionOrigin::Routine);
     assert!(matches!(cue, AdmitOutcome::NoOp(_)), "{cue:?}");
     assert_eq!(s.intent.menu_items(), [None, None]);
-    assert!(s.intent.acquire().unwrap().is_none() && !s.intent.can_fly());
+    assert!(s.brain.carry(s.intent.carries()).is_none() && !s.intent.can_fly());
     s.run(30);
     // She can still turn, with a cut.
     assert!(matches!(

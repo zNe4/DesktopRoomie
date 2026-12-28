@@ -1087,7 +1087,10 @@ fn the_routine_and_the_carry_work_in_every_combination() {
         caps.validate().unwrap();
         runtime.intent = Some(intentional::Intentional::new(Some(100.0), PERIOD, caps, 0));
         runtime.brain.routine = alone.then(|| autonomy::QuietRoutine::new(3));
-        let seeds = |runtime: &ProbeRuntime| runtime.intent.as_ref().unwrap().seeds();
+        let seeds = |runtime: &ProbeRuntime| {
+            let reactions = runtime.intent.as_ref().unwrap().reaction_state();
+            [reactions, runtime.brain.held_state()]
+        };
         let (mut now, mut pose_time) = (start, Duration::ZERO);
         let mut time = 1000;
         for _ in 0..6 {

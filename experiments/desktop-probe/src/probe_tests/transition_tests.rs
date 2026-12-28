@@ -764,8 +764,8 @@ fn held_cuts_on_first_positive_return_and_blends_only_on_release() {
                         .unwrap();
                     let before = r.peek(Duration::ZERO);
                     assert_eq!(
-                        r.intent.acquire().unwrap(),
-                        Some((crate::held::ONE, pins[usize::from(facing == Facing::Right)]))
+                        r.intent.acquire(crate::held::ONE).unwrap(),
+                        pins[usize::from(facing == Facing::Right)]
                     );
                     assert_eq!(r.peek(Duration::ZERO), before);
                     let candidate = r.peek(PERIOD);
@@ -782,7 +782,7 @@ fn held_cuts_on_first_positive_return_and_blends_only_on_release() {
                     assert!(first.transition.is_some());
                     assert_eq!(first.pin_weight(), Some(1000000));
                     assert_eq!(r.frame(ms(125)).pin_weight(), Some(250000));
-                    r.intent.acquire().unwrap();
+                    r.intent.acquire(crate::held::ONE).unwrap();
                     assert!(!r.intent.attached());
                     let re = r.frame(PERIOD);
                     assert_eq!(re.pin_weight(), Some(1000000));
@@ -798,7 +798,9 @@ fn held_cuts_on_first_positive_return_and_blends_only_on_release() {
             }
         }
     }
-    assert_eq!(Rig::started(CAPS).intent.acquire().unwrap(), None);
+    let mut none = Rig::started(CAPS).intent;
+    assert_eq!(crate::brain::Brain::default().carry(none.carries()), None);
+    assert!(none.acquire(crate::held::ONE).is_err());
 }
 
 #[test]
