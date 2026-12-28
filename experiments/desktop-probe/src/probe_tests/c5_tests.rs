@@ -990,6 +990,189 @@ fn due_routine_actions_complete_and_rearm_through_owner_service() {
     }
 }
 
+/// Waits, actions and places, in the order in which one seed draws them.
+#[test]
+fn one_seed_repeats_its_written_decisions() {
+    let (mut now, mut pose_time) = (Instant::now(), Duration::ZERO);
+    let (mut runtime, mut window) = semantic(now);
+    runtime.routine = Some(autonomy::QuietRoutine::new(13));
+    let mut seen = Vec::new();
+    while seen.len() < 24 {
+        let (accepted, due) = runtime
+            .routine_turn(&window, BOUNDS, 0, false, now, None)
+            .unwrap();
+        if !accepted {
+            seen.push(format!("wait {}", (due.unwrap() - now).as_secs()));
+            now = due.unwrap();
+            continue;
+        }
+        while runtime.intent.as_ref().unwrap().press_interrupts() {
+            now += PERIOD;
+            runtime.intent.as_mut().unwrap().settle_arrival().unwrap();
+            if runtime
+                .service_directed_step_with(&mut window, || now, record_request)
+                .unwrap()
+            {
+                let target = window.requested_origin();
+                assert_eq!(notify(&mut runtime, &mut window, target, now), None);
+            } else {
+                pose_time += PERIOD;
+                return_selection(&mut runtime, pose_time, now);
+            }
+        }
+        let pose = runtime.intent.as_ref().unwrap().planned_pose();
+        seen.push(format!("{pose:?} {}", window.confirmed_origin()));
+    }
+    assert_eq!(
+        seen.join("; "),
+        "wait 47; Idle (198, 51); wait 73; wait 49; wait 59; Idle (52, 155); \
+         wait 35; Idle (196, 146); wait 25; wait 50; wait 27; Sitting (196, 146); \
+         wait 66; Idle (196, 146); wait 58; Sitting (196, 146); wait 68; Idle (196, 146); \
+         wait 73; Idle (87, 92); wait 34; Sitting (87, 92); wait 85; Idle (87, 92)"
+    );
+}
+
+#[test]
+fn a_press_that_interrupts_nothing_and_an_accepted_stroke_reset_the_routine() {
+    for stroked in [false, true] {
+        let now = Instant::now();
+        let (mut runtime, mut window) = reactive(now);
+        runtime.routine = Some(autonomy::QuietRoutine::new(1));
+        let presenter = Reactor::new(&[resolved(1)]);
+        admit(&mut runtime, &window, Command::Sit, ActionOrigin::Routine);
+        for frame in 1..=3 {
+            return_selection(&mut runtime, PERIOD * frame, now);
+        }
+        let (_, due) = runtime
+            .routine_turn(&window, BOUNDS, 0, false, now, Some(&presenter))
+            .unwrap();
+        assert!(due.is_some() && !runtime.routine.as_ref().unwrap().reset_already());
+        assert!(!runtime.intent.as_ref().unwrap().press_interrupts());
+        if stroked {
+            stroke_with(&mut runtime, &window, 100, now, Some(&presenter));
+            assert_eq!(presenter.calls.borrow().len(), 1);
+        } else {
+            left_press(&mut runtime, &mut window, 100, now);
+        }
+        assert!(runtime.routine.as_ref().unwrap().reset_already());
+    }
+}
+
+/// Neither ability needs the other, and neither shifts the other's numbers.
+#[test]
+fn the_routine_and_the_carry_work_in_every_combination() {
+    let start = Instant::now();
+    let mut waits = Vec::new();
+    for (alone, carries) in [false, true].map(|r| [0, 1, 2].map(|c| (r, c))).concat() {
+        let (mut runtime, mut window) = semantic(start);
+        let mut held = crate::held::one([[40, 30], [60, 30]]);
+        held.push(direct::HeldPerformance {
+            handle: crate::held::HeldHandle(10),
+            ..held[0]
+        });
+        held.truncate(carries);
+        let caps = direct::Capabilities {
+            transitions: !held.is_empty(),
+            held: held.clone(),
+            walk_edges_per_second: Some(0.5),
+            ..direct::Capabilities::IDLE
+        };
+        caps.validate().unwrap();
+        runtime.intent = Some(intentional::Intentional::new(Some(100.0), PERIOD, caps, 0));
+        runtime.routine = alone.then(|| autonomy::QuietRoutine::new(3));
+        let seeds = |runtime: &ProbeRuntime| runtime.intent.as_ref().unwrap().seeds();
+        let (mut now, mut pose_time) = (start, Duration::ZERO);
+        let mut time = 1000;
+        for _ in 0..6 {
+            let (accepted, due) = runtime
+                .routine_turn(&window, BOUNDS, 0, false, now, None)
+                .unwrap();
+            assert_eq!((accepted, due.is_some()), (false, alone));
+            waits.extend(due.map(|due| (carries, due - now)));
+            let drawn = runtime.routine.as_ref().map(autonomy::QuietRoutine::state);
+            let [reactions, mut state] = seeds(&runtime);
+
+            let at = window.confirmed_origin() + (15, 17);
+            let mut event = press(window.window, 1);
+            (event.time, event.root_x, event.root_y) = (time, at.x as i16, at.y as i16);
+            (event.event_x, event.event_y) = (15, 17);
+            runtime
+                .body_press_with(
+                    &mut window,
+                    &event,
+                    1,
+                    false,
+                    || now,
+                    |_, window| Ok(window.confirmed_origin()),
+                    |_, _| Ok((GrabStatus::SUCCESS, 1)),
+                )
+                .unwrap();
+            assert_eq!(seeds(&runtime), [reactions, state]);
+            let to = at + (30, 20);
+            assert!(matches!(
+                runtime.interaction.handle_motion(to, time + 20, &BOUNDS),
+                HostAction::MoveWindow { .. }
+            ));
+            // The pickup is decided inside this call, or there is none.
+            assert_eq!(runtime.grip_motion(to, BOUNDS, true).unwrap(), carries > 0);
+            let expected = match carries {
+                0 => {
+                    runtime.reset_intent_standing("drag started").unwrap();
+                    direct::Pose::Idle
+                }
+                1 => direct::Pose::Held(held[0].handle),
+                _ => {
+                    let index = crate::draw::next(&mut state) % 2;
+                    direct::Pose::Held(held[index as usize].handle)
+                }
+            };
+            assert_eq!(
+                runtime.intent.as_ref().unwrap().planned_pose(),
+                expected,
+                "{alone} {carries}"
+            );
+            assert_eq!(seeds(&runtime), [reactions, state]);
+            if let Some(routine) = &runtime.routine {
+                assert!(routine.reset_already() && Some(routine.state()) == drawn);
+            }
+            for _ in 0..2 {
+                pose_time += PERIOD;
+                assert_eq!(return_selection(&mut runtime, pose_time, now), expected);
+            }
+
+            let HostAction::ReleaseGrabAndMoveWindow { target, .. } = runtime
+                .interaction
+                .handle_left_release_on_body(to, false, time + 60, &BOUNDS)
+            else {
+                panic!("expected the end of a drag")
+            };
+            let gentle = Err(crate::runtime_flight::Refusal::Gentle);
+            let target = runtime.release_or_launch(to, target, gentle).unwrap();
+            runtime.pointer.release_with(|| Ok(())).unwrap();
+            runtime.safety.clear();
+            if target != window.requested_origin() {
+                record_request(&mut window, target).unwrap();
+            }
+            runtime.finish_drag_placement(&window, target, now);
+            if target != window.confirmed_origin() {
+                assert_eq!(notify(&mut runtime, &mut window, target, now), None);
+            }
+            for _ in 0..8 {
+                now += PERIOD;
+                pose_time += PERIOD;
+                return_selection(&mut runtime, pose_time, now);
+            }
+            time += 5000;
+        }
+    }
+    let of = |carries| {
+        let own = waits.iter().filter(move |(c, _)| *c == carries);
+        own.map(|(_, wait)| *wait).collect::<Vec<_>>()
+    };
+    assert_eq!(of(0).len(), 6);
+    assert!(of(0) == of(1) && of(1) == of(2));
+}
+
 // --- S5-A Q1: runtime reaction wiring ----------------------------------------
 
 use crate::runtime_input::{stationary_poke, LeftClick, MAX_POKE_HOLD_MS};

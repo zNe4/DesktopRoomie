@@ -120,6 +120,20 @@ impl QuietRoutine {
         self.walk_inhibited
     }
 
+    #[cfg(test)]
+    pub(super) fn state(&self) -> u64 {
+        self.rng
+    }
+
+    /// Nothing is left of a wait or of a seated episode.
+    #[cfg(test)]
+    pub(super) fn reset_already(&self) -> bool {
+        self.deadline.is_none()
+            && self.stand_at.is_none()
+            && self.seated_cue_at.is_none()
+            && !self.seated_cue_used
+    }
+
     pub(super) fn placed(&mut self, origin: Point) {
         self.anchor = Some(origin);
         self.placement(None);
@@ -383,6 +397,25 @@ mod tests {
             ..seated
         };
         assert_eq!(routine.deadline(Some(&manual_sit), rest), None);
+    }
+
+    #[test]
+    fn both_waits_reach_exactly_their_ends() {
+        let now = Instant::now();
+        for (standing, ends) in [(true, (25, 75)), (false, (45, 90))] {
+            let facts = RoutineFacts {
+                standing,
+                ..facts()
+            };
+            let waits = (0..2000).map(|seed| {
+                let due = QuietRoutine::new(seed).deadline(Some(&facts), now);
+                (due.unwrap() - now).as_secs()
+            });
+            assert_eq!(
+                (waits.clone().min(), waits.max()),
+                (Some(ends.0), Some(ends.1))
+            );
+        }
     }
 
     // --- S5-A Q1: IdleCue scheduling ----------------------------------------
