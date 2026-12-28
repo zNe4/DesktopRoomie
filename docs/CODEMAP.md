@@ -6,7 +6,8 @@ the [direct presenter interface](../experiments/desktop-probe/src/direct.rs) and
 steps still use [ordinary movement settlement](../experiments/desktop-probe/src/runtime_movement.rs).
 The [stroke detector](../experiments/desktop-probe/src/pet_gesture.rs) and
 [quiet routine](../experiments/desktop-probe/src/autonomy.rs) use the same action
-boundary. [C5 host tests](../experiments/desktop-probe/src/probe_tests/c5_tests.rs)
+boundary. [`Brain`](../experiments/desktop-probe/src/brain.rs) owns the routine and
+the choice of how a pickup carries her. [C5 host tests](../experiments/desktop-probe/src/probe_tests/c5_tests.rs)
 exercise popup replacement, stroke admission and step settlement.
 
 Use these entry points to find the implementation and its existing checks. The
