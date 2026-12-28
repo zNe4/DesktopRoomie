@@ -263,6 +263,11 @@ fn one_wild_event_moves_her_no_further_than_the_unit_disk() {
         s.frame();
     }
     assert!(length(s.last.unwrap().motion) > 0.9);
+    // It is also forgotten as soon as any other movement.
+    for _ in 0..80 {
+        s.frame();
+    }
+    assert!(length(s.last.unwrap().motion) < 0.01);
 }
 
 #[test]
@@ -297,7 +302,10 @@ fn a_response_outside_its_limits_is_refused() {
 
 #[test]
 fn place_uses_the_projection_of_attention() {
-    // On a canvas that is not square both axes count in the shorter side.
+    // On a canvas that is not square both axes count in the shorter side. The
+    // origin lies off the middle and changes side when she turns.
+    let mut response = RESPONSE;
+    response.origin[0] = 400_000;
     for (size, at, expect) in [
         (Size::new(400, 200), Point::new(350, 132), [-1.0, 0.0]),
         (Size::new(400, 200), Point::new(300, 82), [0.0, 1.0]),
@@ -310,10 +318,16 @@ fn place_uses_the_projection_of_attention() {
                 facing,
                 ..Default::default()
             };
+            let tenth = size.width as i32 / 10;
+            let turned = if facing == Facing::Left {
+                -tenth
+            } else {
+                tenth
+            };
             let stroked = Stroked {
                 handle: PET,
-                response: RESPONSE,
-                hand: Hand::At(at),
+                response,
+                hand: Hand::At(at + (turned, 0)),
             };
             let canvas = Canvas {
                 origin: Point::new(100, 100),
@@ -331,6 +345,37 @@ fn place_uses_the_projection_of_attention() {
             assert_eq!(sample.motion, [0, 0]);
         }
     }
+}
+
+/// A turn during a Pet: nothing of the other side may be left.
+#[test]
+fn a_cut_begins_the_answer_anew() {
+    let mut touch = Touch::default();
+    let mut selection = Selection {
+        pose: Pose::Reaction(PET),
+        ..Default::default()
+    };
+    let mut time = Duration::ZERO;
+    let mut frame = |facing, cut| {
+        selection.facing = facing;
+        time += ms(16);
+        let stroked = Stroked {
+            handle: PET,
+            response: RESPONSE,
+            hand: Hand::At(CANVAS.origin + (90, 60)),
+        };
+        let sample = touch.stage(Some(stroked), &selection, cut, CANVAS, [time, ms(16)]);
+        touch.commit(time);
+        (sample.unwrap(), touch.remembers())
+    };
+    let first = frame(Facing::Left, false).0.unwrap();
+    let before = (0..200).map(|_| frame(Facing::Left, false).0.unwrap());
+    let before = before.last().unwrap();
+    assert!(before.strength > 100 * first.strength);
+    assert_eq!(frame(Facing::Right, true), (None, [false, false]));
+    let after = frame(Facing::Right, false).0.unwrap();
+    assert_eq!(after.strength, first.strength);
+    assert_eq!(after.place[0].signum(), -before.place[0].signum());
 }
 
 /// A hand that rubs sideways, seen as whole pixels by a pointer of `hz`, against
