@@ -8,8 +8,8 @@ const MAX_GAP_MS: u32 = 250;
 const EPISODE_MS: u32 = 1500;
 const PET_COOLDOWN: Duration = Duration::from_millis(1500);
 const REJECT_COOLDOWN: Duration = Duration::from_millis(600);
-/// A slow stroke may take this long from turn to turn. Provisional, like every
-/// value of the slow rule: they await the owner's judgement (`DEC-073`, R4).
+/// A slow stroke may take this long from turn to turn. The owner accepted
+/// this and the other values of the slow rule (`DEC-074`).
 const SLOW_LEG_MS: u32 = 3000;
 /// The hand may rest on her this long at a turn.
 const SLOW_REST_MS: u32 = 800;
