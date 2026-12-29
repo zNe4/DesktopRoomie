@@ -13,7 +13,40 @@ pub(crate) const RESPONSE: TouchResponse = TouchResponse {
     fade_out_ms: 500,
     place_smooth_ms: 120,
     motion_smooth_ms: 120,
+    dynamics: [None; TOUCH_DYNAMICS],
 };
+/// Loose and stiff, with and without a lag, of both inputs. The last one is the
+/// first again.
+const EXTREMES: [(u16, u16, u16); 7] = [
+    (500, 250, 0),
+    (500, 1000, 300),
+    (2000, 500, 80),
+    (6000, 250, 0),
+    (6000, 250, 300),
+    (6000, 1000, 0),
+    (500, 250, 0),
+];
+/// [`EXTREMES`] of the movement, then of the place. Two slots stay undeclared.
+fn with_followers() -> TouchResponse {
+    TouchResponse {
+        place_smooth_ms: 40,
+        motion_smooth_ms: 40,
+        dynamics: std::array::from_fn(|k| {
+            let (millihertz, damping, lag_ms) = *EXTREMES.get(k % 8)?;
+            Some(TouchDynamics {
+                input: if k < 8 {
+                    TouchInput::Motion
+                } else {
+                    TouchInput::Place
+                },
+                millihertz,
+                damping,
+                lag_ms,
+            })
+        }),
+        ..RESPONSE
+    }
+}
 const FULL: u32 = TOUCH_UNIT;
 const CANVAS: Canvas = Canvas {
     origin: Point::new(100, 100),
@@ -80,6 +113,7 @@ impl Stage {
         if let Some(touch) = s.touch {
             assert!((1..=FULL).contains(&touch.strength));
             assert!(length(touch.place) <= 1.0 && length(touch.motion) <= 1.0);
+            assert!(touch.dynamics.iter().all(|v| length(*v) <= 1.0));
             assert_eq!(touch.handle, PET);
             assert!(pets(&s));
         }
@@ -292,7 +326,16 @@ fn a_response_outside_its_limits_is_refused() {
             sustain.valid(ms(11_500))
         }
     };
+    let follower = |millihertz, damping, lag_ms| {
+        Some(TouchDynamics {
+            input: TouchInput::Place,
+            millihertz,
+            damping,
+            lag_ms,
+        })
+    };
     assert!(valid(&|_| ()));
+    assert!(valid(&|r| *r = with_followers()));
     for change in [
         &(|r: &mut TouchResponse| r.origin[0] = 0) as &dyn Fn(&mut TouchResponse),
         &|r| r.origin[1] = 1_000_000,
@@ -304,6 +347,11 @@ fn a_response_outside_its_limits_is_refused() {
         &|r| r.fade_out_ms = 3001,
         &|r| r.place_smooth_ms = 19,
         &|r| r.motion_smooth_ms = 2001,
+        &|r| r.dynamics[15] = follower(499, 500, 0),
+        &|r| r.dynamics[0] = follower(6001, 500, 0),
+        &|r| r.dynamics[0] = follower(2000, 249, 0),
+        &|r| r.dynamics[0] = follower(2000, 1001, 0),
+        &|r| r.dynamics[0] = follower(2000, 500, 301),
     ] {
         assert!(!valid(change));
     }
@@ -556,4 +604,321 @@ fn the_replay_shows_the_same_answer_as_the_runtime() {
         }
     }
     assert!(peak[0] > 0.4 && peak[1] > 0.5, "{peak:?}");
+}
+
+/// One contact without a character around it.
+struct Alone {
+    touch: Touch,
+    selection: Selection,
+    response: TouchResponse,
+    time: Duration,
+}
+
+impl Alone {
+    fn new(response: TouchResponse, facing: Facing) -> Self {
+        Self {
+            touch: Touch::default(),
+            selection: Selection {
+                pose: Pose::Reaction(PET),
+                facing,
+                ..Default::default()
+            },
+            response,
+            time: Duration::ZERO,
+        }
+    }
+    fn frame(&mut self, hand: Hand, delta: Duration) -> Option<TouchSample> {
+        self.time += delta;
+        let stroked = Stroked {
+            handle: PET,
+            response: self.response,
+            hand,
+        };
+        let times = [self.time, delta];
+        let sample = (self.touch).stage(Some(stroked), &self.selection, false, CANVAS, times);
+        self.touch.commit(self.time);
+        sample.unwrap()
+    }
+}
+
+/// A hand that rubs in changing arcs, as whole pixels.
+fn rubbing(t: f64) -> Hand {
+    let w = TAU * 1.3 * t;
+    let [x, y] = [280.0 + 70.0 * w.sin(), 190.0 + 40.0 * (w * 0.7).cos()];
+    Hand::At(Point::new(x as i32, y as i32))
+}
+
+/// `C2-R-F01`: a frame without time is no movement. It once divided by zero.
+#[test]
+fn a_frame_without_time_changes_nothing_and_loses_no_movement() {
+    let run = |empty: bool| {
+        let mut s = Alone::new(with_followers(), Facing::Left);
+        let mut all = Vec::new();
+        for k in 0..240 {
+            let hand = rubbing(f64::from(k) / 60.0);
+            if empty {
+                // Also as the very first frame, and with the hand elsewhere.
+                let before = all.last().copied().flatten();
+                let same = s.frame(hand, Duration::ZERO);
+                let again = s.frame(hand, Duration::ZERO);
+                assert_eq!(same, before, "{k}");
+                assert_eq!(again, before, "{k}");
+            }
+            all.push(s.frame(hand, ms(16)));
+        }
+        all
+    };
+    let (plain, with) = (run(false), run(true));
+    assert_eq!(plain, with);
+    let last = with.last().unwrap().unwrap();
+    assert!(length(last.motion) > 0.1);
+    let declared = with_followers().dynamics;
+    assert!((declared.iter().zip(last.dynamics)).all(|(d, v)| d.is_some() == (v != [0; 2])));
+    // A hand that is lost in such a frame is forgotten in it.
+    let mut s = Alone::new(with_followers(), Facing::Left);
+    s.frame(ON, ms(16));
+    s.frame(ON, ms(16));
+    s.frame(Hand::Gone, Duration::ZERO);
+    assert_eq!(s.touch.remembers(), [true, false]);
+    // The same through the replay, which may ask for its first frame at zero.
+    let table = table(Some(Sustain {
+        response: Some(with_followers()),
+        ..CROWN
+    }));
+    let mut caps = Capabilities {
+        transitions: true,
+        ..Capabilities::IDLE
+    };
+    table.declare(&mut caps);
+    let resolve = |trigger, ctx, seed, cooling: &dyn Fn(ReactionRuleId) -> bool| {
+        Ok(table.resolve(trigger, ctx, seed, cooling))
+    };
+    let mut replay = PettingReplay::new(caps, Selection::default(), 360, ms(250)).unwrap();
+    let mut seen = 0;
+    for k in 0..400_u64 {
+        let time = ms(k * 16);
+        let x = 180.0 + 60.0 * (time.as_secs_f64() * TAU).sin();
+        let hand = Some([x.round() as i32, 58]);
+        replay.hand(hand, time, &resolve).unwrap();
+        let touch = replay.frame(time).unwrap().touch;
+        // The second one is a repeated picture and carries none.
+        assert!(replay.frame(time).unwrap().touch.is_none());
+        seen += touch.map_or(0, |t| u32::from(length(t.dynamics[2]) > 0.05));
+    }
+    assert!(seen > 200, "{seen}");
+}
+
+/// A place that began at zero jumped by 0.8 when the hand came back.
+#[test]
+fn an_answer_begins_only_with_the_hand_on_her() {
+    let mut s = Alone::new(with_followers(), Facing::Left);
+    for _ in 0..20 {
+        assert_eq!(s.frame(Hand::Away, ms(16)), None);
+        assert_eq!(s.touch.remembers(), [false; 2]);
+    }
+    let shown = |s: Option<TouchSample>, v: fn(&TouchSample) -> [i32; 2]| {
+        s.map_or([0.0; 2], |s| {
+            v(&s).map(|v| f64::from(v) / 1e6 * f64::from(s.strength) / 1e6)
+        })
+    };
+    let far = Hand::At(Point::new(440, 150));
+    let inputs: [fn(&TouchSample) -> [i32; 2]; 3] = [
+        |s| s.place,
+        // A place follower is where the hand is, a movement at rest.
+        |s| s.dynamics[8],
+        |s| s.dynamics[0],
+    ];
+    let (mut last, mut most) = ([[0.0; 2]; 3], [0.0_f64; 3]);
+    for _ in 0..60 {
+        let now = s.frame(far, ms(16));
+        for (k, input) in inputs.into_iter().enumerate() {
+            let v = shown(now, input);
+            most[k] = most[k].max((v[0] - last[k][0]).hypot(v[1] - last[k][1]));
+            last[k] = v;
+        }
+    }
+    assert!(last[0][0] < -0.8 && last[1][0] < -0.7, "{last:?}");
+    assert!(most[0] < 0.07 && most[1] < 0.07, "{most:?}");
+    assert_eq!(most[2], 0.0);
+}
+
+/// `A10` for every follower: mean and peak over whole strokes.
+#[test]
+fn followers_do_not_depend_on_the_pointer_or_the_frame_rate() {
+    // Ten seconds hold whole turns of both arcs of the hand.
+    let measure = |facing, fps: u32, hz: f64| {
+        let mut s = Alone::new(with_followers(), facing);
+        let mut sizes = [[0.0_f64; 2]; TOUCH_DYNAMICS];
+        let (first, end) = (4 * fps, 14 * fps);
+        for k in 1..=end {
+            let t = f64::from(k) / f64::from(fps);
+            let hand = rubbing((t * hz + 1e-9).floor() / hz);
+            let delta = Duration::from_secs_f64(1.0 / f64::from(fps));
+            let Some(sample) = s.frame(hand, delta).filter(|_| k > first) else {
+                continue;
+            };
+            for (size, v) in sizes.iter_mut().zip(sample.dynamics) {
+                size[0] += length(v) / f64::from(end - first);
+                size[1] = size[1].max(length(v));
+            }
+        }
+        sizes
+    };
+    let mut worst = [0.0_f64; 2];
+    for facing in [Facing::Left, Facing::Right] {
+        let ideal = measure(facing, 960, 1000.0);
+        for fps in [24, 60, 144, 240] {
+            for hz in [60.0, 125.0, 1000.0] {
+                let seen = measure(facing, fps, hz);
+                for k in (0..TOUCH_DYNAMICS).filter(|k| k % 8 < EXTREMES.len()) {
+                    assert!(ideal[k][1] > 0.05, "{k}: {:?}", ideal[k]);
+                    for i in 0..2 {
+                        worst[i] = worst[i].max((seen[k][i] / ideal[k][i] - 1.0).abs());
+                    }
+                }
+            }
+        }
+    }
+    println!("TOUCH worst error of mean and peak follower: {worst:.4?}");
+    assert!(worst[0] <= 0.03 && worst[1] <= 0.05, "{worst:?}");
+}
+
+/// What the owner missed: ears, hair and tail no longer share one time.
+#[test]
+fn every_part_has_its_own_time_and_equal_settings_move_as_one() {
+    let part = |millihertz, damping, lag_ms| {
+        Some(TouchDynamics {
+            input: TouchInput::Motion,
+            millihertz,
+            damping,
+            lag_ms,
+        })
+    };
+    let mut response = with_followers();
+    response.dynamics = [None; TOUCH_DYNAMICS];
+    let parts = [
+        part(4000, 800, 0),
+        part(2200, 550, 30),
+        part(2200, 550, 80),
+        part(2200, 550, 130),
+        part(4000, 800, 0),
+    ];
+    response.dynamics[..5].copy_from_slice(&parts);
+    let mut s = Alone::new(response, Facing::Left);
+    let across = |t: f64| {
+        let x = 280.0 + 70.0 * (TAU * 0.9 * t).sin();
+        Hand::At(Point::new(x.round() as i32, 158))
+    };
+    let mut all = Vec::new();
+    for k in 0..4000 {
+        let sample = s.frame(across(f64::from(k) / 500.0), ms(2)).unwrap();
+        assert_eq!(sample.dynamics[0], sample.dynamics[4]);
+        assert!(sample.dynamics[5..].iter().all(|v| *v == [0; 2]));
+        all.push(sample);
+    }
+    // Milliseconds behind the direct answer, by the best match.
+    let behind = [0, 1, 2, 3].map(|i| {
+        let score = |shift: usize| -> f64 {
+            (2000..4000)
+                .map(|k| {
+                    f64::from(all[k].dynamics[i][0]) * f64::from(all[k - shift].motion[0]) / 1e12
+                })
+                .sum()
+        };
+        2 * (0..250)
+            .max_by(|&a, &b| score(a).total_cmp(&score(b)))
+            .unwrap()
+    });
+    println!("TOUCH ms behind the direct answer: {behind:?}");
+    assert!(behind[0] > 20 && behind.windows(2).all(|w| w[1] >= w[0] + 25));
+    // The hand rests: the direct answer is over first, and the parts swing on.
+    let rests = across(8.0);
+    let mut swings = [0; 4];
+    for k in 0..1500 {
+        let sample = s.frame(rests, ms(2)).unwrap();
+        for (end, v) in swings.iter_mut().zip(sample.dynamics) {
+            if length(v) > 0.02 {
+                *end = 2 * k;
+            }
+        }
+        if k == 200 {
+            assert!(length(sample.motion) < 0.001);
+        }
+    }
+    let hair = &swings[1..];
+    assert!(
+        hair.iter().all(|end| *end > swings[0] + 100 && *end < 2000),
+        "{swings:?}"
+    );
+}
+
+/// Followers end with the answer: within its fade, and no faster than they move
+/// while she is stroked. A cut, or a loss that erases, leaves none of them.
+#[test]
+fn followers_leave_with_the_answer() {
+    let erased = |ending: &str| {
+        let mut s = Stage::new(CROWN, 60);
+        s.sim = Sim::new(
+            Some(Sustain {
+                response: Some(with_followers()),
+                ..CROWN
+            }),
+            60,
+        );
+        s.sim.pet(ActionOrigin::Stroke, false);
+        for k in 0..120 {
+            s.hand = rubbing(f64::from(k) / 60.0);
+            s.frame();
+        }
+        assert!(s.last.unwrap().dynamics.iter().any(|v| length(*v) > 0.3));
+        let intent = &mut s.sim.intent;
+        match ending {
+            "held" => drop(intent.acquire(crate::held::HeldHandle(0)).unwrap()),
+            "reset" => intent.reset_standing("drag").unwrap(),
+            "hidden" => intent.reset_touch(),
+            _ => intent.close(false),
+        }
+        assert_eq!(intent.touch.remembers(), [false; 2], "{ending}");
+        s.hand = Hand::Gone;
+        assert!(s.frame().touch.is_none(), "{ending}");
+    };
+    for ending in ["held", "reset", "hidden", "closed"] {
+        erased(ending);
+    }
+    for fps in [24, 60, 240] {
+        for fade_out_ms in [50, 500, 3000] {
+            let mut response = with_followers();
+            response.fade_out_ms = fade_out_ms;
+            let mut s = Alone::new(response, Facing::Left);
+            let delta = Duration::from_secs_f64(1.0 / f64::from(fps));
+            let mut before = [[0.0; 2]; TOUCH_DYNAMICS];
+            // Fastest change per second while stroked, and while ending.
+            let (mut most, mut gone) = ([0.0_f64; 2], 0.0);
+            for k in 1..=(7 * fps) {
+                let t = f64::from(k) / f64::from(fps);
+                let hand = if t < 3.0 { rubbing(t) } else { Hand::Gone };
+                let sample = s.frame(hand, delta);
+                let now = sample.map_or([[0.0; 2]; TOUCH_DYNAMICS], |s| {
+                    (s.dynamics).map(|v| v.map(|v| f64::from(v) * f64::from(s.strength) / 1e12))
+                });
+                for (a, b) in now.iter().zip(&before) {
+                    let step = (a[0] - b[0]).hypot(a[1] - b[1]) * f64::from(fps);
+                    let ends = usize::from(t >= 3.0);
+                    most[ends] = most[ends].max(step);
+                }
+                before = now;
+                if sample.is_some() {
+                    gone = t - 3.0;
+                }
+            }
+            assert_eq!(s.touch.remembers(), [false; 2]);
+            let fade = f64::from(fade_out_ms) / 1e3;
+            assert!(gone <= fade + 0.05, "{fps} {fade_out_ms}: {gone}");
+            // Letting go adds at most the slope of its own smoothstep.
+            assert!(most[1] <= most[0] + 1.5 / fade, "{fps} {fade}: {most:?}");
+            if fade_out_ms >= 500 {
+                assert!(most[1] <= most[0], "{fps} {fade}: {most:?}");
+            }
+        }
+    }
 }

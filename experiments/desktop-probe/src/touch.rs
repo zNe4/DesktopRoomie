@@ -1,5 +1,5 @@
 //! How a hand that strokes her moves her: a bounded place and movement for each
-//! frame of a sustained Pet.
+//! frame of a sustained Pet, and followers of these, each in its own time.
 //!
 //! This only perceives. Whether a stroke is one, and whether she stays, is
 //! decided elsewhere; what moves, and how far, is the presenter's own content.
@@ -11,12 +11,17 @@ use crate::geometry::{Point, Size};
 use crate::intentional::{Facing, Pose, ReactionHandle, Selection, View};
 use crate::transition::smoothstep;
 use crate::HostError;
+use follower::{contain, Follower};
+
+mod follower;
 
 const MILLION: f64 = 1e6;
 /// Unit strength of [`TouchSample::strength`], and the radius of its vectors.
 pub const TOUCH_UNIT: u32 = 1_000_000;
 /// One frame counts at most this much movement, in canvas edges.
 const MAX_STEP: f64 = 0.25;
+/// Most followers of one performance.
+pub const TOUCH_DYNAMICS: usize = 16;
 
 /// What a sustained performance does with the hand that keeps it going. The
 /// edge is the shorter side of the canvas.
@@ -41,6 +46,31 @@ pub struct TouchResponse {
     pub place_smooth_ms: u16,
     /// Time constant of the movement. 20 to 2000.
     pub motion_smooth_ms: u16,
+    /// Followers of the smoothed place or movement, each in its own time. The
+    /// presenter chooses which of its parts share one.
+    pub dynamics: [Option<TouchDynamics>; TOUCH_DYNAMICS],
+}
+
+/// A spring that follows one input, sampled in [`TouchSample::dynamics`]. It is
+/// damped against her body, so it comes to rest where its input is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TouchDynamics {
+    pub input: TouchInput,
+    /// How fast it swings. 500 to 6000.
+    pub millihertz: u16,
+    /// Thousandths of critical, which never swings past its input. 250 to 1000.
+    pub damping: u16,
+    /// How far it trails a slow movement, by inertia. It is no delay: a fast
+    /// movement it follows less, and it keeps nothing of the past. 0 to 300.
+    pub lag_ms: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TouchInput {
+    /// [`TouchSample::place`], from which it starts.
+    Place,
+    /// [`TouchSample::motion`]. It starts at rest.
+    Motion,
 }
 
 impl TouchResponse {
@@ -52,10 +82,15 @@ impl TouchResponse {
             && (50..=3000).contains(&self.fade_out_ms)
             && (20..=2000).contains(&self.place_smooth_ms)
             && (20..=2000).contains(&self.motion_smooth_ms)
+            && (self.dynamics.iter().flatten()).all(|d| {
+                (500..=6000).contains(&d.millihertz)
+                    && (250..=1000).contains(&d.damping)
+                    && d.lag_ms <= 300
+            })
     }
 }
 
-/// The hand in one frame. Both vectors are millionths in the unit disk, in the
+/// The hand in one frame. All vectors are millionths in the unit disk, in the
 /// frame of her body: `+x` to the side she faces, `+y` up on the screen.
 ///
 /// Apply it to the finished pose or blend, after `attention` and before any
@@ -70,6 +105,8 @@ pub struct TouchSample {
     pub place: [i32; 2],
     /// How the hand moves. Zero while it rests.
     pub motion: [i32; 2],
+    /// For each declared follower, where it is. Undeclared: zero.
+    pub dynamics: [[i32; 2]; TOUCH_DYNAMICS],
     /// 1 to [`TOUCH_UNIT`]. It already contains the share of `handle` in the
     /// blend, so use it as it is.
     pub strength: u32,
@@ -135,6 +172,8 @@ struct Answer {
     place: Option<[f64; 2]>,
     /// Edges per second, not yet limited, so that single events average out.
     velocity: [f64; 2],
+    /// Across and up, for each declared follower.
+    followers: [[Follower; 2]; TOUCH_DYNAMICS],
 }
 
 /// What the next frame continues from. As with attention, only a returned frame
@@ -191,13 +230,16 @@ impl Touch {
         let answer = answer.filter(|answer| share(selection, answer.handle) > 0.0);
         let stroked = stroked.filter(|s| answer.is_none_or(|answer| answer.handle == s.handle));
         let hand = stroked.map_or(Hand::Gone, |stroked| stroked.hand);
-        let begins = stroked.filter(|_| hand != Hand::Gone).map(|s| Answer {
+        // It begins with the hand on her, or its place would jump when that comes.
+        let on_her = matches!(hand, Hand::At(_));
+        let begins = stroked.filter(|_| on_her).map(|s| Answer {
             handle: s.handle,
             response: s.response,
             progress: 0.0,
             hand: None,
             place: None,
             velocity: [0.0; 2],
+            followers: Default::default(),
         });
         let Some(mut next) = answer.or(begins) else {
             return Ok(None);
@@ -222,9 +264,11 @@ fn soft(v: [f64; 2], scale: u32) -> [f64; 2] {
 }
 
 impl Answer {
-    /// Exactly as fast at any frame rate.
+    /// Exactly as fast at any frame rate. Without time nothing moves, and the
+    /// hand's movement counts in the next frame.
     fn follow(&mut self, hand: Hand, facing: Facing, canvas: Canvas, delta: Duration) {
         let r = self.response;
+        let (was, moved) = (self.place, soft(self.velocity, r.speed));
         let ms = delta.as_secs_f64() * 1e3;
         let step = |smooth_ms: u16| -(-ms / f64::from(smooth_ms)).exp_m1();
         let mut velocity = [0.0; 2];
@@ -249,14 +293,33 @@ impl Answer {
                 // The hand's own movement on the desktop, not hers.
                 let moved = from(last.x.into(), last.y.into());
                 let fit = MAX_STEP / moved[0].hypot(moved[1]).max(MAX_STEP);
-                velocity = moved.map(|moved| moved * fit * 1e3 / ms);
+                if ms > 0.0 {
+                    velocity = moved.map(|moved| moved * fit * 1e3 / ms);
+                }
             }
-            now = Some(at);
+            now = self.hand.filter(|_| ms <= 0.0).or(Some(at));
         }
         // Off her, her place holds and the movement dies down.
         self.hand = now;
         let step = step(r.motion_smooth_ms);
         self.velocity = [0, 1].map(|k| self.velocity[k] + step * (velocity[k] - self.velocity[k]));
+        let place = self.place.unwrap_or_default();
+        let motion = soft(self.velocity, r.speed);
+        for (d, axes) in r.dynamics.iter().zip(&mut self.followers) {
+            let Some(d) = *d else { continue };
+            let (from, to) = match d.input {
+                TouchInput::Place => {
+                    if was.is_none() {
+                        *axes = place.map(Follower::at);
+                    }
+                    (was.unwrap_or(place), place)
+                }
+                TouchInput::Motion => (moved, motion),
+            };
+            for (axis, follower) in axes.iter_mut().enumerate() {
+                follower.follow(d, from[axis], to[axis], ms / 1e3);
+            }
+        }
         self.progress = if hand == Hand::Gone {
             (self.progress - ms / f64::from(r.fade_out_ms)).max(0.0)
         } else {
@@ -273,6 +336,7 @@ impl Answer {
             handle: self.handle,
             place: whole(self.place.unwrap_or_default()),
             motion: whole(soft(self.velocity, self.response.speed)),
+            dynamics: (self.followers).map(|axes| whole(contain(axes.map(Follower::place)))),
             strength,
         })
     }

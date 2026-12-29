@@ -127,7 +127,9 @@ pub use crate::reaction::{
     ReactionCandidates, ReactionEffect, ReactionPerformance, ReactionRule, ReactionTable,
     MAX_REACTION_COOLDOWN, MAX_REACTION_DURATION, MAX_REACTION_RULES, MAX_REACTION_WEIGHT,
 };
-pub use crate::touch::{TouchResponse, TouchSample, TOUCH_UNIT};
+pub use crate::touch::{
+    TouchDynamics, TouchInput, TouchResponse, TouchSample, TOUCH_DYNAMICS, TOUCH_UNIT,
+};
 pub use crate::transition::{
     BlendStage, PoseLeaf, TransitionExpr, MAX_TRANSITION_DURATION, MAX_TRANSITION_LEAVES,
     MAX_TRANSITION_STAGES,

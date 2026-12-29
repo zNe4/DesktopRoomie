@@ -38,13 +38,20 @@ pub(crate) struct Motion {
     pending: Option<Snapshot>,
 }
 fn step([z, v]: [f64; 2], u: f64, h: f64, s: Spring) -> [f64; 2] {
-    let w = std::f64::consts::TAU * s.hz;
-    let b = w * s.damping;
-    let d = w * (1. - s.damping * s.damping).sqrt();
+    let [z, r] = decay([z, v - u], h, [s.hz, s.damping]);
+    [z, r + u]
+}
+/// A damped oscillation left to itself for `h` seconds: distance and rate. It is
+/// exact, so it is stable for any `h`. All that carrying and petting share.
+pub(crate) fn decay([z, r]: [f64; 2], h: f64, [hz, damping]: [f64; 2]) -> [f64; 2] {
+    let w = std::f64::consts::TAU * hz;
+    let b = w * damping;
+    let d = w * (1. - damping * damping).sqrt();
     let x = d * h;
     let e = (-b * h).exp();
     if e == 0. {
-        return [0., u];
+        // Minus zero, which changes no rate that is added to it.
+        return [0., -0.];
     }
     let c = x.cos();
     let a = if x.abs() < 1e-5 {
@@ -52,10 +59,9 @@ fn step([z, v]: [f64; 2], u: f64, h: f64, s: Spring) -> [f64; 2] {
     } else {
         x.sin() / d
     };
-    let r = v - u;
     [
         e * (z * c + (r + b * z) * a),
-        e * (r * c - (b * r + w * w * z) * a) + u,
+        e * (r * c - (b * r + w * w * z) * a),
     ]
 }
 fn fixed(x: f64) -> Option<i64> {
@@ -146,6 +152,56 @@ pub(super) struct Input {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The step as it was before petting shared its kernel.
+    #[test]
+    fn sharing_the_kernel_changes_no_bit_of_a_carried_part() {
+        fn before([z, v]: [f64; 2], u: f64, h: f64, s: Spring) -> [f64; 2] {
+            let w = std::f64::consts::TAU * s.hz;
+            let b = w * s.damping;
+            let d = w * (1. - s.damping * s.damping).sqrt();
+            let x = d * h;
+            let e = (-b * h).exp();
+            if e == 0. {
+                return [0., u];
+            }
+            let c = x.cos();
+            let a = if x.abs() < 1e-5 {
+                h * (1. - x * x / 6.)
+            } else {
+                x.sin() / d
+            };
+            let r = v - u;
+            [
+                e * (z * c + (r + b * z) * a),
+                e * (r * c - (b * r + w * w * z) * a) + u,
+            ]
+        }
+        let mut seed = 7_u64;
+        let mut next = |low: f64, high: f64| {
+            seed = (seed.wrapping_mul(6_364_136_223_846_793_005)).wrapping_add(1_442_695_040_889);
+            low + (high - low) * (seed >> 11) as f64 / (1_u64 << 53) as f64
+        };
+        for k in 0..200_000 {
+            let s = Spring {
+                hz: next(0.5, 6.),
+                damping: if k % 9 == 0 { 1. } else { next(0.25, 1.) },
+                vertical: false,
+            };
+            let state = [next(-3., 3.), next(-40., 40.)];
+            let u = match k % 7 {
+                0 => 0.,
+                1 => -0.,
+                _ => next(-40., 40.),
+            };
+            let h = match k % 5 {
+                0 => next(0., 1000.),
+                1 => 0.,
+                _ => next(0., 0.05),
+            };
+            let [is, was] = [step(state, u, h, s), before(state, u, h, s)];
+            assert_eq!(is.map(f64::to_bits), was.map(f64::to_bits), "{k}");
+        }
+    }
     #[test]
     fn exact_step_and_settling() {
         for damping in [0.25, 0.999999999999, 1.] {

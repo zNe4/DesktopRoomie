@@ -847,6 +847,8 @@ fn heading(start: Point, target: Point, facing: Facing, ground: bool) -> (Facing
     (facing, view)
 }
 
+// There is one at a time, and it is replaced whole.
+#[allow(clippy::large_enum_variant)]
 enum Action {
     Walk(Walk),
     Sit,

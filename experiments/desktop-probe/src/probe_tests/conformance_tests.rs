@@ -855,6 +855,16 @@ fn any_presenter_can_answer_the_hand() {
         fade_out_ms: 300,
         place_smooth_ms: 60,
         motion_smooth_ms: 60,
+        dynamics: std::array::from_fn(|k| {
+            // Her ears, quick, and her tail, slow and late.
+            let (millihertz, damping, lag_ms) = *[(4000, 700, 0), (1500, 500, 120)].get(k)?;
+            Some(TouchDynamics {
+                input: TouchInput::Motion,
+                millihertz,
+                damping,
+                lag_ms,
+            })
+        }),
     };
     let sustain = Sustain {
         loop_start: ms(200),
@@ -936,6 +946,16 @@ fn any_presenter_can_answer_the_hand() {
             .iter()
             .fold(0.0_f64, |most, lean| most.max(lean.abs()));
         assert!(leans.len() > 150 && most > 10.0, "{most}");
+        // Ears and tail take their own time, with nothing but the two samples.
+        let parts: Vec<[i32; 2]> = (s.p.shown.iter())
+            .filter_map(|(s, _)| s.touch)
+            .inspect(|touch| assert!(touch.dynamics[2..].iter().all(|v| *v == [0; 2])))
+            .map(|touch| [touch.dynamics[0][0], touch.dynamics[1][0]])
+            .collect();
+        let apart = |[ear, tail]: &&[i32; 2]| {
+            ear.signum() != tail.signum() && ear.abs().min(tail.abs()) > 100_000
+        };
+        assert!(parts.iter().filter(apart).count() > 10);
         let both = |s: &Selection| s.touch.is_some() && s.attention.is_some();
         assert!(s.p.shown.iter().any(|(s, _)| both(s)), "a handover");
         assert!(s.p.shown.last().unwrap().0.touch.is_none());

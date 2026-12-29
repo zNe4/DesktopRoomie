@@ -3,7 +3,7 @@ mod response;
 use super::*;
 use crate::flight::{Flight, Gesture};
 use geometry::{GrabOffset, Rect, ValidOriginBounds as Bounds};
-pub(crate) use response::Motion;
+pub(crate) use response::{decay, Motion};
 pub use response::{Response, Spring};
 /// Opaque presenter-issued handle to one Held performance. The host compares
 /// and logs handles, and never reads anything from them.
