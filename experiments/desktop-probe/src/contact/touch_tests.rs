@@ -740,6 +740,32 @@ fn an_answer_begins_only_with_the_hand_on_her() {
     assert!(last[0][0] < -0.8 && last[1][0] < -0.7, "{last:?}");
     assert!(most[0] < 0.07 && most[1] < 0.07, "{most:?}");
     assert_eq!(most[2], 0.0);
+    // While the hand rests, no part swings to a place from anywhere else.
+    let mut s = Alone::new(with_followers(), Facing::Left);
+    let all: Vec<_> = (0..60).filter_map(|_| s.frame(far, ms(16))).collect();
+    let place = length(all[0].place);
+    for (k, first) in (all[0].dynamics.iter().enumerate()).filter(|(k, _)| k / 8 == 1 && k % 8 < 7)
+    {
+        let first = length(*first);
+        assert!((0.75..place).contains(&first), "{k}: {first}");
+        assert!((all.iter()).all(|s| (length(s.dynamics[k]) - first).abs() < 1e-5));
+    }
+}
+
+/// A frame hands its followers a line from the last value to this one, so a slow
+/// frame rate does not make a part jump ahead.
+#[test]
+fn a_long_frame_is_a_movement_and_no_jump() {
+    let mut s = Alone::new(with_followers(), Facing::Left);
+    let at = |x| Hand::At(Point::new(x, 158));
+    s.frame(at(260), ms(16));
+    let from = s.frame(at(260), ms(1000)).unwrap();
+    let to = s.frame(at(300), ms(1000)).unwrap();
+    let moved = f64::from(to.place[0] - from.place[0]) / 1e6;
+    // The stiffest one, critically damped, trails by 1 / (6 pi) s.
+    let behind = f64::from(to.place[0] - to.dynamics[13][0]) / 1e6;
+    let expected = moved / (6.0 * std::f64::consts::PI);
+    assert!(moved.abs() > 0.3 && (behind / expected - 1.0).abs() < 0.05);
 }
 
 /// `A10` for every follower: mean and peak over whole strokes.

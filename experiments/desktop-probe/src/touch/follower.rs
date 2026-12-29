@@ -199,6 +199,10 @@ mod tests {
             let shown = contain([0.0, -r])[1];
             assert!(-shown / r > least && -shown < r, "{r}: {shown}");
         }
+        // Softly: no edge at the rim, where a part would stop dead.
+        let near = [0.9, 1.0, 1.1, 1.2].map(|r| contain([r, 0.0])[0]);
+        let gains = [0, 1, 2].map(|k| (near[k + 1] - near[k]) / 0.1);
+        assert!(gains[2] > 0.1 && gains.windows(2).all(|w| w[0] > w[1] && w[0] - w[1] < 0.25));
         assert_eq!(contain([0.0; 2]), [0.0; 2]);
     }
 }
