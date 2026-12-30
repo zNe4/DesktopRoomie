@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use super::Contact;
 use crate::attention::{CursorSample, Gate, ReplayResolver, Scene};
 use crate::direct::TouchRegion;
-use crate::geometry::{Point, Size, ValidOriginBounds};
+use crate::geometry::{CanvasPoint, Point, Size, ValidOriginBounds};
 use crate::intentional::{
     ActionOrigin, Admission, AdmitOutcome, Capabilities, Command, Hold, Intentional, Selection,
 };
@@ -112,15 +112,15 @@ impl PettingReplay {
             stroke.leave(event);
             return Ok(false);
         };
-        let window = intent.pets_by_place().then_some(Point::new(x, y));
+        let on_her = intent.pets_by_place().then_some(CanvasPoint::new(x, y));
         let seek = Seek::Start {
             slow: intent.seeks_slow(),
         };
         let terminal = intent.pet_terminal();
-        let Some((kind, middle)) = stroke.motion(root, window, event, now, terminal, seek) else {
+        let Some((kind, middle)) = stroke.motion(root, on_her, event, now, terminal, seek) else {
             return Ok(false);
         };
-        let region = middle.map_or(TouchRegion::Unavailable, |at| region_at([at.x, at.y]));
+        let region = middle.map_or(TouchRegion::Unavailable, |at| region_at(at.pixel()));
         let region = crate::direct::declared_region(region, self.regions)?;
         let stroke = Some((kind == Stroke::Slow, region));
         let accepted = self.pet(stroke, now, resolve)?;

@@ -100,6 +100,58 @@ impl fmt::Display for Rect {
     }
 }
 
+/// A pixel of her canvas, counted from its top left. Hit regions and
+/// [`crate::direct::Presenter::region_at`] count this way. It has no `Debug`:
+/// it can say where on her a hand is, and that is never logged.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CanvasPoint(Point);
+
+impl CanvasPoint {
+    pub(crate) const fn new(x: i32, y: i32) -> Self {
+        Self(Point::new(x, y))
+    }
+
+    pub(crate) const fn point(self) -> Point {
+        self.0
+    }
+
+    /// As a presenter is asked about it.
+    pub(crate) const fn pixel(self) -> [i32; 2] {
+        [self.0.x, self.0.y]
+    }
+
+    /// Halfway to `other`, rounded down.
+    pub(crate) fn halfway(self, other: Self) -> Self {
+        let half = |a: i32, b: i32| (i64::from(a) + i64::from(b)).div_euclid(2) as i32;
+        Self::new(half(self.0.x, other.0.x), half(self.0.y, other.0.y))
+    }
+}
+
+/// A place in an event of the surface she is drawn on, as a pixel of her
+/// canvas. The surface is her canvas, so they are the same. This is the one
+/// place that says so.
+pub(crate) fn canvas_from_surface(x: i16, y: i16) -> CanvasPoint {
+    CanvasPoint::new(x.into(), y.into())
+}
+
+/// The canvas on the desktop, where it is confirmed to be.
+#[derive(Clone, Copy)]
+pub(crate) struct Canvas {
+    pub origin: Point,
+    pub size: Size,
+}
+
+impl Canvas {
+    /// A desktop place as a pixel of her canvas, inside it or not. `None` is so
+    /// far away that it is not on her either.
+    pub(crate) fn point_from_desktop(&self, place: Point) -> Option<CanvasPoint> {
+        Some(CanvasPoint::new(
+            place.x.checked_sub(self.origin.x)?,
+            place.y.checked_sub(self.origin.y)?,
+        ))
+    }
+}
+
 /// Vector displacement between a pointer root position and a window origin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct GrabOffset {

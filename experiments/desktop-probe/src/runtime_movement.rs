@@ -729,6 +729,7 @@ impl ProbeRuntime {
     ) -> Result<(bool, Option<Instant>), HostError> {
         let host = self.settled_semantic_admission(window, bounds, owner_busy);
         let placement_ready = host.ready && self.interaction.is_idle();
+        let size = placement_ready.then(|| self.committed_size()).transpose()?;
         let ground_settled = self
             .ground
             .as_ref()
@@ -744,11 +745,12 @@ impl ProbeRuntime {
         }
         let (standing, can_change_posture) = intent.routine_choices();
         let (idle_cue_standing, idle_cue_sitting) = intent.routine_cues();
-        let facts = (placement_ready && !host.paused && ground_settled && intent.routine_ready())
-            .then(|| autonomy::RoutineFacts {
+        let facts = size
+            .filter(|_| !host.paused && ground_settled && intent.routine_ready())
+            .map(|size| autonomy::RoutineFacts {
                 origin: host.origin,
                 bounds,
-                edge: self.frames.initial_extent().size().width,
+                edge: size.width,
                 ground: host.ground,
                 standing,
                 can_change_posture,

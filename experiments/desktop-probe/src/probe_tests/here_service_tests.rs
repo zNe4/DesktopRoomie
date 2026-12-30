@@ -388,7 +388,7 @@ fn local_here_restores_checked_direct_coverage_after_fence() {
         check_result(result, Status::Success, false);
         assert_eq!(host.count("shape"), 1);
         assert_eq!(host.count("desktop"), 0);
-        assert_eq!(host.runtime.body_hit(Point::new(1, 1)), !empty);
+        assert_eq!(host.runtime.body_hit(CanvasPoint::new(1, 1)), !empty);
     }
 }
 
@@ -407,7 +407,7 @@ fn bring_here_verifies_and_restores_the_admitted_committed_extent() {
     assert_eq!(h.count("desktop"), 1);
     assert_eq!(h.count("shape"), 1);
     assert_eq!(h.count("correct"), 0);
-    assert!(h.runtime.body_hit(Point::new(2, 3)));
+    assert!(h.runtime.body_hit(CanvasPoint::new(2, 3)));
 }
 #[test]
 fn local_unsafe_fence_cancels_every_gesture_popup_and_release_debt_neutrally() {
@@ -2764,7 +2764,7 @@ pub(crate) mod recover_tests {
         assert_eq!(result.status, Status::Success);
         assert_eq!(h.here.count("shape"), 1);
         assert_eq!(h.here.count("correct"), 0);
-        assert!(h.here.runtime.body_hit(Point::new(2, 3)));
+        assert!(h.here.runtime.body_hit(CanvasPoint::new(2, 3)));
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5234,7 +5234,7 @@ pub(crate) mod recover_tests {
         assert_eq!(host.here.count("above"), 1);
         assert_eq!(op.recover_phase, RecoverPhase::Top);
         assert!(host.here.runtime.body_input_ready());
-        assert!(!host.here.runtime.body_hit(Point::new(1, 1)));
+        assert!(!host.here.runtime.body_hit(CanvasPoint::new(1, 1)));
     }
 
     #[test]

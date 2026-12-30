@@ -496,8 +496,8 @@ fn local_show_restores_using_the_committed_extent_and_refuses_legacy_dimensions(
             assert_success(result.unwrap().unwrap(), true, false);
             assert_eq!(h.count("enable"), 1);
             assert_eq!(h.runtime.input_fence.enabled_after, Some(4 * 65536 + 123));
-            assert!(h.runtime.body_hit(Point::new(2, 3)));
-            assert!(!h.runtime.body_hit(Point::new(3, 3)));
+            assert!(h.runtime.body_hit(CanvasPoint::new(2, 3)));
+            assert!(!h.runtime.body_hit(CanvasPoint::new(3, 3)));
         } else {
             assert_eq!(
                 result.unwrap_err().to_string(),
@@ -528,7 +528,7 @@ fn local_show_and_bring_top_restore_empty_or_nonempty_direct_coverage() {
                 assert_eq!(result.status(), Status::Success);
                 assert!(result.detail().progress.input_ready);
                 assert!(h.runtime.body_input_ready());
-                assert_eq!(h.runtime.body_hit(Point::new(1, 1)), !empty);
+                assert_eq!(h.runtime.body_hit(CanvasPoint::new(1, 1)), !empty);
                 if command == Command::BringTop {
                     assert_eq!(h.current.layer, L::Above);
                 }

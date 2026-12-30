@@ -8,12 +8,11 @@
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use crate::geometry::{Point, Size, ValidOriginBounds};
+use crate::geometry::{Canvas, Point, Size, ValidOriginBounds};
 use crate::intentional::{
     ActionOrigin, Admission, AdmitOutcome, Capabilities, Command, Facing, Intentional, Pose,
     ReactionContext, ReactionResolution, ReactionRuleId, ReactionTrigger, Selection, View,
 };
-use crate::touch::Canvas;
 use crate::transition::smoothstep;
 use crate::HostError;
 

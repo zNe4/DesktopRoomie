@@ -452,6 +452,10 @@ pub(super) fn install_small_frame(runtime: &mut ProbeRuntime) -> Size {
     size
 }
 
+fn on_her(at: Point) -> CanvasPoint {
+    CanvasPoint::new(at.x, at.y)
+}
+
 #[test]
 fn both_body_gestures_use_committed_coverage_at_admission_and_completion() {
     let mut r = ProbeRuntime::test_input_enabled();
@@ -464,7 +468,7 @@ fn both_body_gestures_use_committed_coverage_at_admission_and_completion() {
     let bounds = placement().bounds;
 
     for outside in [Point::new(0, 3), hole, Point::new(5, 3), Point::new(80, 80)] {
-        let on_body = r.body_hit(outside);
+        let on_body = r.body_hit(on_her(outside));
         assert!(!on_body);
         assert_eq!(
             r.interaction
@@ -479,7 +483,7 @@ fn both_body_gestures_use_committed_coverage_at_admission_and_completion() {
         assert!(r.interaction.is_idle());
     }
     for (release, toggles) in [(hole, false), (body, true)] {
-        let on_body = r.body_hit(body);
+        let on_body = r.body_hit(on_her(body));
         assert_eq!(
             r.interaction
                 .handle_left_press_on_body(pointer, on_body, 100, origin),
@@ -489,7 +493,7 @@ fn both_body_gestures_use_committed_coverage_at_admission_and_completion() {
             .acquire_with(CaptureOwner::BodyLeft, || Ok((GrabStatus::SUCCESS, 150000)))
             .unwrap();
         r.interaction.on_grab_acquired();
-        let on_body = r.body_hit(release);
+        let on_body = r.body_hit(on_her(release));
         assert_eq!(
             r.interaction.handle_left_release_on_body(
                 Point::new(origin.x + release.x, origin.y + release.y),
@@ -506,14 +510,14 @@ fn both_body_gestures_use_committed_coverage_at_admission_and_completion() {
         assert!(r.pointer.release_with(|| Ok(())).unwrap());
     }
     for (release, opens) in [(hole, false), (body, true)] {
-        let on_body = r.body_hit(body);
+        let on_body = r.body_hit(on_her(body));
         assert_eq!(
             r.interaction.handle_right_press_on_body(102, on_body),
             HostAction::TrackOpening
         );
         r.pointer.track_automatic_right().unwrap();
         let anchor = Point::new(origin.x + release.x, origin.y + release.y);
-        let on_body = r.body_hit(release);
+        let on_body = r.body_hit(on_her(release));
         assert_eq!(
             r.interaction
                 .handle_opening_release(3, 103, 0, anchor, on_body),
@@ -537,7 +541,7 @@ fn an_input_fence_allows_only_a_fresh_release_to_settle_the_interrupted_owner() 
         r.input_fence.enabled_after = Some(140000);
         r.input_fence.blocked = true;
         r.frames.invalidate();
-        assert!(!r.body_hit(Point::new(80, 80)));
+        assert!(!r.body_hit(CanvasPoint::new(80, 80)));
         let mut event = ButtonPressEvent {
             event: w.window,
             detail: button,

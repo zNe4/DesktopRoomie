@@ -411,3 +411,110 @@ fn a_drag_back_to_the_last_requested_place_sends_nothing() {
         .unwrap();
     assert_eq!(window.in_flight_moves, [HERE]);
 }
+
+/// Her canvas at any place, also partly off the desktop, and at both sizes she
+/// is drawn in. A place on the desktop, on her, and back.
+#[test]
+fn a_place_on_the_desktop_is_the_same_pixel_of_her_wherever_she_is() {
+    for edge in [380, 1024] {
+        let size = Size::new(edge, edge);
+        for origin in [at(0, 0), at(-300, -41), at(2500, 1300), at(-32768, 32767)] {
+            let canvas = Canvas { origin, size };
+            let last = edge as i32 - 1;
+            for (x, y) in [
+                (0, 0),
+                (1, last),
+                (last, 0),
+                (last, last),
+                (-1, 5),
+                (5, last + 1),
+            ] {
+                let on_desktop = at(origin.x + x, origin.y + y);
+                let on_her = canvas.point_from_desktop(on_desktop).unwrap();
+                assert_eq!(on_her.pixel(), [x, y]);
+                assert_eq!(on_her.point(), at(x, y));
+            }
+        }
+        // The two ways to the same pixel agree: from the event, and from where
+        // the hand is on the desktop.
+        for (x, y) in [(0, 0), (17, 379), (-5, 3), (i16::MAX, i16::MIN)] {
+            let canvas = Canvas {
+                origin: at(-120, 640),
+                size,
+            };
+            let hand = at(-120 + i32::from(x), 640 + i32::from(y));
+            assert!(canvas.point_from_desktop(hand) == Some(canvas_from_surface(x, y)));
+        }
+    }
+    // Too far apart to count is not on her. It must neither wrap nor saturate
+    // onto a pixel she has.
+    let far = |origin, place| {
+        let size = Size::new(380, 380);
+        Canvas { origin, size }.point_from_desktop(place).is_none()
+    };
+    assert!(far(at(i32::MIN, 0), at(0, 0)));
+    assert!(far(at(0, i32::MIN), at(0, i32::MAX)));
+    assert!(far(at(i32::MAX, 0), at(-2, 0)));
+    assert!(!far(at(i32::MAX, 0), at(-1, 0)));
+}
+
+/// The end of a right click and a waiting pet look for her under a place of
+/// the desktop: where the window is, and not where a step will take her.
+#[test]
+fn a_hand_on_the_desktop_is_on_her_where_her_window_is() {
+    let now = Instant::now();
+    let (mut runtime, mut window) = semantic(now);
+    let hand = at(140, 160); // 40, 60 on her
+    let hit = |runtime: &ProbeRuntime, shown| {
+        let on_her = CanvasPoint::new(hand.x - HERE.x, hand.y - HERE.y);
+        assert_eq!(
+            runtime.body_hit_from_desktop(hand, HERE),
+            runtime.body_hit(on_her)
+        );
+        runtime.body_hit_from_desktop(hand, shown)
+    };
+    assert!(hit(&runtime, HERE));
+    runtime
+        .move_window(&mut window, at(150, 100), record_request)
+        .unwrap();
+    assert!(hit(&runtime, window.confirmed_origin()));
+    assert!(!hit(&runtime, at(1000, 1000)));
+    assert!(!hit(&runtime, at(i32::MIN, i32::MIN)));
+    runtime.input_fence.blocked = true;
+    assert!(!hit(&runtime, HERE));
+}
+
+/// The routine measures its walks by the canvas she is drawn on now, up to one
+/// and a quarter of its 160 px, and not by the size a presenter began with.
+#[test]
+fn the_routine_walks_by_her_committed_size() {
+    let now = Instant::now();
+    let bounds = ValidOriginBounds::new(-1000, 1000, -1000, 1000);
+    for began in [160, 640] {
+        let (mut runtime, window) = semantic(now);
+        let extent = crate::presentation::ClientExtent::new(Size::new(began, began)).unwrap();
+        runtime.frames = FrameGeometry::new(extent);
+        assert_eq!(runtime.committed_size().unwrap(), Size::new(160, 160));
+        let mut routine = autonomy::QuietRoutine::new(7);
+        routine.settled(0, HERE);
+        runtime.brain.routine = Some(routine);
+        let (mut time, mut furthest, mut walks) = (now, 0, 0);
+        for _ in 0..4000 {
+            time += Duration::from_secs(20);
+            let (accepted, _) = runtime
+                .routine_turn(&window, bounds, 0, false, time, None)
+                .unwrap();
+            if !accepted {
+                continue;
+            }
+            if let Some(target) = runtime.intent.as_ref().unwrap().walk_target() {
+                furthest = furthest.max((target.x - HERE.x).abs());
+                walks += 1;
+            }
+            runtime.reset_intent_standing("test").unwrap();
+            return_selection(&mut runtime, Duration::ZERO, now);
+        }
+        assert!(walks > 50, "{walks}");
+        assert!((150..=200).contains(&furthest), "{began}: {furthest}");
+    }
+}

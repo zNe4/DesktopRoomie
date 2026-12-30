@@ -51,7 +51,9 @@ use crate::body_presentation::{BodyPresentation, BodyProducer, FrameKind, FrameT
 use crate::cli::HELP;
 use crate::cli::{parse_args, print_help, CliMode};
 use crate::desktop::checked_probe_bounds;
-use crate::geometry::{calculate_centered_origin, Point, Size};
+use crate::geometry::{
+    calculate_centered_origin, canvas_from_surface, Canvas, CanvasPoint, Point, Size,
+};
 use crate::interaction::{HostAction, InteractionManager, InteractionState, MenuOutcome};
 use crate::layer::{Layer, LayerController, Mutation, ObservedLayer, Step};
 #[cfg(feature = "managed-supervisor-fixture")]
@@ -1910,11 +1912,25 @@ impl ProbeRuntime {
             && !matches!(self.pointer.owner(), Some(CaptureOwner::Menu { .. }))
     }
 
-    fn body_hit(&self, point: Point) -> bool {
+    fn body_hit(&self, at: CanvasPoint) -> bool {
         self.accepts_input()
             && self
                 .body_region()
-                .is_some_and(|region| region.contains(point))
+                .is_some_and(|region| region.contains(at.point()))
+    }
+
+    /// The same for a place on the desktop. `shown` is where the window is, and
+    /// not where a step on its way will take her: the hand is on her picture.
+    fn body_hit_from_desktop(&self, place: Point, shown: Point) -> bool {
+        self.committed_size().is_ok_and(|size| {
+            let canvas = Canvas {
+                origin: shown,
+                size,
+            };
+            canvas
+                .point_from_desktop(place)
+                .is_some_and(|at| self.body_hit(at))
+        })
     }
 
     fn rejects_body_event(&self, event: &Event, body: u32, sequence: u64) -> bool {
@@ -7763,9 +7779,8 @@ fn run_probe(
                         let previous = runtime.interaction.active_button();
                         let anchor = Point::new(ev.root_x.into(), ev.root_y.into());
                         let on_body = if ev.same_screen && runtime.accepts_input() {
-                            let origin = window.query_actual_root_origin(conn, root)?;
-                            // Both points come from signed X11 coordinates and are widened.
-                            runtime.body_hit(Point::new(anchor.x - origin.x, anchor.y - origin.y))
+                            let shown = window.query_actual_root_origin(conn, root)?;
+                            runtime.body_hit_from_desktop(anchor, shown)
                         } else {
                             false
                         };
@@ -7799,7 +7814,7 @@ fn run_probe(
                         pointer.release_if_held(conn, ev.time).map(|_| ())
                     })?;
                     let on_body = ev.same_screen
-                        && runtime.body_hit(Point::new(ev.event_x.into(), ev.event_y.into()));
+                        && runtime.body_hit(canvas_from_surface(ev.event_x, ev.event_y));
                     let throw = runtime.finish_throw(&ev);
                     let action = runtime.interaction.handle_left_release_on_body(
                         Point::new(ev.root_x.into(), ev.root_y.into()),

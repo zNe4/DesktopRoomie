@@ -117,7 +117,7 @@ impl Scene {
         let intent = self.r.intent.as_mut().unwrap();
         let s = intent.sample(time, delta).unwrap();
         // As the owner loop does for every frame.
-        let canvas = crate::touch::Canvas {
+        let canvas = crate::geometry::Canvas {
             origin: self.w.confirmed_origin(),
             size: self.r.committed_size().unwrap(),
         };

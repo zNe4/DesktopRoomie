@@ -143,7 +143,7 @@ fn startup_shares_committed_coverage_only_after_placement_and_settled_obligation
     runtime.arm_map_input_sync(MAP);
     assert_eq!(runtime.frames.initial_extent().size(), Size::new(160, 160));
     assert!(runtime.committed_size().is_err());
-    assert!(!runtime.body_hit(Point::new(80, 80)));
+    assert!(!runtime.body_hit(CanvasPoint::new(80, 80)));
     runtime.frames.commit_fixture(None);
     for body in [
         BodyAvailability::AwaitingMap,
@@ -175,7 +175,7 @@ fn startup_shares_committed_coverage_only_after_placement_and_settled_obligation
             Ok(SHAPE)
         })
         .unwrap();
-    assert!(runtime.body_hit(Point::new(80, 80)));
+    assert!(runtime.body_hit(CanvasPoint::new(80, 80)));
     let event = Event::ButtonPress(x11rb::protocol::xproto::ButtonPressEvent {
         event: BODY,
         ..Default::default()

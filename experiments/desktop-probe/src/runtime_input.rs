@@ -140,8 +140,8 @@ impl ProbeRuntime {
                         // the one that was pressed.
                         let region = match (presenter, self.intent.as_ref()) {
                             (Some(presenter), Some(intent)) if !interrupted_action => {
-                                let pixel = [event.event_x.into(), event.event_y.into()];
-                                intent.region_of_click(presenter, pixel)?
+                                let at = canvas_from_surface(event.event_x, event.event_y);
+                                intent.region_of_click(presenter, at.pixel())?
                             }
                             _ => direct::TouchRegion::Unavailable,
                         };
@@ -348,9 +348,8 @@ impl ProbeRuntime {
                 held_buttons(ev.state),
             );
         if self.has_hand() {
-            let inside = genuine
-                && entered
-                && self.body_hit(Point::new(ev.event_x.into(), ev.event_y.into()));
+            let inside =
+                genuine && entered && self.body_hit(canvas_from_surface(ev.event_x, ev.event_y));
             let at = inside.then(|| Point::new(ev.root_x.into(), ev.root_y.into()));
             // A crossing never brings her back, so it cannot fail.
             let _ = self.hand_event(at, ev.time, false, now);
@@ -360,7 +359,7 @@ impl ProbeRuntime {
             self.reset_pet_stroke();
             return;
         }
-        let inside = entered && self.body_hit(Point::new(ev.event_x.into(), ev.event_y.into()));
+        let inside = entered && self.body_hit(canvas_from_surface(ev.event_x, ev.event_y));
         let stroke = self.pet_stroke.as_mut().expect("stroke enabled");
         if inside {
             stroke.enter(Point::new(ev.root_x.into(), ev.root_y.into()), ev.time);
@@ -392,7 +391,7 @@ impl ProbeRuntime {
         );
         if self.has_hand() {
             let inside =
-                genuine && self.body_hit(Point::new(event.event_x.into(), event.event_y.into()));
+                genuine && self.body_hit(canvas_from_surface(event.event_x, event.event_y));
             let at = inside.then(|| Point::new(event.root_x.into(), event.root_y.into()));
             return self.hand_event(at, event.time, true, now);
         }
@@ -400,8 +399,8 @@ impl ProbeRuntime {
             self.reset_pet_stroke();
             return Ok(());
         }
-        let pixel = Point::new(event.event_x.into(), event.event_y.into());
-        let inside = self.body_hit(pixel);
+        let on_her = canvas_from_surface(event.event_x, event.event_y);
+        let inside = self.body_hit(on_her);
         let intent = self.intent.as_ref().expect("stroke input ready");
         let stroke = self.pet_stroke.as_mut().expect("stroke enabled");
         if !inside {
@@ -410,7 +409,7 @@ impl ProbeRuntime {
         }
         let Some((_, middle)) = stroke.motion(
             Point::new(event.root_x.into(), event.root_y.into()),
-            intent.pets_by_place().then_some(pixel),
+            intent.pets_by_place().then_some(on_her),
             event.time,
             now,
             intent.pet_terminal(),
@@ -422,7 +421,7 @@ impl ProbeRuntime {
         };
         // The one question about this stroke, whatever becomes of it.
         let region = match (presenter, middle) {
-            (Some(presenter), Some(at)) => intent.region_of_stroke(presenter, [at.x, at.y])?,
+            (Some(presenter), Some(at)) => intent.region_of_stroke(presenter, at.pixel())?,
             _ => direct::TouchRegion::Unavailable,
         };
         let directed_pending = self.movement_owner == runtime_movement::MovementOwner::Directed;
@@ -505,13 +504,7 @@ impl ProbeRuntime {
             .pet_stroke
             .as_ref()
             .and_then(pet_gesture::PetStroke::fresh_root)
-            .is_some_and(|root| {
-                let origin = window.confirmed_origin();
-                self.body_hit(Point::new(
-                    root.x.saturating_sub(origin.x),
-                    root.y.saturating_sub(origin.y),
-                ))
-            });
+            .is_some_and(|root| self.body_hit_from_desktop(root, window.confirmed_origin()));
         if same_walk && inside && self.stroke_input_ready() {
             self.admit_stroke(window, bounds, owner_busy, now, presenter, region)
         } else {
@@ -560,12 +553,12 @@ impl ProbeRuntime {
         event: &x11rb::protocol::xproto::ButtonPressEvent,
         root: u32,
     ) -> bool {
-        let point = Point::new(event.event_x.into(), event.event_y.into());
+        let on_her = canvas_from_surface(event.event_x, event.event_y);
         event.response_type & 0x80 == 0
             && event.same_screen
             && match &self.direct {
-                Some(direct) => event.root == root && direct.extent.contains(point),
-                None => self.body_hit(point),
+                Some(direct) => event.root == root && direct.extent.contains(on_her.point()),
+                None => self.body_hit(on_her),
             }
     }
 }

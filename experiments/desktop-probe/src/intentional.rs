@@ -6,14 +6,14 @@ use std::time::{Duration, Instant};
 use crate::attention::{Attention, AttentionCapabilities, AttentionSample, Scene};
 use crate::developer_input::diagnostic;
 use crate::draw;
-use crate::geometry::{Point, Size, ValidOriginBounds};
+use crate::geometry::{Canvas, Point, Size, ValidOriginBounds};
 use crate::held::{HeldHandle, HeldPerformance, HeldPin, Spring};
 use crate::overlay::{
     ChannelMask, OverlaySamples, Overlays, PoseChannels, ResolvedOverlays, MAX_OVERLAY_CHANNELS,
 };
 use crate::reaction::{MAX_REACTION_COOLDOWN, MAX_REACTION_DURATION, MAX_REACTION_RULES};
 use crate::region::{TouchRegion, MAX_REGIONS};
-use crate::touch::{Canvas, Hand, Stroked, Touch, TouchResponse, TouchSample};
+use crate::touch::{Hand, Stroked, Touch, TouchResponse, TouchSample};
 use crate::transition::{Committed, PoseLeaf, Track, Transition, TransitionExpr};
 use crate::HostError;
 
@@ -1876,6 +1876,14 @@ impl Intentional {
                 .active
                 .as_ref()
                 .is_some_and(|a| a.origin == ActionOrigin::Routine)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn walk_target(&self) -> Option<Point> {
+        match &self.active.as_ref()?.action {
+            Action::Walk(walk) => Some(walk.target),
+            _ => None,
+        }
     }
 
     pub(crate) fn routine_walk_step(&self) -> Option<(u64, u64)> {

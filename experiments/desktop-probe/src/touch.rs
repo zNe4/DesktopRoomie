@@ -7,7 +7,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use crate::geometry::{Point, Size};
+use crate::geometry::{Canvas, Point};
 use crate::intentional::{Facing, Pose, ReactionHandle, Selection, View};
 use crate::transition::smoothstep;
 use crate::HostError;
@@ -150,13 +150,6 @@ pub(crate) enum Hand {
     Away,
     /// In root pixels.
     At(Point),
-}
-
-/// The canvas on the desktop, where it is confirmed to be.
-#[derive(Clone, Copy)]
-pub(crate) struct Canvas {
-    pub origin: Point,
-    pub size: Size,
 }
 
 /// It outlives its action: it stays until her posture has blended in, or it

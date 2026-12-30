@@ -1,7 +1,7 @@
 use super::*;
 use crate::body_presentation::{BodyPresentation, BodyProducer, FrameKind};
 use crate::control::{Capability, Evidence, MapState, VisibilityEvidence, WmState, Workspace};
-use crate::geometry::{Rect, ValidOriginBounds};
+use crate::geometry::{CanvasPoint, Rect, ValidOriginBounds};
 use crate::presentation::procedural::{Palette, ProceduralProducer};
 use crate::presentation::synthetic::SyntheticProducer;
 use crate::presentation::{
@@ -437,26 +437,26 @@ fn scheduled_cutovers_follow_exact_checked_order_and_replay_only_the_commit() {
         match phase {
             2 => {
                 assert_ne!(bounds, initial_bounds);
-                assert!(!runtime.body_hit(Point::new(30, 55)), "removed");
-                assert!(runtime.body_hit(Point::new(55, 55)), "shared");
+                assert!(!runtime.body_hit(CanvasPoint::new(30, 55)), "removed");
+                assert!(runtime.body_hit(CanvasPoint::new(55, 55)), "shared");
                 assert!(
-                    runtime.body_hit(Point::new(90, 55)),
+                    runtime.body_hit(CanvasPoint::new(90, 55)),
                     "new, partially transparent"
                 );
-                assert!(!runtime.body_hit(Point::new(68, 73)), "hole");
+                assert!(!runtime.body_hit(CanvasPoint::new(68, 73)), "hole");
             }
             3 => {
-                assert!(!runtime.body_hit(Point::new(55, 55)), "disjoint move");
-                assert!(runtime.body_hit(Point::new(115, 30)));
-                assert!(runtime.body_hit(Point::new(145, 120)));
-                assert!(!runtime.body_hit(Point::new(133, 70)), "disjoint gap");
+                assert!(!runtime.body_hit(CanvasPoint::new(55, 55)), "disjoint move");
+                assert!(runtime.body_hit(CanvasPoint::new(115, 30)));
+                assert!(runtime.body_hit(CanvasPoint::new(145, 120)));
+                assert!(!runtime.body_hit(CanvasPoint::new(133, 70)), "disjoint gap");
             }
             4 => {
                 assert!(bounds.is_none());
                 assert!(frame.metadata.anchor().is_none());
                 assert!(region.spans().is_empty());
                 assert!(transport.image.borrow().iter().all(|&byte| byte == 0));
-                assert!(!runtime.body_hit(Point::new(115, 30)));
+                assert!(!runtime.body_hit(CanvasPoint::new(115, 30)));
             }
             5 => {
                 assert_eq!(bounds, initial_bounds);
@@ -465,7 +465,7 @@ fn scheduled_cutovers_follow_exact_checked_order_and_replay_only_the_commit() {
                     &transport.image.borrow()[(45 * 160 + 20) * 4..][..4],
                     &[230, 115, 60, 255]
                 );
-                assert!(runtime.body_hit(Point::new(30, 55)));
+                assert!(runtime.body_hit(CanvasPoint::new(30, 55)));
             }
             _ => {}
         }
@@ -705,7 +705,7 @@ fn preflight_error_stops_animation_without_fencing_the_usable_commit() {
     assert!(error.to_string().contains("Input SHAPE request requires"));
     assert_eq!(runtime.frames.committed().unwrap().identity, INITIAL);
     assert_eq!(runtime.input_fence.enabled_after, Some(OLD_BOUNDARY));
-    assert!(runtime.body_hit(Point::new(30, 55)));
+    assert!(runtime.body_hit(CanvasPoint::new(30, 55)));
     assert!(!runtime.pointer.is_grabbed());
     assert!(!runtime
         .frame_tick_ready(due + period, &window, false, None)
@@ -779,7 +779,7 @@ fn every_checked_cutover_failure_fences_and_preserves_original_error_through_cle
             runtime.pointer.is_grabbed(),
             "failed safety release retains debt"
         );
-        assert!(!runtime.body_hit(Point::new(55, 55)));
+        assert!(!runtime.body_hit(CanvasPoint::new(55, 55)));
         assert!(paint_committed_with(&runtime.frames, |_| panic!("obsolete Expose")).is_err());
         assert!(!runtime
             .frame_tick_ready(due + period, &window, false, None)
@@ -1004,7 +1004,7 @@ fn cutover_buffers_lifecycle_and_controls_and_rejects_stale_buttons_across_wrap(
     assert_eq!(
         runtime
             .interaction
-            .handle_right_press_on_body(14, runtime.body_hit(Point::new(55, 55))),
+            .handle_right_press_on_body(14, runtime.body_hit(CanvasPoint::new(55, 55))),
         HostAction::TrackOpening
     );
     runtime.pointer.track_automatic_right().unwrap();
@@ -1196,8 +1196,8 @@ fn animated_startup_and_deferred_show_restore_the_committed_input_with_expose_in
             })
         })
         .unwrap();
-    assert!(runtime.body_hit(Point::new(90, 55)));
-    assert!(!runtime.body_hit(Point::new(30, 55)));
+    assert!(runtime.body_hit(CanvasPoint::new(90, 55)));
+    assert!(!runtime.body_hit(CanvasPoint::new(30, 55)));
     // This seam can enable input before an Expose has repainted the remap.
     // The native experiment must determine the visible pixels in that interval.
     paint_committed_with(&runtime.frames, |_| {

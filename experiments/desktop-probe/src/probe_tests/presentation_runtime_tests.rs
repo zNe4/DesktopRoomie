@@ -1,7 +1,7 @@
 use super::*;
 use crate::body_presentation::{BodyPresentation, FrameKind};
 use crate::control::{Capability, Evidence, MapState, VisibilityEvidence, WmState, Workspace};
-use crate::geometry::{Point, Rect};
+use crate::geometry::{CanvasPoint, Point, Rect};
 use crate::presentation::procedural::{Palette, ProceduralProducer};
 use crate::presentation::{
     Action, ActionIntent, Facing, FrameIdentity, FrameProducer, FrameRequest, PreparedFrame,
@@ -286,9 +286,9 @@ fn procedural_upload_map_shape_click_and_expose_share_the_commit() {
     let origin = window.confirmed_origin();
     let overlap = Point::new(65, 65);
     let padding = Point::new(15, 66);
-    assert!(!runtime.body_hit(padding));
-    assert!(runtime.body_hit(Point::new(15, 15)));
-    let hit = runtime.body_hit(overlap);
+    assert!(!runtime.body_hit(CanvasPoint::new(padding.x, padding.y)));
+    assert!(runtime.body_hit(CanvasPoint::new(15, 15)));
+    let hit = runtime.body_hit(CanvasPoint::new(overlap.x, overlap.y));
     let root = Point::new(origin.x + overlap.x, origin.y + overlap.y);
     assert_eq!(
         runtime
@@ -570,7 +570,7 @@ fn redispatched_and_unsettled_frames_cannot_upload_paint_or_reopen_input() {
     runtime.body = BodyAvailability::Ready;
     runtime.input_fence.enabled_after = Some(SHAPE_SEQUENCE);
     reject(&mut runtime, &mut procedural, initial, "Stale");
-    assert!(runtime.body_hit(Point::new(65, 65)));
+    assert!(runtime.body_hit(CanvasPoint::new(65, 65)));
     paint_committed_with(&runtime.frames, |size| {
         assert_eq!(size, (160, 160));
         Ok(())
@@ -640,7 +640,7 @@ fn redispatched_and_unsettled_frames_cannot_upload_paint_or_reopen_input() {
         .is_err());
     assert!(paint_committed_with(&runtime.frames, |_| panic!("invalidated Expose")).is_err());
     assert!(runtime.input_fence.blocked);
-    assert!(!runtime.body_hit(Point::new(65, 65)));
+    assert!(!runtime.body_hit(CanvasPoint::new(65, 65)));
 }
 
 #[test]
@@ -786,7 +786,7 @@ fn unmap_at_the_batch_boundary_cancels_movement_and_rearms_only_after_restore() 
     let bounds = placement(&window).bounds;
     let origin = window.confirmed_origin();
     let point = Point::new(180, 180);
-    let hit = runtime.body_hit(Point::new(80, 80));
+    let hit = runtime.body_hit(CanvasPoint::new(80, 80));
     assert_eq!(
         runtime
             .interaction
@@ -867,7 +867,7 @@ fn unmap_at_the_batch_boundary_cancels_movement_and_rearms_only_after_restore() 
         )
         .unwrap();
     assert!(!runtime.pointer.is_grabbed());
-    assert!(!runtime.body_hit(Point::new(80, 80)));
+    assert!(!runtime.body_hit(CanvasPoint::new(80, 80)));
     assert_eq!(
         runtime.frames.require_committed().unwrap().identity,
         initial

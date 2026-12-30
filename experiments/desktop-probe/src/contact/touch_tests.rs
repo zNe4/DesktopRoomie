@@ -1,7 +1,7 @@
 //! Her answer to a hand, frame by frame. Synthetic hands and clocks only.
 use super::*;
 use crate::attention::*;
-use crate::geometry::Size;
+use crate::geometry::{Canvas, Size};
 use crate::touch::*;
 use std::f64::consts::{FRAC_1_SQRT_2, TAU};
 

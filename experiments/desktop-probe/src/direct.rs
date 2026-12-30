@@ -2173,7 +2173,7 @@ mod tests {
                 assert_eq!(runtime.input_fence.enabled_after, Some(10));
                 assert!(runtime.frame_eligible(&window, false));
                 assert_eq!(runtime.body_region().unwrap().spans().is_empty(), index > 0);
-                assert!(!runtime.body_hit(point));
+                assert!(!runtime.body_hit(crate::geometry::CanvasPoint::new(point.x, point.y)));
                 assert!(matches!(
                     runtime.interaction.state(),
                     InteractionState::RightPressed { .. }
@@ -2280,8 +2280,8 @@ mod tests {
                 12
             ));
             assert!(runtime.initial_body_hit(&pressed, 11));
-            assert!(!runtime.body_hit(point));
-            let on_release = runtime.body_hit(point);
+            assert!(!runtime.body_hit(crate::geometry::CanvasPoint::new(point.x, point.y)));
+            let on_release = runtime.body_hit(crate::geometry::CanvasPoint::new(point.x, point.y));
             let origin = window.confirmed_origin();
             let bounds = crate::geometry::ValidOriginBounds::new(-32768, 32767, -32768, 32767);
             assert_eq!(
