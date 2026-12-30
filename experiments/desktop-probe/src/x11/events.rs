@@ -3,6 +3,7 @@ use std::time::Instant;
 
 use x11rb::connection::Connection;
 
+use crate::diagnostics::Fault;
 use crate::HostError;
 
 #[repr(C)]
@@ -70,13 +71,17 @@ pub(crate) fn wait_x11_with_input(
     ];
     let result = unsafe { poll(descriptors.as_mut_ptr(), descriptors.len(), timeout_ms) };
     let pfd = &descriptors[0];
+    // A display that is lost while she waits has the class of one lost in a call.
     if result < 0 {
         let error = std::io::Error::last_os_error();
         if error.kind() != std::io::ErrorKind::Interrupted {
-            return Err(error.into());
+            return Err(Fault::X11Io.attach(error));
         }
-    } else if pfd.revents & (0x0008 | 0x0010 | 0x0020) != 0 {
-        return Err(format!("X11 socket unavailable (poll revents=0x{:x})", pfd.revents).into());
+    } else if pfd.revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
+        return Err(Fault::X11Io.attach(format!(
+            "X11 socket unavailable (poll revents=0x{:x})",
+            pfd.revents
+        )));
     }
     Ok(())
 }
@@ -174,4 +179,32 @@ where
         }
     }
     Ok(batch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+    use x11rb::rust_connection::{DefaultStream, RustConnection};
+
+    #[test]
+    fn a_display_lost_while_waiting_has_the_class_of_one_lost_in_a_call() {
+        let (client, peer) = UnixStream::pair().unwrap();
+        let (client, _) = DefaultStream::from_unix_stream(client).unwrap();
+        let setup = x11rb::protocol::xproto::Setup {
+            resource_id_mask: 0x1f_ffff,
+            ..Default::default()
+        };
+        let conn = RustConnection::for_connected_stream(client, setup).unwrap();
+        wait_x11(&conn, Some(Instant::now())).unwrap();
+        drop(peer);
+        // With and without a deadline, and beside another input.
+        for (deadline, input) in [(Some(Instant::now()), None), (None, None), (None, Some(0))] {
+            let error = wait_x11_with_input(&conn, deadline, input).unwrap_err();
+            assert_eq!(Fault::of(&*error), Fault::X11Io);
+            assert!(error.to_string().starts_with("X11 socket unavailable"));
+        }
+        let error = conn.poll_for_event().unwrap_err();
+        assert_eq!(Fault::of(&error), Fault::X11Io);
+    }
 }
