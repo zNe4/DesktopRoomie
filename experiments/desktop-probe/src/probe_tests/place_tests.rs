@@ -518,3 +518,112 @@ fn the_routine_walks_by_her_committed_size() {
         assert!((150..=200).contains(&furthest), "{began}: {furthest}");
     }
 }
+
+/// Every source file under `dir` without its tests, as path and text.
+fn sources(dir: &str) -> Vec<(String, String)> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let (mut found, mut dirs) = (Vec::new(), vec![root.join(dir)]);
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.strip_prefix(&root).unwrap().to_str().unwrap();
+            if path.is_dir() {
+                if name != "probe_tests" {
+                    dirs.push(path);
+                }
+            } else if name.ends_with(".rs") && !name.ends_with("tests.rs") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                let tests = text.find("#[cfg(test)]\nmod tests {");
+                let code = &text[..tests.unwrap_or(text.len())];
+                found.push((name.to_owned(), code.to_owned()));
+            }
+        }
+    }
+    found.sort();
+    assert!(found.len() > 5);
+    found
+}
+
+/// Whether the code, without its comments, uses this whole word.
+fn names(code: &str, word: &str) -> bool {
+    code.lines()
+        .map(|line| line.split("//").next().unwrap())
+        .flat_map(|line| line.split(|c: char| !c.is_alphanumeric() && c != '_'))
+        .any(|found| found == word)
+}
+
+/// Her place and the desktop know no window system and no character. The window
+/// knows nothing of her place.
+#[test]
+fn her_place_and_the_window_do_not_know_each_other() {
+    for own in [include_str!("../world.rs"), include_str!("../desktop.rs")] {
+        for other in [
+            "x11",
+            "x11rb",
+            "direct",
+            "ManagedProbeWindow",
+            "ProbeRuntime",
+        ] {
+            assert!(!names(own, other), "{other}");
+        }
+    }
+    for (file, code) in sources("x11") {
+        assert!(!names(&code, "World") && !names(&code, "world"), "{file}");
+    }
+}
+
+/// Who reads where the window was sent or seen. A rule of movement or admission
+/// belongs to [`ProbeRuntime::position`] and never in this list.
+#[test]
+fn only_the_transport_input_attention_logs_saving_and_proofs_read_the_window() {
+    const READERS: [(&str, &str); 18] = [
+        // The window itself, and what is passed on between it and her.
+        ("lib.rs", "flush_move_with"),
+        ("lib.rs", "placement_with"),
+        ("lib.rs", "enable"),
+        ("runtime_movement.rs", "observed"),
+        ("runtime_movement.rs", "debug_check_follower"),
+        // The hand is on the window.
+        ("runtime_input.rs", "body_press_with"),
+        ("runtime_input.rs", "service_pending_pet"),
+        // She looks from where she is seen.
+        ("runtime_presentation.rs", "service_admitted_direct_turn"),
+        // Logs.
+        ("runtime_flight.rs", "end_flight"),
+        ("runtime_movement.rs", "check_confirmation_timeout_with"),
+        // Saving, and the proofs that the window is where it was sent.
+        ("lib.rs", "snapshot_position"),
+        ("lib.rs", "restore_visibility_input_with"),
+        ("lib.rs", "observation_target"),
+        ("held.rs", "owns"),
+        ("held.rs", "return_ready"),
+        ("runtime_movement.rs", "finish_drag_placement"),
+        ("runtime_movement.rs", "refresh_ordinary_layout"),
+        // The owner loop: a log, the trace of a carry, and the drag release.
+        ("lib.rs", "run_probe"),
+    ];
+    let mut found = std::collections::BTreeSet::new();
+    for (file, code) in sources("") {
+        if file.starts_with("x11/") {
+            continue;
+        }
+        let mut function = "";
+        for line in code.lines() {
+            if let Some((_, rest)) = line.split_once("fn ") {
+                let end = rest.find(|c: char| !c.is_alphanumeric() && c != '_');
+                function = &rest[..end.unwrap_or(rest.len())];
+            }
+            let reads = [".confirmed_origin", ".requested_origin"];
+            if reads.iter().any(|read| line.contains(read)) {
+                found.insert((file.clone(), function.to_owned()));
+            }
+            // One query of the window also tells where she is.
+            if line.contains("query_actual_root_geometry") {
+                let here = (file.as_str(), function);
+                assert_eq!(here, ("runtime_movement.rs", "look_at_window"));
+            }
+        }
+    }
+    let expected = READERS.map(|(file, function)| (file.to_owned(), function.to_owned()));
+    assert_eq!(found, expected.into());
+}
