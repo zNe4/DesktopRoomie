@@ -47,6 +47,34 @@ pub(super) enum Seek {
     Nothing,
 }
 
+/// The movement in progress in window points: its start and its furthest point.
+/// It belongs to the slow rule while that runs, else to the fast one, and never
+/// decides anything about a stroke. It has no `Debug`, so nothing can print it.
+type Leg = Option<[Point; 2]>;
+
+/// The hand went further to `window`.
+fn further(leg: Option<&mut Leg>, window: Point) {
+    if let Some(Some([_, furthest])) = leg {
+        *furthest = window;
+    }
+}
+
+/// It turned at the furthest point and is at `window` now.
+fn turned(leg: Option<&mut Leg>, window: Point) {
+    if let Some(Some([start, furthest])) = leg {
+        (*start, *furthest) = (*furthest, window);
+    }
+}
+
+/// The middle of the movement that just ended, the place of a stroke. If only
+/// one end is known, because the slow rule began anew or the hand came back
+/// from outside, it is the middle of the way since.
+fn middle([start, furthest]: [Point; 2], window: Point) -> Point {
+    let end = if start == furthest { window } else { furthest };
+    let half = |a: i32, b: i32| (i64::from(a) + i64::from(b)).div_euclid(2) as i32;
+    Point::new(half(start.x, end.x), half(start.y, end.y))
+}
+
 /// Slow strokes: each nearly straight back and about as long as the last.
 struct SlowEpisode {
     from: Point,
@@ -87,6 +115,8 @@ impl SlowEpisode {
         deadband: f64,
         leg: f64,
         resume: bool,
+        window: Point,
+        mut path: Option<&mut Leg>,
     ) -> Slow {
         let since = |then| elapsed(time, then).unwrap_or(u32::MAX);
         let far = |from, to| {
@@ -104,14 +134,16 @@ impl SlowEpisode {
             // A first stroke may begin anywhere, so it counts from its far end.
             if far(self.from, root) > far(self.from, self.peak) {
                 self.peak = root;
+                further(path.as_deref_mut(), window);
             }
-            for start in [self.from, self.peak] {
+            for (start, turn) in [(self.from, false), (self.peak, true)] {
                 let (dx, dy) = offset(start, root);
                 let length = dx.hypot(dy);
                 if length >= leg {
                     self.direction = Some((dx / length, dy / length));
                     (self.from, self.started) = (start, time);
                     (self.peak, self.peaked) = (root, time);
+                    (if turn { turned } else { further })(path, window);
                     break;
                 }
             }
@@ -121,6 +153,7 @@ impl SlowEpisode {
         let (length, along) = (dx.hypot(dy), ux * dx + uy * dy);
         if along > 0.0 {
             (self.peak, self.peaked) = (root, time);
+            further(path, window);
             // Turn to turn: the way back is not part of the stroke.
             if since(self.started) > SLOW_LEG_MS {
                 return Slow::Broken;
@@ -148,6 +181,7 @@ impl SlowEpisode {
             if self.turns >= if resume { 1 } else { 2 } {
                 return Slow::Done;
             }
+            turned(path, window);
         }
         Slow::Going
     }
@@ -172,7 +206,15 @@ impl Episode {
         }
     }
 
-    fn advance(&mut self, root: Point, deadband: f64, leg: f64) -> bool {
+    /// `path` is given only while the slow rule does not run.
+    fn advance(
+        &mut self,
+        root: Point,
+        deadband: f64,
+        leg: f64,
+        window: Point,
+        path: Option<&mut Leg>,
+    ) -> bool {
         let (dx, dy) = offset(self.reference, root);
         if dx.hypot(dy) < deadband {
             return false;
@@ -184,16 +226,21 @@ impl Episode {
             if length >= leg {
                 self.direction = Some((dx / length, dy / length));
                 self.peak = root;
+                further(path, window);
             }
             return false;
         };
         let projection = unit_x * dx + unit_y * dy;
         if projection > 0.0 {
             self.peak = root;
+            further(path, window);
         } else if length >= leg && projection <= -0.5 * length {
             self.reversals += 1;
             self.direction = Some((dx / length, dy / length));
             self.peak = root;
+            if self.reversals < 2 {
+                turned(path, window);
+            }
         }
         self.reversals >= 2
     }
@@ -216,6 +263,7 @@ pub(super) struct PetStroke {
     edge: f64,
     episode: Option<Episode>,
     slow: Option<SlowEpisode>,
+    leg: Leg,
     observed: Option<Point>,
     last_motion: Option<Sample>,
     last_event: Option<u32>,
@@ -232,6 +280,7 @@ impl PetStroke {
             edge: f64::from(edge),
             episode: None,
             slow: None,
+            leg: None,
             observed: None,
             last_motion: None,
             last_event: None,
@@ -245,6 +294,7 @@ impl PetStroke {
     pub(super) fn reset(&mut self) {
         self.episode = None;
         self.slow = None;
+        self.leg = None;
         self.seen = None;
         self.observed = None;
         self.last_motion = None;
@@ -268,6 +318,7 @@ impl PetStroke {
     pub(super) fn leave(&mut self, time: u32) {
         if self.ordered(time) {
             self.outside = true;
+            self.leg = None;
         }
     }
 
@@ -281,6 +332,7 @@ impl PetStroke {
         {
             self.episode = None;
             self.slow = None;
+            self.leg = None;
             self.recognized = None;
         }
     }
@@ -294,9 +346,32 @@ impl PetStroke {
         }
     }
 
+    /// `window` is the same place in her window, given only if a rule depends on
+    /// where she is stroked. Then a stroke comes with the middle of its last
+    /// whole movement, and nothing of the way is kept.
+    #[allow(clippy::too_many_arguments)] // One event, with its clocks and what it may do.
     pub(super) fn motion(
         &mut self,
         root: Point,
+        window: Option<Point>,
+        time: u32,
+        now: Instant,
+        pet_terminal: Option<Instant>,
+        seek: Seek,
+    ) -> Option<(Stroke, Option<Point>)> {
+        let stroke = self.follow(root, window, time, now, pet_terminal, seek);
+        // Without a movement in progress there is nothing to remember of it.
+        let leg = match stroke {
+            None if self.episode.is_some() || self.slow.is_some() => return None,
+            _ => self.leg.take(),
+        };
+        stroke.map(|stroke| (stroke, leg.zip(window).map(|(leg, at)| middle(leg, at))))
+    }
+
+    fn follow(
+        &mut self,
+        root: Point,
+        window: Option<Point>,
         time: u32,
         now: Instant,
         pet_terminal: Option<Instant>,
@@ -327,7 +402,9 @@ impl PetStroke {
         }
         let Seek::Start { slow } = seek else {
             self.episode = None;
-            return self.slow(sample, seek == Seek::Resume, true);
+            // Coming back is not a new choice, so its place does not matter.
+            self.leg = None;
+            return self.slow(sample, None, seek == Seek::Resume, true);
         };
         if pet_terminal.is_some_and(|at| now < at + PET_COOLDOWN)
             || self
@@ -345,28 +422,46 @@ impl PetStroke {
         {
             self.episode = None;
         }
+        let begins = self.episode.is_none();
         let episode = self.episode.get_or_insert_with(|| Episode::new(sample));
         let (deadband, leg) = (dead_zone(self.edge), shortest_stroke(self.edge));
-        if episode.advance(root, deadband, leg) {
+        // The slow rule may begin or stop between two events, with her posture.
+        let own = self.slow.is_none();
+        if self.leg.is_none() || begins && own {
+            self.leg = window.map(|at| [at; 2]);
+        }
+        let at = window.unwrap_or(root);
+        if episode.advance(root, deadband, leg, at, own.then_some(&mut self.leg)) {
             self.episode = None;
             self.slow = None;
             self.recognized = Some(Stroke::Fast);
             return self.recognized;
         }
-        self.slow(sample, slow, false)
+        self.slow(sample, window, slow, false)
     }
 
-    fn slow(&mut self, sample: Sample, seeks: bool, resume: bool) -> Option<Stroke> {
+    fn slow(
+        &mut self,
+        sample: Sample,
+        window: Option<Point>,
+        seeks: bool,
+        resume: bool,
+    ) -> Option<Stroke> {
         if !seeks {
             self.slow = None;
             return None;
         }
         let (deadband, leg) = (dead_zone(self.edge), shortest_stroke(self.edge));
+        if self.slow.is_none() {
+            self.leg = window.map(|at| [at; 2]);
+        }
         let episode = self.slow.get_or_insert_with(|| SlowEpisode::new(sample));
-        match episode.advance(sample, deadband, leg, resume) {
+        let at = window.unwrap_or(sample.root);
+        match episode.advance(sample, deadband, leg, resume, at, Some(&mut self.leg)) {
             Slow::Going => None,
             Slow::Broken => {
                 self.slow = Some(SlowEpisode::new(sample));
+                self.leg = window.map(|at| [at; 2]);
                 None
             }
             Slow::Done => {
@@ -398,6 +493,13 @@ impl PetStroke {
             || self.observed.is_some()
             || self.episode.is_some()
             || self.slow.is_some()
+            || self.leg.is_some()
+    }
+
+    /// How many window points it holds.
+    #[cfg(test)]
+    pub(super) fn points(&self) -> usize {
+        self.leg.map_or(0, |leg| leg.len())
     }
 
     pub(super) fn fresh_root(&self) -> Option<Point> {
@@ -430,7 +532,14 @@ mod tests {
             .enumerate()
             .filter(|(n, p)| {
                 stroke
-                    .motion(**p, start.wrapping_add(*n as u32 * 20), now, None, FAST)
+                    .motion(
+                        **p,
+                        None,
+                        start.wrapping_add(*n as u32 * 20),
+                        now,
+                        None,
+                        FAST,
+                    )
                     .is_some()
             })
             .count()
@@ -473,6 +582,7 @@ mod tests {
                         stroke
                             .motion(
                                 Point::new(n, if diagonal { n / 2 } else { 0 }),
+                                None,
                                 time,
                                 now,
                                 None,
@@ -499,26 +609,30 @@ mod tests {
             stroke.leave(130);
             stroke.enter(p(38), enter);
             if stale {
-                assert!(!stroke.motion(p(0), 180, now, None, FAST).is_some());
+                assert!(!stroke.motion(p(0), None, 180, now, None, FAST).is_some());
             }
-            assert!(!stroke.motion(p(0), enter + 20, now, None, FAST).is_some());
+            assert!(!stroke
+                .motion(p(0), None, enter + 20, now, None, FAST)
+                .is_some());
             assert_eq!(
-                stroke.motion(p(40), enter + 40, now, None, FAST).is_some(),
+                stroke
+                    .motion(p(40), None, enter + 40, now, None, FAST)
+                    .is_some(),
                 expected
             );
         }
         let mut stroke = PetStroke::new(380);
         for (x, time) in [(0, 10), (40, 40), (0, 500), (40, 1000)] {
-            assert!(!stroke.motion(p(x), time, now, None, FAST).is_some());
+            assert!(!stroke.motion(p(x), None, time, now, None, FAST).is_some());
         }
         let mut stroke = PetStroke::new(380);
-        assert!(!stroke.motion(p(0), 5, now, None, FAST).is_some());
-        assert!(!stroke.motion(p(40), 205, now, None, FAST).is_some());
+        assert!(!stroke.motion(p(0), None, 5, now, None, FAST).is_some());
+        assert!(!stroke.motion(p(40), None, 205, now, None, FAST).is_some());
         for t in (405..=1605).step_by(200) {
-            assert!(!stroke.motion(p(40), t, now, None, FAST).is_some());
+            assert!(!stroke.motion(p(40), None, t, now, None, FAST).is_some());
         }
-        assert!(!stroke.motion(p(0), 1700, now, None, FAST).is_some());
-        assert!(!stroke.motion(p(40), 1800, now, None, FAST).is_some());
+        assert!(!stroke.motion(p(0), None, 1700, now, None, FAST).is_some());
+        assert!(!stroke.motion(p(40), None, 1800, now, None, FAST).is_some());
     }
 
     #[test]
@@ -541,11 +655,11 @@ mod tests {
             stroke.leave(last.wrapping_add(150));
             stroke.enter(p(40), last.wrapping_add(200));
             assert!(!stroke
-                .motion(p(0), last.wrapping_add(250 + extra), now, None, FAST)
+                .motion(p(0), None, last.wrapping_add(250 + extra), now, None, FAST)
                 .is_some());
             assert_eq!(
                 stroke
-                    .motion(p(40), last.wrapping_add(270 + extra), now, None, FAST)
+                    .motion(p(40), None, last.wrapping_add(270 + extra), now, None, FAST)
                     .is_some(),
                 extra == 0
             );
@@ -574,6 +688,7 @@ mod tests {
             assert!(!stroke
                 .motion(
                     p,
+                    None,
                     700 + n as u32 * 20,
                     now + REJECT_COOLDOWN,
                     Some(now),
@@ -582,5 +697,205 @@ mod tests {
                 .is_some());
         }
         assert_eq!(samples(&mut stroke, &points, 800, now + PET_COOLDOWN), 1);
+    }
+
+    /// Moves `s` through `path` at 125 Hz, in points on the desktop and in her
+    /// window, until a stroke is recognized: at which event, which, and where.
+    fn follow(
+        s: &mut PetStroke,
+        path: impl Fn(u32) -> (Point, Point),
+        events: u32,
+        seek: impl Fn(u32) -> Seek,
+        now: Instant,
+    ) -> Option<(u32, Stroke, Point)> {
+        for k in 0..events {
+            let ((root, window), at) = (path(k), now + Duration::from_millis(8 * u64::from(k)));
+            let found = s.motion(root, Some(window), 8 * k, at, None, seek(k));
+            // One pair while a movement is in progress, and nothing otherwise.
+            let going = s.episode.is_some() || s.slow.is_some();
+            assert_eq!(s.points(), if going { 2 } else { 0 }, "event {k}");
+            if let Some((stroke, place)) = found {
+                assert!(!going);
+                return Some((k, stroke, place.expect("a place")));
+            }
+        }
+        None
+    }
+
+    const SLOW: Seek = Seek::Start { slow: true };
+
+    #[test]
+    fn a_stroke_comes_with_the_exact_middle_of_its_last_whole_movement() {
+        let now = Instant::now();
+        // The last whole movement goes from 41 to 0. The window is elsewhere.
+        for (shift, middle) in [
+            ((0, 0), (20, 0)),
+            ((-31, -3), (-11, -3)),
+            ((7, -9), (27, -9)),
+            // As far as a coordinate goes.
+            ((i32::MAX - 41, 0), (i32::MAX - 21, 0)),
+        ] {
+            let mut s = PetStroke::new(380);
+            for (k, x) in [0, 41, 0, 41].into_iter().enumerate() {
+                let window = Point::new(x + shift.0, shift.1);
+                let (root, time) = (Point::new(x, 0), 20 * k as u32);
+                let found = s.motion(root, Some(window), time, now, None, FAST);
+                let place = Point::new(middle.0, middle.1);
+                assert_eq!(found, (k == 3).then_some((Stroke::Fast, Some(place))));
+            }
+        }
+        // Only a rule by place makes it remember any of this.
+        let mut s = PetStroke::new(380);
+        for (k, x) in [0, 41, 0, 41].into_iter().enumerate() {
+            let found = s.motion(Point::new(x, 0), None, 20 * k as u32, now, None, SLOW);
+            assert_eq!(found, (k == 3).then_some((Stroke::Fast, None)));
+            assert_eq!(s.points(), 0);
+        }
+    }
+
+    #[test]
+    fn a_moving_window_changes_the_place_and_never_the_stroke() {
+        let now = Instant::now();
+        let turn = std::f64::consts::TAU;
+        for seek in [FAST, SLOW] {
+            // The hand rests while she passes under it.
+            let rest = |k: u32| (Point::new(300, 200), Point::new(300 - k as i32, 200));
+            assert_eq!(
+                follow(&mut PetStroke::new(380), rest, 600, |_| seek, now),
+                None
+            );
+            // It strokes a part of her that goes with the window.
+            for speed in [0.0, 60.0, -60.0] {
+                let path = |k: u32| {
+                    let t = f64::from(k) * 0.008;
+                    let x = (120.0 + 30.0 * (t / 0.5 * turn).sin()).round() as i32;
+                    let origin = (speed * t).round() as i32;
+                    (Point::new(x + origin, 90), Point::new(x, 90))
+                };
+                let (_, _, place) =
+                    follow(&mut PetStroke::new(380), path, 400, |_| seek, now).unwrap();
+                assert!((place.x - 120).abs() <= 3 && place.y == 90, "{speed}");
+            }
+        }
+    }
+
+    #[test]
+    fn round_fast_strokes_have_a_place_while_the_slow_rule_runs() {
+        let now = Instant::now();
+        let (mut fast, mut anew) = (0, 0);
+        // Ovals from flat to round, both ways around, from every side.
+        for (seconds, high) in [(0.4, 0.2), (0.5, 0.5), (0.6, 0.8), (0.7, 1.0), (0.9, 1.0)] {
+            for around in [1.0, -1.0] {
+                for start in 0..12 {
+                    let path = |k: u32| {
+                        let turn = f64::from(k) * 0.008 / seconds + f64::from(start) / 12.0;
+                        let a = around * turn * std::f64::consts::TAU;
+                        let x = (200.0 + 34.0 * a.cos()).round() as i32;
+                        let y = (100.0 + 34.0 * high * a.sin()).round() as i32;
+                        (Point::new(x + 500, y + 300), Point::new(x, y))
+                    };
+                    let mut s = PetStroke::new(380);
+                    // Step by step, to see the slow rule begin anew.
+                    for k in 0..400 {
+                        let before = s.leg;
+                        let ((root, window), at) =
+                            (path(k), now + Duration::from_millis(8 * u64::from(k)));
+                        let found = s.motion(root, Some(window), 8 * k, at, None, SLOW);
+                        let single = |leg: Leg| leg.is_some_and(|[a, b]| a == b);
+                        anew += u32::from(k > 0 && !single(before) && single(s.leg));
+                        if let Some((stroke, place)) = found {
+                            fast += u32::from(stroke == Stroke::Fast);
+                            // Always inside the oval, never at a place not stroked.
+                            let (dx, dy) = offset(Point::new(200, 100), place.unwrap());
+                            assert!((dx / 35.0).hypot(dy / (34.0 * high + 1.0)) <= 1.0);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(fast >= 40 && anew >= 20, "{fast} fast, {anew} begun anew");
+    }
+
+    #[test]
+    fn the_slow_rule_may_begin_or_stop_in_the_middle_of_a_stroke() {
+        let now = Instant::now();
+        let path = |k: u32| {
+            let a = f64::from(k) * 0.008 / 0.5 * std::f64::consts::TAU;
+            let x = (120.0 + 30.0 * a.sin()).round() as i32;
+            (Point::new(x + 40, 90), Point::new(x, 90))
+        };
+        for at in 0..130 {
+            for first in [true, false] {
+                let seek = |k| Seek::Start {
+                    slow: (k < at) == first,
+                };
+                let mut s = PetStroke::new(380);
+                let (_, stroke, place) = follow(&mut s, path, 200, seek, now).unwrap();
+                assert_eq!(stroke, Stroke::Fast);
+                assert!((place.x - 120).abs() <= 30, "{at} {first}: {}", place.x);
+            }
+            // And with every event.
+            let seek = |k: u32| Seek::Start {
+                slow: k.is_multiple_of(at + 1),
+            };
+            follow(&mut PetStroke::new(380), path, 200, seek, now).unwrap();
+        }
+    }
+
+    #[test]
+    fn every_end_of_a_movement_erases_its_points() {
+        type End = fn(&mut PetStroke, Instant);
+        fn on(s: &mut PetStroke, x: i32, time: u32, now: Instant, seek: Seek) {
+            let at = Point::new(x, 50);
+            let found = s.motion(at, Some(at), time, now, Some(now), seek);
+            assert_eq!(found, None);
+        }
+        let later = |ms| Duration::from_millis(ms);
+        let ends: [(&str, End); 9] = [
+            ("reset", |s, _| s.reset()),
+            ("refused", |s, now| s.rejected(now)),
+            ("left her", |s, _| s.leave(1050)),
+            ("time ran backwards", |s, _| s.leave(900)),
+            ("rested too long", |s, now| {
+                s.expire(now + Duration::from_millis(801))
+            }),
+            ("she is petted", |s, now| {
+                on(s, 80, 1050, now, Seek::Nothing)
+            }),
+            ("she leaves a Pet", |s, now| {
+                on(s, 80, 1050, now, Seek::Resume)
+            }),
+            ("a Pet just ended", |s, now| on(s, 80, 1050, now, SLOW)),
+            ("recognized", |s, now| {
+                let p = |x| Point::new(x, 50);
+                assert_eq!(s.motion(p(50), Some(p(50)), 1050, now, None, SLOW), None);
+                let found = s.motion(p(90), Some(p(90)), 1100, now, None, SLOW);
+                assert_eq!(found, Some((Stroke::Fast, Some(p(70)))));
+            }),
+        ];
+        for (name, end) in ends {
+            let (mut s, now) = (PetStroke::new(380), Instant::now());
+            for (k, x) in [50, 90].into_iter().enumerate() {
+                let at = Point::new(x, 50);
+                s.motion(at, Some(at), 1000 + 20 * k as u32, now, None, SLOW);
+            }
+            s.expire(now + later(800));
+            assert_eq!(s.points(), 2, "{name}");
+            end(&mut s, now);
+            assert_eq!(s.points(), 0, "{name}");
+        }
+        // Outside her for a moment, the stroke goes on. Its place is the middle
+        // of the way since she was entered again, so always on her.
+        let (mut s, now) = (PetStroke::new(380), Instant::now());
+        let p = |x| Point::new(x, 50);
+        let go = |s: &mut PetStroke, x, t| s.motion(p(x), Some(p(x)), t, now, None, SLOW);
+        assert_eq!((go(&mut s, 60, 0), go(&mut s, 100, 40)), (None, None));
+        assert_eq!(go(&mut s, 60, 80), None);
+        s.leave(100);
+        assert_eq!(s.points(), 0);
+        s.enter(p(56), 180);
+        assert_eq!((s.points(), go(&mut s, 58, 200)), (0, None));
+        assert_eq!(go(&mut s, 98, 240), Some((Stroke::Fast, Some(p(78)))));
     }
 }

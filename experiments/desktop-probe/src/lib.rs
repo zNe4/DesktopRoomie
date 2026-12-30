@@ -1176,7 +1176,9 @@ struct ProbeRuntime {
     pet_stroke: Option<pet_gesture::PetStroke>,
     /// The hand on her during a sustained Pet, until it is over.
     contact: Option<contact::Contact>,
-    pending_pet: Option<(u64, u64)>, // Active routine Walk ID and its outstanding step number.
+    /// A stroke that waits: active routine Walk ID, its outstanding step number,
+    /// and where she was stroked.
+    pending_pet: Option<((u64, u64), direct::TouchRegion)>,
     left_click: Option<runtime_input::LeftClick>,
     /// What she chooses. Only its routine is optional.
     brain: brain::Brain,
@@ -7632,10 +7634,9 @@ fn run_probe(
                     )? {
                         ConfigureReconciliation::UnexpectedSizeChange { expected, actual } => {
                             runtime.invalidate_frame_and_fence(conn, window);
-                            return Err(format!(
+                            return Err(Fault::BodyResized.attach(format!(
                                 "WM altered body dimensions: expected {expected}, actual {actual}"
-                            )
-                            .into());
+                            )));
                         }
                         reconciliation => {
                             if let Some(reason) = runtime.settle_ordinary_notification(

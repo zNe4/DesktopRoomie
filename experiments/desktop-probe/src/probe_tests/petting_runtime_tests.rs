@@ -8,9 +8,15 @@ fn ms(v: u64) -> Duration {
     Duration::from_millis(v)
 }
 
+#[path = "region_pet_tests.rs"]
+mod region_pet_tests;
+
 struct Petted {
     table: ReactionTable,
     slow: RefCell<Vec<bool>>,
+    /// The regions, from left to right: where each one ends.
+    ends: Vec<i32>,
+    asked: RefCell<Vec<[i32; 2]>>,
 }
 impl direct::Presenter for Petted {
     fn prepare(&mut self, _: direct::NativeTarget<'_>, _: Capture) -> Result<(), HostError> {
@@ -35,6 +41,13 @@ impl direct::Presenter for Petted {
         self.slow.borrow_mut().push(ctx.slow_stroke);
         Ok(self.table.resolve(trigger, ctx, seed, active))
     }
+    fn region_at(&self, at: [i32; 2]) -> direct::TouchRegion {
+        self.asked.borrow_mut().push(at);
+        let index = self.ends.iter().position(|&end| at[0] < end);
+        index.map_or(direct::TouchRegion::Elsewhere, |index| {
+            direct::TouchRegion::Region(direct::RegionHandle(index as u8))
+        })
+    }
 }
 
 struct Scene {
@@ -47,13 +60,19 @@ struct Scene {
 }
 impl Scene {
     fn new(sustain: Option<Sustain>) -> Self {
+        Self::with(table(sustain), Vec::new())
+    }
+    fn with(table: ReactionTable, ends: Vec<i32>) -> Self {
         let epoch = Instant::now();
         let (mut r, w) = semantic(epoch);
-        let table = table(sustain);
         let mut caps = direct::Capabilities {
             walk_edges_per_second: Some(0.5),
             transitions: true,
             held: crate::held::one([[60, 50], [99, 50]]),
+            posture: Some(direct::PostureDurations {
+                sit_down: None,
+                stand_up: None,
+            }),
             ..direct::Capabilities::IDLE
         };
         table.declare(&mut caps);
@@ -67,6 +86,8 @@ impl Scene {
             p: Petted {
                 table,
                 slow: RefCell::default(),
+                ends,
+                asked: RefCell::default(),
             },
             epoch,
             t: 0,
@@ -183,10 +204,13 @@ impl Scene {
     }
     /// The hand goes back and forth from x 35 to 78.
     fn rub(&mut self, period: f64, time: u64) {
+        self.rub_at(56.5, 21.5, period, time);
+    }
+    fn rub_at(&mut self, middle: f64, reach: f64, period: f64, time: u64) {
         let (end, start) = (self.t + time, self.t);
         while self.t < end {
             let phase = (self.t - start) as f64 / 1000.0 / period * std::f64::consts::TAU;
-            self.motion((56.5 - 21.5 * phase.cos()).round() as i32, 0);
+            self.motion((middle - reach * phase.cos()).round() as i32, 0);
             self.turn();
         }
     }

@@ -16,7 +16,7 @@ use desktop_probe::{
         PerformanceTransitions, Pose, Present, Presenter, ReactionContext, ReactionEffect,
         ReactionHandle, ReactionOrigin, ReactionPerformance, ReactionResolution, ReactionRule,
         ReactionRuleId, ReactionTable, ReactionTrigger, RegionHandle, RegionSet, RenderStep,
-        Submission, TouchRegion, View,
+        Submission, Sustain, TouchRegion, View,
     },
     kept,
     presentation::{ClientExtent, Size},
@@ -51,11 +51,11 @@ struct Boxes {
 }
 
 fn rules() -> Result<ReactionTable, Error> {
-    let rule = |region: u8, milliseconds| ReactionRule {
-        trigger: ReactionTrigger::Poke,
+    let rule = |trigger, origin, region: u8, milliseconds, sustain| ReactionRule {
+        trigger,
         posture: None,
         ground: None,
-        origin: Some(ReactionOrigin::Click),
+        origin: Some(origin),
         region: Some(RegionSet {
             named: 1 << region,
             elsewhere: false,
@@ -67,10 +67,30 @@ fn rules() -> Result<ReactionTable, Error> {
             duration: Duration::from_millis(milliseconds),
             channels: ChannelMask::NONE,
             transitions: PerformanceTransitions::default(),
-            sustain: None,
+            sustain,
         }),
     };
-    let rules = vec![rule(0, 4_000), rule(1, 300)];
+    let by = Duration::from_millis;
+    // Strokes on the left keep it going, and on the right play once.
+    let sustain = Some(Sustain {
+        loop_start: by(500),
+        loop_end: by(2_500),
+        exit: None,
+        blend_ms: None,
+        slow_strokes: true,
+        away: by(700),
+        still: by(1_500),
+        max: None,
+        response: None,
+    });
+    let (poke, click) = (ReactionTrigger::Poke, ReactionOrigin::Click);
+    let (pet, stroke) = (ReactionTrigger::Pet, ReactionOrigin::Stroke);
+    let rules = vec![
+        rule(poke, click, 0, 4_000, None),
+        rule(poke, click, 1, 300, None),
+        rule(pet, stroke, 0, 2_500, sustain),
+        rule(pet, stroke, 1, 600, None),
+    ];
     ReactionTable::new(rules, None, false, 2)
 }
 

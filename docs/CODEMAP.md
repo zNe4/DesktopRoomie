@@ -17,7 +17,8 @@ How she [answers that hand](../experiments/desktop-probe/src/touch.rs), where a 
 [conformance tests](../experiments/desktop-probe/src/probe_tests/conformance_tests.rs).
 A Poke can depend on [where she is clicked](../experiments/desktop-probe/src/region.rs). The presenter answers one question about
 one point, and the [press tests](../experiments/desktop-probe/src/probe_tests/region_runtime_tests.rs) follow that answer until it is
-discarded. Such a character runs quietly: every line goes through [one sink](../experiments/desktop-probe/src/diagnostics.rs), whose
+discarded. Petting can depend on it too: the stroke detector keeps the last whole movement, and the
+[tests of petting by place](../experiments/desktop-probe/src/probe_tests/region_pet_tests.rs) follow one choice for each petting. Such a character runs quietly: every line goes through [one sink](../experiments/desktop-probe/src/diagnostics.rs), whose
 [closed list](../experiments/desktop-probe/src/probe_tests/diagnostics_tests.rs) is checked against the source, and
 [runs that differ only in the place](../experiments/desktop-probe/src/probe_tests/quiet_run_tests.rs) must write the same bytes.
 The [boneless example](../experiments/desktop-probe/examples/boxes_by_place.rs) runs the same as a program of its own.

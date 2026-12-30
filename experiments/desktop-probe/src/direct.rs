@@ -120,7 +120,12 @@ pub(crate) fn ask_region(
     pixel: [i32; 2],
     regions: u8,
 ) -> Result<TouchRegion, HostError> {
-    match call("region", || Ok(presenter.region_at(pixel)))? {
+    declared_region(call("region", || Ok(presenter.region_at(pixel)))?, regions)
+}
+
+/// An answer about a place, if it is one that was declared.
+pub(crate) fn declared_region(region: TouchRegion, regions: u8) -> Result<TouchRegion, HostError> {
+    match region {
         TouchRegion::Region(RegionHandle(index)) if index >= regions => {
             Err(Fault::PresenterRegionContract.attach("Presenter answered an undeclared region"))
         }
@@ -132,7 +137,7 @@ pub use crate::attention::{
     AttentionCapabilities, AttentionChannel, AttentionChannelConfig, AttentionFatigue,
     AttentionPoses, AttentionSample, PoseAttention, ATTENTION_UNIT,
 };
-pub use crate::contact::PettingReplay;
+pub use crate::contact::{PettingReplay, ReplayHand};
 pub use crate::held::{HeldHandle, HeldPerformance, HeldPin};
 use crate::intentional::Telling;
 pub use crate::intentional::{

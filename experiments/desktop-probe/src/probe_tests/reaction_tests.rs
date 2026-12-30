@@ -453,12 +453,13 @@ fn impossible_places_are_refused_and_the_flags_name_what_can_answer() {
     // Her menu has no place, so such a rule offers no Pet there.
     assert!(caps.stroke_pet && caps.pet_regions && !caps.poke_regions);
     assert!(!caps.standing_pet && !caps.seated_pet);
-    // Strokes have no place yet: refused, not silently without an answer.
-    assert!(caps
-        .validate()
-        .unwrap_err()
-        .to_string()
-        .contains("not supported yet"));
+    assert!(caps.validate().is_ok());
+    // Petting by place without a stroke that could have one.
+    let caps = Capabilities {
+        stroke_pet: false,
+        ..caps
+    };
+    assert!(caps.validate().is_err());
 
     let caps = |regions, poke_regions, reactions| Capabilities {
         regions,

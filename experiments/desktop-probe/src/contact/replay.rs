@@ -3,12 +3,21 @@ use std::time::{Duration, Instant};
 
 use super::Contact;
 use crate::attention::{CursorSample, Gate, ReplayResolver, Scene};
+use crate::direct::TouchRegion;
 use crate::geometry::{Point, Size, ValidOriginBounds};
 use crate::intentional::{
     ActionOrigin, Admission, AdmitOutcome, Capabilities, Command, Hold, Intentional, Selection,
 };
 use crate::pet_gesture::{PetStroke, Seek, Stroke};
 use crate::HostError;
+
+/// Where a hand is, on the desktop and in her window. While the window moves,
+/// the two move differently.
+#[derive(Clone, Copy)]
+pub struct ReplayHand {
+    pub desktop: [i32; 2],
+    pub window: [i32; 2],
+}
 
 /// The runtime's own strokes, contact and sustained Pet on a synthetic clock and
 /// hand. It opens no display. Every position given to it counts as on her body.
@@ -20,6 +29,7 @@ pub struct PettingReplay {
     contact: Option<Contact>,
     at: Option<Point>,
     size: Size,
+    regions: u8,
     epoch: Instant,
     last: Duration,
 }
@@ -33,8 +43,8 @@ impl PettingReplay {
         transition: Duration,
     ) -> Result<Self, HostError> {
         caps.validate()?;
-        if !caps.sustained_pet {
-            return Err("No stroke can keep this character going".into());
+        if !caps.sustained_pet && !caps.pet_regions {
+            return Err("No stroke can keep this character going or depends on its place".into());
         }
         if transition > crate::transition::MAX_TRANSITION_DURATION {
             return Err("Transition is too long".into());
@@ -44,6 +54,7 @@ impl PettingReplay {
             crate::presentation::ClientExtent::new(size).map_err(|_| "invalid extent")?,
         )?;
         let period = Duration::from_millis(10);
+        let regions = caps.regions;
         let mut intent = Intentional::new(None, period, caps, 0).with_transitions(transition);
         intent.replay_source(source)?;
         Ok(Self {
@@ -52,22 +63,41 @@ impl PettingReplay {
             contact: None,
             at: None,
             size,
+            regions,
             epoch: Instant::now(),
             last: Duration::ZERO,
         })
     }
 
     /// The hand moved to a point on her, or with `None` left her. Whether that
-    /// started a Pet.
+    /// started a Pet. Where she is stroked cannot be told.
     pub fn hand(
         &mut self,
         at: Option<[i32; 2]>,
         time: Duration,
         resolve: &ReplayResolver<'_>,
     ) -> Result<bool, HostError> {
+        let hand = at.map(|at| ReplayHand {
+            desktop: at,
+            window: at,
+        });
+        self.hand_by_place(hand, time, resolve, &|_| TouchRegion::Unavailable)
+    }
+
+    /// As [`PettingReplay::hand`], with `region_at` in the place of
+    /// [`crate::direct::Presenter::region_at`]. It is asked as the runtime asks
+    /// it: once for each recognized stroke, if a rule for petting depends on
+    /// the place, and never for a hand that brings her back.
+    pub fn hand_by_place(
+        &mut self,
+        at: Option<ReplayHand>,
+        time: Duration,
+        resolve: &ReplayResolver<'_>,
+        region_at: &dyn Fn([i32; 2]) -> TouchRegion,
+    ) -> Result<bool, HostError> {
         let now = self.epoch + time;
         let event = u32::try_from(time.as_millis()).map_err(|_| "Replay is too long")?;
-        let root = at.map(|[x, y]| Point::new(x, y));
+        let root = at.map(|at| Point::new(at.desktop[0], at.desktop[1]));
         self.at = root;
         let (intent, stroke) = (&mut self.intent, &mut self.stroke);
         if super::has_hand(&self.contact, intent) {
@@ -78,17 +108,22 @@ impl PettingReplay {
             stroke.reset();
             return Ok(false);
         }
-        let Some(root) = root else {
+        let Some((root, [x, y])) = root.zip(at.map(|at| at.window)) else {
             stroke.leave(event);
             return Ok(false);
         };
+        let window = intent.pets_by_place().then_some(Point::new(x, y));
         let seek = Seek::Start {
             slow: intent.seeks_slow(),
         };
-        let Some(kind) = stroke.motion(root, event, now, intent.pet_terminal(), seek) else {
+        let terminal = intent.pet_terminal();
+        let Some((kind, middle)) = stroke.motion(root, window, event, now, terminal, seek) else {
             return Ok(false);
         };
-        let accepted = self.pet(ActionOrigin::Stroke, kind == Stroke::Slow, now, resolve)?;
+        let region = middle.map_or(TouchRegion::Unavailable, |at| region_at([at.x, at.y]));
+        let region = crate::direct::declared_region(region, self.regions)?;
+        let stroke = Some((kind == Stroke::Slow, region));
+        let accepted = self.pet(stroke, now, resolve)?;
         if accepted {
             self.contact = super::begin(&self.intent, &mut self.stroke, now);
         } else {
@@ -103,13 +138,13 @@ impl PettingReplay {
         time: Duration,
         resolve: &ReplayResolver<'_>,
     ) -> Result<bool, HostError> {
-        self.pet(ActionOrigin::Popup, false, self.epoch + time, resolve)
+        self.pet(None, self.epoch + time, resolve)
     }
 
+    /// By a stroke, slow or not and its place, or from her menu.
     fn pet(
         &mut self,
-        origin: ActionOrigin,
-        slow: bool,
+        stroke: Option<(bool, TouchRegion)>,
         now: Instant,
         resolve: &ReplayResolver<'_>,
     ) -> Result<bool, HostError> {
@@ -122,10 +157,10 @@ impl PettingReplay {
         };
         let mut resolve =
             |trigger, ctx, seed, cooling: &dyn Fn(_) -> bool| resolve(trigger, ctx, seed, cooling);
-        let outcome = if slow {
-            self.intent.admit_slow_stroke(host, &mut resolve, now)?
-        } else {
-            (self.intent).admit_at(Command::Pet, origin, host, &mut resolve, now)?
+        let intent = &mut self.intent;
+        let outcome = match stroke {
+            Some((slow, region)) => intent.admit_stroke(slow, region, host, &mut resolve, now)?,
+            None => intent.admit_at(Command::Pet, ActionOrigin::Popup, host, &mut resolve, now)?,
         };
         Ok(!matches!(outcome, AdmitOutcome::Rejected(_)))
     }

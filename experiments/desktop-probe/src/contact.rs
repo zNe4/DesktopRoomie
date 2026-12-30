@@ -8,7 +8,7 @@ use crate::touch::Hand;
 use crate::HostError;
 
 mod replay;
-pub use replay::PettingReplay;
+pub use replay::{PettingReplay, ReplayHand};
 
 /// It has no `Debug`, so nothing can print where the hand is.
 pub(crate) struct Contact {
@@ -108,7 +108,7 @@ pub(crate) fn event(
     };
     if !moved {
         stroke.enter(root, time);
-    } else if stroke.motion(root, time, now, None, seek).is_some() {
+    } else if (stroke.motion(root, None, time, now, None, seek)).is_some() {
         stroke.reset();
         *contact = (intent.resume()?).map(|s| Contact::new(s, stroke.edge(), root, now));
     }
@@ -116,14 +116,19 @@ pub(crate) fn event(
 }
 
 /// With every waiting event handled: is the hand still there? Nothing about a
-/// hand outlasts its use, even if no event ever comes again.
+/// hand outlasts its use, even if no event ever comes again. For petting by
+/// place that does not last there is only an unfinished stroke to forget, and
+/// without either of them nothing to do.
 pub(crate) fn serve(
     contact: &mut Option<Contact>,
     stroke: &mut PetStroke,
     intent: &mut Intentional,
     now: Instant,
 ) -> Result<(), HostError> {
-    if contact.as_ref().is_none_or(|hand| hand.over(now)) {
+    if !intent.sustains() && !intent.pets_by_place() {
+        return Ok(());
+    }
+    if intent.sustains() && contact.as_ref().is_none_or(|hand| hand.over(now)) {
         // She never goes on by herself, however the hand was lost.
         intent.leave(false)?;
         if contact.take().is_some() {

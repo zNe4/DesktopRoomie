@@ -284,16 +284,15 @@ impl ProbeRuntime {
     }
 
     /// Whether the owner loop has a hand to look after. Never for a character
-    /// that no hand can keep going, whose strokes work as they always did.
+    /// that no hand can keep going and that does not answer by place, whose
+    /// strokes work as they always did.
     pub(super) fn follows_hand(&self) -> bool {
-        (self.intent.as_ref()).is_some_and(intentional::Intentional::sustains)
+        (self.intent.as_ref()).is_some_and(|i| i.sustains() || i.pets_by_place())
     }
 
     pub(super) fn service_contact(&mut self, now: Instant) -> Result<(), HostError> {
-        if self.follows_hand() {
-            if let (Some(intent), Some(stroke)) = (&mut self.intent, &mut self.pet_stroke) {
-                contact::serve(&mut self.contact, stroke, intent, now)?;
-            }
+        if let (Some(intent), Some(stroke)) = (&mut self.intent, &mut self.pet_stroke) {
+            contact::serve(&mut self.contact, stroke, intent, now)?;
         }
         Ok(())
     }
@@ -401,27 +400,31 @@ impl ProbeRuntime {
             self.reset_pet_stroke();
             return Ok(());
         }
-        let inside = self.body_hit(Point::new(event.event_x.into(), event.event_y.into()));
+        let pixel = Point::new(event.event_x.into(), event.event_y.into());
+        let inside = self.body_hit(pixel);
         let intent = self.intent.as_ref().expect("stroke input ready");
         let stroke = self.pet_stroke.as_mut().expect("stroke enabled");
         if !inside {
             stroke.leave(event.time);
             return Ok(());
         }
-        if stroke
-            .motion(
-                Point::new(event.root_x.into(), event.root_y.into()),
-                event.time,
-                now,
-                intent.pet_terminal(),
-                Seek::Start {
-                    slow: intent.seeks_slow(),
-                },
-            )
-            .is_none()
-        {
+        let Some((_, middle)) = stroke.motion(
+            Point::new(event.root_x.into(), event.root_y.into()),
+            intent.pets_by_place().then_some(pixel),
+            event.time,
+            now,
+            intent.pet_terminal(),
+            Seek::Start {
+                slow: intent.seeks_slow(),
+            },
+        ) else {
             return Ok(());
-        }
+        };
+        // The one question about this stroke, whatever becomes of it.
+        let region = match (presenter, middle) {
+            (Some(presenter), Some(at)) => intent.region_of_stroke(presenter, [at.x, at.y])?,
+            _ => direct::TouchRegion::Unavailable,
+        };
         let directed_pending = self.movement_owner == runtime_movement::MovementOwner::Directed;
         let host = self.semantic_admission(window, bounds, owner_busy);
         if directed_pending {
@@ -431,11 +434,11 @@ impl ProbeRuntime {
                         .validate(Command::Pet, ActionOrigin::Stroke, host)
                         .is_ok()
             }) {
-                self.pending_pet = Some(step);
+                self.pending_pet = Some((step, region));
                 return Ok(());
             }
         }
-        self.admit_stroke(window, bounds, owner_busy, now, presenter)?;
+        self.admit_stroke(window, bounds, owner_busy, now, presenter, region)?;
         Ok(())
     }
 
@@ -446,21 +449,17 @@ impl ProbeRuntime {
         owner_busy: bool,
         now: Instant,
         presenter: Option<&dyn direct::Presenter>,
+        region: direct::TouchRegion,
     ) -> Result<bool, HostError> {
+        self.pending_pet = None;
         let host = self.settled_semantic_admission(window, bounds, owner_busy);
         let mut resolve = direct::reaction_resolver(presenter);
         let stroke = self.pet_stroke.as_mut().expect("stroke enabled");
         let slow = stroke.recognized() == Some(Stroke::Slow);
         let intent = self.intent.as_mut().expect("stroke enabled");
-        let outcome = if slow {
-            intent.admit_slow_stroke(host, &mut resolve, crate::clock::now())?
-        } else {
-            intent.admit(Command::Pet, ActionOrigin::Stroke, host, &mut resolve)?
-        };
-        match outcome {
+        match intent.admit_stroke(slow, region, host, &mut resolve, crate::clock::now())? {
             AdmitOutcome::Accepted(_) => {
                 self.contact = contact::begin(intent, stroke, now);
-                self.pending_pet = None;
                 self.invalidate_routine();
                 Ok(true)
             }
@@ -487,7 +486,7 @@ impl ProbeRuntime {
         now: Instant,
         presenter: Option<&dyn direct::Presenter>,
     ) -> Result<bool, HostError> {
-        let Some(step) = self.pending_pet else {
+        let Some((step, region)) = self.pending_pet else {
             return Ok(false);
         };
         let same_walk = self
@@ -514,7 +513,7 @@ impl ProbeRuntime {
                 ))
             });
         if same_walk && inside && self.stroke_input_ready() {
-            self.admit_stroke(window, bounds, owner_busy, now, presenter)
+            self.admit_stroke(window, bounds, owner_busy, now, presenter, region)
         } else {
             self.pet_stroke
                 .as_mut()

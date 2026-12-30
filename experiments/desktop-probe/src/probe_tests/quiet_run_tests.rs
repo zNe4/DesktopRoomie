@@ -37,11 +37,11 @@ fn rules() -> ReactionTable {
         });
         ReactionEffect::Overlays(overlays)
     };
-    let rule = |region: u8, cooldown, effect| ReactionRule {
-        trigger: ReactionTrigger::Poke,
+    let by = |trigger, origin, region: u8, cooldown, effect| ReactionRule {
+        trigger,
         posture: None,
         ground: None,
-        origin: Some(ReactionOrigin::Click),
+        origin: Some(origin),
         region: Some(RegionSet {
             named: 1 << region,
             elsewhere: false,
@@ -49,6 +49,23 @@ fn rules() -> ReactionTable {
         weight: 1,
         cooldown: ms(cooldown),
         effect,
+    };
+    let rule = |region, cooldown, effect| {
+        let (trigger, origin) = (ReactionTrigger::Poke, ReactionOrigin::Click);
+        by(trigger, origin, region, cooldown, effect)
+    };
+    let pet = |region, cooldown, effect| {
+        let (trigger, origin) = (ReactionTrigger::Pet, ReactionOrigin::Stroke);
+        by(trigger, origin, region, cooldown, effect)
+    };
+    let lasting = |handle| {
+        ReactionEffect::Performance(ReactionPerformance {
+            handle: ReactionHandle(handle),
+            duration: ms(11_500),
+            channels: ChannelMask::NONE,
+            transitions: PerformanceTransitions::default(),
+            sustain: Some(crate::contact::tests::CROWN),
+        })
     };
     let rules = vec![
         rule(0, 0, play(1, 30_000)),
@@ -58,6 +75,13 @@ fn rules() -> ReactionTable {
         rule(3, 60_000, play(3, 400)),
         // Needs a channel that she never has free.
         rule(4, 0, overlay(1)),
+        // The same five for strokes: petting that lasts, one that does not, an
+        // overlay, one that cools down, and one that is always busy.
+        pet(0, 0, lasting(4)),
+        pet(1, 0, play(5, 150)),
+        pet(2, 0, overlay(0)),
+        pet(3, 60_000, lasting(6)),
+        pet(4, 0, overlay(1)),
     ];
     ReactionTable::new(rules, None, false, REGIONS).unwrap()
 }
@@ -124,6 +148,10 @@ struct Run {
     rig: Rig,
     place: Place,
     walked: u32,
+    /// A stroke waited for a step of hers.
+    waited: bool,
+    /// Her steps are confirmed one turn later.
+    late: bool,
     /// She was not where the others are.
     apart: bool,
 }
@@ -146,6 +174,7 @@ impl Run {
         rig.r.intent = Some(
             intentional::Intentional::new(Some(60.0), PERIOD, caps, 0).with_transitions(ms(250)),
         );
+        rig.r.pet_stroke = Some(pet_gesture::PetStroke::new(380));
         Self {
             rig,
             place: Place {
@@ -156,6 +185,8 @@ impl Run {
                 pixel: Cell::default(),
             },
             walked: 0,
+            waited: false,
+            late: false,
             apart: false,
         }
     }
@@ -167,6 +198,9 @@ impl Run {
         let now = rig.now();
         crate::clock::set(Some(now));
         rig.r.expire_click();
+        if self.late && !rig.w.in_flight_moves.is_empty() {
+            rig.confirm(rig.time);
+        }
         rig.r.carry.reopen = false;
         if std::mem::take(&mut rig.r.carry.repair) {
             let size = rig.r.committed_size().unwrap();
@@ -177,6 +211,10 @@ impl Run {
                 .unwrap();
         }
         let presenter = &self.place as &dyn direct::Presenter;
+        rig.r.service_contact(now).unwrap();
+        (rig.r)
+            .service_pending_pet(&rig.w, BOUNDS, false, now, Some(presenter))
+            .unwrap();
         let (accepted, _) = (rig.r)
             .routine_turn(&rig.w, BOUNDS, 0, false, now, Some(presenter))
             .unwrap();
@@ -189,8 +227,9 @@ impl Run {
             rig.r
                 .service_directed_step_with(&mut rig.w, || now, send)
                 .unwrap();
+            rig.r.intent.as_mut().unwrap().settle_arrival().unwrap();
         }
-        if !rig.w.in_flight_moves.is_empty() {
+        if !self.late && !rig.w.in_flight_moves.is_empty() {
             rig.confirm(rig.time);
         }
         self.frame(now);
@@ -306,6 +345,52 @@ impl Run {
         (rig.r)
             .release_click(&rig.w, BOUNDS, false, event.time, Some(&self.place))
             .unwrap()
+    }
+
+    /// The hand strokes her for `time` ms, `period` seconds back and forth, in
+    /// points on her, with a turn of the owner loop every 32 ms.
+    fn stroke(&mut self, period: f64, time: u64) {
+        let start = self.rig.time;
+        self.late = true;
+        while self.rig.time < start + time {
+            for k in 0..4 {
+                let rig = &mut self.rig;
+                let at = (rig.time - start + 8 * k) as f64 / 1000.0;
+                let x = 80.0 - 18.0 * (at / period * std::f64::consts::TAU).cos();
+                rig.pointer = rig.w.confirmed_origin() + (x.round() as i32, 80);
+                let mut event = rig.motion_event();
+                event.time += 8 * k as u32;
+                let now = rig.now() + ms(8 * k);
+                crate::clock::set(Some(now));
+                rig.r.offer_event(&Event::MotionNotify(event), 1);
+                (rig.r)
+                    .stroke_motion(&rig.w, BOUNDS, false, &event, 1, now, Some(&self.place))
+                    .unwrap();
+                self.waited |= rig.r.pending_pet.is_some();
+            }
+            self.turn();
+        }
+        self.late = false;
+        self.turn();
+    }
+
+    /// The hand leaves her.
+    fn away(&mut self) {
+        let rig = &mut self.rig;
+        let e = rig.motion_event();
+        let event = x11rb::protocol::xproto::LeaveNotifyEvent {
+            response_type: 8,
+            root: 1,
+            event: e.event,
+            time: e.time,
+            same_screen_focus: 2,
+            ..Default::default()
+        };
+        (rig.r).stroke_crossing(&event, 1, false, rig.now());
+    }
+
+    fn hold(&self) -> Option<intentional::Hold> {
+        self.rig.intent().sustained().map(|(_, hold)| hold)
     }
 
     /// Drag her by `steps` and let go. The hand moves `step` every 2 ms.
@@ -468,9 +553,93 @@ fn run(index: usize) -> (u32, bool) {
     (walked, flew)
 }
 
+/// The same for a hand that strokes her. What it starts lasts, ends by itself,
+/// is an overlay, is refused or is nothing.
+fn petted(index: usize) -> (u32, bool) {
+    use intentional::Hold::{Leaving, Looping};
+    let mut s = Run::new(ANSWERS[index]);
+    s.turns(3);
+    loud!(Out, "[DIRECT] Startup Ready published");
+    diagnostics::ready();
+    // Two of the answers start a petting that lasts.
+    let lasting = index == 0 || index == 3;
+    let lasts = |s: &Run, hold| assert_eq!(s.hold(), lasting.then_some(hold));
+
+    // One stroke is recognized. The hand goes on, rests, leaves and is back
+    // during the exit, where there is one.
+    s.stroke(0.6, 1500);
+    lasts(&s, Looping);
+    let asked = s.place.asked.get();
+    assert!(asked >= 1);
+    s.stroke(1.5, 3000);
+    s.away();
+    s.turns(40);
+    lasts(&s, Leaving);
+    s.stroke(0.6, 800);
+    lasts(&s, Looping);
+    assert!(!lasting || s.place.asked.get() == asked);
+    // A click on it, a menu, and strokes that are only slow.
+    s.tap(100);
+    s.turns(300);
+    s.menu(MenuOutcome::Dismiss);
+    s.turns(100);
+    s.stroke(2.4, 6000);
+    s.away();
+    s.turns(400);
+    // An unfinished one, given up by a press.
+    s.stroke(0.6, 200);
+    s.press(1);
+    s.rig.cancel();
+    s.turns(20);
+    s.tap(80);
+    // In some runs she walks now, and a stroke waits for her step. After it she
+    // is at another place there.
+    s.turns(400);
+    for k in 0..3 {
+        if (index + k).is_multiple_of(2) {
+            let host = s.rig.r.settled_semantic_admission(&s.rig.w, BOUNDS, false);
+            let to = START + (120 - 60 * k as i32, 0);
+            let intent = s.rig.r.intent.as_mut().unwrap();
+            let walk = intentional::Command::Walk(to);
+            let origin = intentional::ActionOrigin::Routine;
+            let mut none = crate::intentional::no_reactions;
+            if let Ok(intentional::AdmitOutcome::Accepted(id)) =
+                intent.admit(walk, origin, host, &mut none)
+            {
+                (s.rig.r.brain.routine.as_mut().unwrap()).accepted(id, walk);
+                s.walked += 1;
+            }
+        }
+        s.turns(3);
+        s.stroke(0.6, 1500);
+        s.away();
+        s.turns(500);
+    }
+    let walked = s.walked;
+    s.apart = s.rig.w.confirmed_origin() != START;
+    // Picked up out of a petting.
+    s.stroke(0.6, 1500);
+    s.drag((3, 0), 20);
+    assert_eq!(s.hold(), None);
+    let stroke = s.rig.r.pet_stroke.as_ref().unwrap();
+    assert!(stroke.points() == 0 && s.rig.r.pending_pet.is_none());
+    s.turns(400);
+    s.stroke(0.6, 1500);
+    s.display();
+    assert!(s.rig.r.contact.is_none() && s.rig.r.pending_pet.is_none());
+    s.turns(60);
+    s.stroke(0.6, 1500);
+    let broken = direct::call("reaction", || {
+        Err::<(), _>(format!("stroke {index} after {}", s.waited).into())
+    });
+    crate::finish_probe_with(broken, || Ok(())).unwrap_err();
+    crate::clock::set(None);
+    (walked, s.waited)
+}
+
 /// What each run wrote after Ready, and what it would write with each line in
 /// which `leak` occurs put back.
-fn compared(runs: &[Vec<(String, Option<String>)>], leak: Option<&str>) -> Vec<String> {
+fn compared(runs: &[Lines], leak: Option<&str>) -> Vec<String> {
     runs.iter()
         .map(|lines| {
             let ready = |(full, _): &(String, _)| full.ends_with("Startup Ready published");
@@ -488,35 +657,11 @@ fn compared(runs: &[Vec<(String, Option<String>)>], leak: Option<&str>) -> Vec<S
 
 #[test]
 fn runs_that_differ_only_in_the_place_write_the_same_bytes() {
-    std::env::set_var("DESKTOPROOMIE_HELD_TRACE", "1");
-    let mut facts = Vec::new();
-    // Each on its own thread, with its own clock and lines.
-    let runs: Vec<_> = std::thread::scope(|scope| {
-        let runs: Vec<_> = (0..ANSWERS.len())
-            .map(|index| {
-                scope.spawn(move || {
-                    let mut facts = None;
-                    let lines = diagnostics::both(|| facts = Some(run(index)));
-                    (facts.unwrap(), lines)
-                })
-            })
-            .collect();
-        (runs.into_iter())
-            .map(|run| {
-                let (fact, lines) = run.join().unwrap();
-                facts.push(fact);
-                lines
-            })
-            .collect()
-    });
+    let (facts, runs) = every_answer(run);
     // The runs really were different.
     let flew = |wanted| facts.iter().any(|&(_, flew)| flew == wanted);
     assert!(flew(true) && flew(false));
-    let logs = compared(&runs, None);
-    println!("{}", logs[0]);
-    for (index, log) in logs.iter().enumerate() {
-        assert_eq!(log, &logs[0], "answer {index}: {:?}", facts[index]);
-    }
+    let logs = equal(&runs, &facts);
     for word in [
         "[INPUT] Left gesture captured",
         "[Held] generation=2 held=",
@@ -531,22 +676,90 @@ fn runs_that_differ_only_in_the_place_write_the_same_bytes() {
     }
 
     // Each line that the closed list leaves out or shortens, put back once.
-    for leak in [
-        "[INTENT] id=",
-        "[INTENT] source=click",
-        "[INTENT] coverage",
-        "[INTENT] source=routine",
-        "[Flight]",
-        "[Held] ",
-        "[DIRECT] active_elapsed",
-        "[WARN] WM adjusted",
-        "[PLACEMENT] Changed bounds",
-        "rejected: body placement is not ready",
-        "[ERROR] Direct presenter present",
-        "[ERROR] Direct presenter reaction panicked",
-        "[ERROR] loose",
+    noticed(
+        &runs,
+        &[
+            "[INTENT] id=",
+            "[INTENT] source=click",
+            "[INTENT] coverage",
+            "[INTENT] source=routine",
+            "[Flight]",
+            "[Held] ",
+            "[DIRECT] active_elapsed",
+            "[WARN] WM adjusted",
+            "[PLACEMENT] Changed bounds",
+            "rejected: body placement is not ready",
+            "[ERROR] Direct presenter present",
+            "[ERROR] Direct presenter reaction panicked",
+            "[ERROR] loose",
+        ],
+    );
+}
+
+#[test]
+fn runs_that_differ_only_in_the_stroked_place_write_the_same_bytes() {
+    let (facts, runs) = every_answer(petted);
+    // She walked in some, and a stroke waited in one run and not in another.
+    let waited = |wanted| facts.iter().any(|&(_, waited)| waited == wanted);
+    assert!(waited(true) && waited(false), "{facts:?}");
+    let logs = equal(&runs, &facts);
+    for word in [
+        "[INPUT] Left gesture captured",
+        "[Held] generation=1 held=",
+        "[MENU] Dismissed",
+        "[DIRECT] Display fenced hidden=",
+        "[ERROR] presenter-reaction-contract",
     ] {
-        let logs = compared(&runs, Some(leak));
+        assert!(logs[0].contains(word), "{word}");
+    }
+    noticed(
+        &runs,
+        &[
+            "[INTENT] source=stroke",
+            "Accepted Pet",
+            "Reaction handle=",
+            "Overlay handle=",
+            "Rejected ",
+            "Cancelled(",
+            "Completed",
+            "[INTENT] coverage",
+            "[INTENT] source=routine",
+            "[ERROR] Direct presenter reaction",
+        ],
+    );
+}
+
+type Lines = Vec<(String, Option<String>)>;
+
+/// A run for each answer, on its own thread with its own clock and lines.
+fn every_answer(run: fn(usize) -> (u32, bool)) -> (Vec<(u32, bool)>, Vec<Lines>) {
+    std::env::set_var("DESKTOPROOMIE_HELD_TRACE", "1");
+    std::thread::scope(|scope| {
+        let runs: Vec<_> = (0..ANSWERS.len())
+            .map(|index| {
+                scope.spawn(move || {
+                    let mut facts = None;
+                    let lines = diagnostics::both(|| facts = Some(run(index)));
+                    (facts.unwrap(), lines)
+                })
+            })
+            .collect();
+        runs.into_iter().map(|run| run.join().unwrap()).unzip()
+    })
+}
+
+fn equal(runs: &[Lines], facts: &[(u32, bool)]) -> Vec<String> {
+    let logs = compared(runs, None);
+    println!("{}", logs[0]);
+    for (index, log) in logs.iter().enumerate() {
+        assert_eq!(log, &logs[0], "answer {index}: {:?}", facts[index]);
+    }
+    logs
+}
+
+fn noticed(runs: &[Lines], leaks: &[&str]) {
+    for leak in leaks {
+        let logs = compared(runs, Some(leak));
         assert!(
             logs.iter().any(|log| log != &logs[0]),
             "{leak} went unnoticed"

@@ -425,7 +425,8 @@ fn pending_pet_services_the_first_confirmed_step_including_arrival() {
             .service_directed_step_with(&mut window, || now + PERIOD, record_request)
             .unwrap());
         stroke(&mut runtime, &window, 100, now + PERIOD);
-        assert_eq!(runtime.pending_pet, Some((id, 1)));
+        let waiting = runtime.pending_pet;
+        assert_eq!(waiting, Some(((id, 1), direct::TouchRegion::Unavailable)));
         assert!(!runtime
             .service_pending_pet(&window, BOUNDS, false, now + PERIOD, None)
             .unwrap());
@@ -524,7 +525,7 @@ fn pending_pet_drops_on_invalidated_provenance_step_failure_or_new_step_identity
                     now + PERIOD * 2,
                 );
             }
-            "wrong-step" => runtime.pending_pet.as_mut().unwrap().1 += 1,
+            "wrong-step" => runtime.pending_pet.as_mut().unwrap().0 .1 += 1,
             "busy" => {}
             _ => unreachable!(),
         }

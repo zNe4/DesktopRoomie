@@ -107,7 +107,8 @@ impl Sim {
         };
         let now = self.epoch + self.t;
         if slow {
-            self.intent.admit_slow_stroke(host, resolve, now)
+            let region = Default::default();
+            (self.intent).admit_stroke(true, region, host, resolve, now)
         } else {
             self.intent
                 .admit_at(Command::Pet, origin, host, resolve, now)
@@ -438,8 +439,9 @@ fn rub(
             100,
         );
         if last.replace(p) != Some(p) {
-            if let Some(kind) = stroke.motion(
+            if let Some((kind, None)) = stroke.motion(
                 p,
+                None,
                 from.wrapping_add(k * 8),
                 epoch + ms(u64::from(k) * 8),
                 None,
@@ -469,6 +471,7 @@ fn the_slow_rule_shares_every_guard_of_the_fast_one() {
     assert!((0..80).all(|k| stroke
         .motion(
             Point::new(110 + 2 * k, 100),
+            None,
             k as u32 * 10,
             Instant::now(),
             None,
@@ -480,11 +483,13 @@ fn the_slow_rule_shares_every_guard_of_the_fast_one() {
     let turn = |s: &mut PetStroke, x: i32, time: u32, terminal| {
         s.motion(
             Point::new(x, 100),
+            None,
             time,
             now + ms(time.into()),
             terminal,
             START,
         )
+        .map(|(stroke, _)| stroke)
     };
     // One turn, then something breaks it, then the second turn.
     for (broken, name) in [
@@ -732,6 +737,84 @@ fn the_replay_runs_the_same_petting_without_a_desktop() {
     assert!(replay.menu(ms(66_100), &resolve).unwrap());
     let (_, seen) = run(&mut replay, 11.0, true);
     assert_eq!(seen, ["none"]);
+}
+
+/// The question goes through the same strokes as at runtime, so a sheet finds
+/// the middle that she would.
+#[test]
+fn the_replay_asks_where_once_for_each_new_interaction() {
+    use crate::direct::{RegionHandle, RegionSet, ReplayHand, TouchRegion};
+    let by = |region: u8, handle, sustain| {
+        let ReactionEffect::Performance(play) = rule(ReactionTrigger::Pet, sustain).effect else {
+            unreachable!()
+        };
+        ReactionRule {
+            region: Some(RegionSet {
+                named: 1 << region,
+                elsewhere: false,
+            }),
+            effect: ReactionEffect::Performance(ReactionPerformance {
+                handle: ReactionHandle(handle),
+                duration: ms(if sustain.is_some() { 11_500 } else { 900 }),
+                ..play
+            }),
+            ..rule(ReactionTrigger::Pet, sustain)
+        }
+    };
+    for sustain in [Some(CROWN), None] {
+        let rules = vec![by(0, 1, sustain), by(1, 2, sustain)];
+        let table = ReactionTable::new(rules, None, false, 2).unwrap();
+        let mut caps = Capabilities {
+            transitions: true,
+            ..Capabilities::IDLE
+        };
+        table.declare(&mut caps);
+        let mut replay = PettingReplay::new(caps, Selection::default(), 380, ms(250)).unwrap();
+        let resolve = |t, c, s, f: &dyn Fn(ReactionRuleId) -> bool| Ok(table.resolve(t, c, s, f));
+        let asked = std::cell::RefCell::new(vec![]);
+        let place = |at: [i32; 2]| {
+            asked.borrow_mut().push(at);
+            TouchRegion::Region(RegionHandle(u8::from(at[0] >= 200)))
+        };
+        let mut time = Duration::ZERO;
+        // The window goes along under the hand, 60 px a second.
+        let mut run = |middle: Option<f64>, milliseconds: u64| {
+            let end = time + ms(milliseconds);
+            let mut seen = vec![];
+            while time < end {
+                time += ms(8);
+                if let Some(middle) = middle {
+                    let turn = time.as_secs_f64() / 0.5 * std::f64::consts::TAU;
+                    let x = (middle + 27.0 * turn.sin()).round() as i32;
+                    let moved = (time.as_millis() * 60 / 1000) as i32;
+                    let hand = ReplayHand {
+                        desktop: [x + moved, 100],
+                        window: [x, 100],
+                    };
+                    (replay.hand_by_place(Some(hand), time, &resolve, &place)).unwrap();
+                }
+                if let Pose::Reaction(handle) = replay.frame(time).unwrap().pose {
+                    if seen.last() != Some(&handle.0) {
+                        seen.push(handle.0);
+                    }
+                }
+            }
+            seen
+        };
+        assert_eq!(run(Some(100.0), 1100), [1]);
+        // Over the other region nothing changes, and nobody asks.
+        assert_eq!(
+            run(Some(300.0), if sustain.is_some() { 4000 } else { 200 }),
+            [1]
+        );
+        assert_eq!(asked.borrow().len(), 1);
+        run(None, 9000);
+        assert_eq!(run(Some(300.0), 1100), [2]);
+        for (at, middle) in asked.borrow().iter().zip([100, 300]) {
+            assert!((at[0] - middle).abs() <= 3 && at[1] == 100, "{at:?}");
+        }
+        assert_eq!(asked.borrow().len(), 2);
+    }
 }
 
 #[path = "touch_tests.rs"]

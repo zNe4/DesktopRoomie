@@ -483,7 +483,9 @@ pub struct Capabilities {
     /// ask [`crate::direct::Presenter::region_at`], and her run is quiet: her
     /// actions are not logged.
     pub poke_regions: bool,
-    /// A `Pet` rule depends on the place of the stroke. Not supported yet.
+    /// A `Pet` rule depends on the place of the stroke, which is the middle of
+    /// its last whole movement. It is asked for once and makes the run quiet,
+    /// as for a `Poke`.
     pub pet_regions: bool,
 }
 
@@ -567,9 +569,8 @@ impl Capabilities {
         if self.by_place() && (self.regions == 0 || !self.reactions) {
             return Err("Reactions by place require regions and reaction resolution".into());
         }
-        // Strokes carry no place yet, so such a rule could never answer.
-        if self.pet_regions {
-            return Err("Petting by place is not supported yet".into());
+        if self.pet_regions && !self.stroke_pet {
+            return Err("Petting by place requires stroke petting".into());
         }
         if self.sustained_pet && !self.stroke_pet {
             return Err("Sustained petting requires stroke petting".into());
@@ -1513,17 +1514,20 @@ impl Intentional {
         self.admit_at(command, origin, host, resolve, crate::clock::now())
     }
 
-    /// A `Pet` by a stroke that only the slow rule recognized. If it is refused,
-    /// the log says nothing, because that would show a hand moving over her.
-    pub(crate) fn admit_slow_stroke(
+    /// A `Pet` by a stroke on `region`. Nothing holds the region afterwards.
+    /// If only the slow rule recognized it and it is refused, the log says
+    /// nothing, because that would show a hand moving over her.
+    pub(crate) fn admit_stroke(
         &mut self,
+        slow_stroke: bool,
+        region: TouchRegion,
         host: Admission,
         resolve: &mut ReactionResolver<'_>,
         now: Instant,
     ) -> Result<AdmitOutcome, HostError> {
         let hand = ByHand {
-            slow_stroke: true,
-            ..ByHand::default()
+            slow_stroke,
+            region,
         };
         self.request(Command::Pet, ActionOrigin::Stroke, host, resolve, now, hand)
     }
@@ -1553,6 +1557,23 @@ impl Intentional {
             return Ok(TouchRegion::Unavailable);
         }
         crate::direct::ask_region(presenter, pixel, self.capabilities.regions)
+    }
+
+    /// Whether where she is stroked matters. Only then is any of the way kept.
+    pub(crate) fn pets_by_place(&self) -> bool {
+        self.capabilities.pet_regions
+    }
+
+    /// The one question about a recognized stroke, for such a character.
+    pub(crate) fn region_of_stroke(
+        &self,
+        presenter: &dyn crate::direct::Presenter,
+        middle: [i32; 2],
+    ) -> Result<TouchRegion, HostError> {
+        if !self.pets_by_place() {
+            return Ok(TouchRegion::Unavailable);
+        }
+        crate::direct::ask_region(presenter, middle, self.capabilities.regions)
     }
 
     /// Two-phase admission: admissibility, then at most one resolver call,
