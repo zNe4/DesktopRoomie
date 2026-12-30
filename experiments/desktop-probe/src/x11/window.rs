@@ -377,7 +377,7 @@ impl ManagedProbeWindow {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn correct_position_with<T>(
+    pub(crate) fn correct_position_with<T>(
         &mut self,
         target: Point,
         deadline: std::time::Instant,
@@ -647,7 +647,7 @@ impl ManagedProbeWindow {
     }
 
     /// Evaluates and reconciles a ConfigureNotify event against the committed size.
-    fn reconcile_configure_with<F>(
+    pub(crate) fn reconcile_configure_with<F>(
         &mut self,
         expected: Size,
         ev: &ConfigureNotifyEvent,

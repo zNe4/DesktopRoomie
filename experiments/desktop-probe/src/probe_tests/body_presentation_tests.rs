@@ -20,7 +20,8 @@ const INTENT: ActionIntent = ActionIntent {
 fn split_seam_preserves_clock_order_and_skips_completion_clock_on_preparation_error() {
     let mut presentation = BodyPresentation::new(Synthetic::new(Some(PERIOD))).unwrap();
     let mut runtime =
-        ProbeRuntime::with_presentation(presentation.initial_extent(), presentation.timing());
+        ProbeRuntime::with_presentation(presentation.initial_extent(), presentation.timing())
+            .placed_at(crate::tests::TEST_ORIGIN);
     let trace = RefCell::new(Vec::new());
     let start = Instant::now();
     let mut readings = [start, start + PERIOD].into_iter();
@@ -212,7 +213,8 @@ fn present(
 fn session(period: Option<Duration>, now: Instant) -> (BodyPresentation<Synthetic>, ProbeRuntime) {
     let mut presentation = BodyPresentation::new(Synthetic::new(period)).unwrap();
     let mut runtime =
-        ProbeRuntime::with_presentation(presentation.initial_extent(), presentation.timing());
+        ProbeRuntime::with_presentation(presentation.initial_extent(), presentation.timing())
+            .placed_at(crate::tests::TEST_ORIGIN);
     present(
         &mut presentation,
         &mut runtime,

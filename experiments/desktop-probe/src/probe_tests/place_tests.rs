@@ -1,0 +1,413 @@
+//! Where she is, as the rules see it: the steps they send, what they admit and
+//! what they refuse. The window follows late, elsewhere or not at all.
+use super::*;
+use runtime_movement::MovementOwner;
+
+const HERE: Point = crate::tests::TEST_ORIGIN;
+
+fn at(x: i32, y: i32) -> Point {
+    Point::new(x, y)
+}
+
+/// What a live query of the window records.
+fn seen(runtime: &mut ProbeRuntime, window: &mut ManagedProbeWindow, place: Point) {
+    window.confirmed_origin = place;
+    runtime.observed(window);
+}
+
+fn cancel(runtime: &mut ProbeRuntime, window: &mut ManagedProbeWindow) {
+    runtime.cancel_with(window, |_| Ok(())).unwrap();
+}
+
+/// Where the next action would start, and whether it may.
+fn admission(runtime: &ProbeRuntime, window: &ManagedProbeWindow) -> (Point, bool) {
+    let host = runtime.semantic_admission(window, BOUNDS, false);
+    (host.origin, host.ready)
+}
+
+fn walk_to(runtime: &mut ProbeRuntime, window: &ManagedProbeWindow, target: Point, now: Instant) {
+    let command = Command::Walk(target);
+    admit(runtime, window, command, ActionOrigin::Developer);
+    let pose = return_selection(runtime, Duration::ZERO, now);
+    assert_eq!(pose, direct::Pose::Walk);
+}
+
+/// The next step of a walk, 10 px here.
+fn step(
+    runtime: &mut ProbeRuntime,
+    window: &mut ManagedProbeWindow,
+    now: Instant,
+) -> Option<Point> {
+    let mut sent = None;
+    let request = |w: &mut ManagedProbeWindow, p| {
+        sent = Some(p);
+        record_request(w, p)
+    };
+    runtime
+        .service_directed_step_with(window, || now + PERIOD, request)
+        .unwrap();
+    sent
+}
+
+/// Something else moves the window. A live query may see it first, or its
+/// notification may. Either way she goes on from there.
+#[test]
+fn after_a_move_from_outside_she_goes_on_from_where_the_window_is() {
+    let now = Instant::now();
+    for by_query in [true, false] {
+        let moved = |runtime: &mut ProbeRuntime, window: &mut ManagedProbeWindow, to| {
+            if by_query {
+                seen(runtime, window, to);
+                assert_eq!(admission(runtime, window).0, to);
+            }
+            // Seen before or not, its notification still says it was not us.
+            assert_eq!(
+                notify(runtime, window, to, now),
+                Some("WM movement mismatch")
+            );
+            cancel(runtime, window);
+        };
+        let (mut runtime, mut window) = semantic(now);
+        moved(&mut runtime, &mut window, at(120, 100));
+        assert_eq!(admission(&runtime, &window), (at(120, 100), true));
+        walk_to(&mut runtime, &window, at(60, 100), now);
+        assert_eq!(step(&mut runtime, &mut window, now), Some(at(110, 100)));
+
+        let (mut runtime, mut window) = setup(now);
+        moved(&mut runtime, &mut window, at(100, 150));
+        assert_eq!(
+            begin_step(&mut runtime, &mut window, now),
+            at(100, 156),
+            "by query: {by_query}"
+        );
+        assert_eq!(window.requested_origin(), at(100, 156));
+    }
+    // Between the query and the notification a walk already starts there.
+    let (mut runtime, mut window) = semantic(now);
+    seen(&mut runtime, &mut window, at(120, 100));
+    let host = runtime.settled_semantic_admission(&window, BOUNDS, false);
+    assert!(host.ready && host.origin == at(120, 100));
+    walk_to(&mut runtime, &window, at(60, 100), now);
+    assert_eq!(step(&mut runtime, &mut window, now), Some(at(110, 100)));
+    // And a fall, where the ground was only looked for.
+    let (mut runtime, mut window) = setup(now);
+    runtime.ground_evaluation_needed();
+    seen(&mut runtime, &mut window, at(100, 150));
+    assert!(snapshot(
+        &mut runtime,
+        &mut window,
+        BOUNDS,
+        Some(at(100, 150)),
+        now
+    ));
+    assert!(runtime
+        .service_ground_step_with(&mut window, || now + PERIOD, record_request)
+        .unwrap());
+    assert_eq!(window.requested_origin(), at(100, 156));
+}
+
+/// A step on its way is where she is: the next walk is planned from its end.
+#[test]
+fn a_walk_admitted_during_a_step_starts_at_the_end_of_that_step() {
+    let now = Instant::now();
+    let step_end = at(110, 100);
+    // A walk to where that step ends is a stop. One to where the window still
+    // is, is a way back.
+    for (target, pose) in [(step_end, direct::Pose::Idle), (HERE, direct::Pose::Walk)] {
+        let (mut runtime, mut window) = semantic(now);
+        walk_to(&mut runtime, &window, at(160, 100), now);
+        assert_eq!(step(&mut runtime, &mut window, now), Some(step_end));
+        // A look at the window finds it where it was.
+        seen(&mut runtime, &mut window, HERE);
+        assert_eq!(admission(&runtime, &window), (step_end, true));
+        let settled = runtime.settled_semantic_admission(&window, BOUNDS, false);
+        assert!(!settled.ready);
+        let host = runtime.semantic_admission(&window, BOUNDS, false);
+        let intent = runtime.intent.as_mut().unwrap();
+        let command = Command::Walk(target);
+        let mut none = crate::intentional::no_reactions;
+        let outcome = intent.admit(command, ActionOrigin::Developer, host, &mut none);
+        assert!(matches!(outcome, Ok(AdmitOutcome::Accepted(_))));
+        assert_eq!(intent.planned_pose(), pose, "{target}");
+        // No second request while that one is out.
+        assert_eq!(step(&mut runtime, &mut window, now), None);
+        notify(&mut runtime, &mut window, step_end, now);
+        return_selection(&mut runtime, PERIOD, now);
+        let next = step(&mut runtime, &mut window, now + PERIOD);
+        assert_eq!(next, (target == HERE).then_some(HERE));
+    }
+}
+
+#[test]
+fn nothing_is_admitted_while_any_other_move_is_on_its_way() {
+    let now = Instant::now();
+    use MovementOwner as O;
+    for owner in [O::Drag, O::HeldReturn, O::Gravity, O::Flight, O::None] {
+        let (mut runtime, mut window) = semantic(now);
+        assert!(admission(&runtime, &window).1);
+        runtime
+            .move_window(&mut window, at(120, 100), record_request)
+            .unwrap();
+        runtime.movement_owner = owner;
+        assert!(!admission(&runtime, &window).1, "{owner:?}");
+        let settled = runtime.settled_semantic_admission(&window, BOUNDS, false);
+        assert!(!settled.ready, "{owner:?}");
+    }
+}
+
+/// Each request of the ordinary kinds fails to be sent. She has not moved.
+#[test]
+fn a_request_that_could_not_be_sent_moves_nothing() {
+    type Pair = (ProbeRuntime, ManagedProbeWindow);
+    type Kind<'a> = (&'a str, &'a dyn Fn(&mut Pair) -> Result<(), HostError>);
+    fn refuse(_: &mut ManagedProbeWindow, _: Point) -> Result<(), HostError> {
+        Err("not sent".into())
+    }
+    let now = Instant::now();
+    let drag = |(runtime, window): &mut Pair| {
+        runtime.pending_move = Some(at(150, 120));
+        runtime.flush_move_with(window, refuse)
+    };
+    let fall = |(runtime, window): &mut Pair| {
+        runtime.ground = MovementSettings::new(MovementMode::Ground, None, Some(10))
+            .unwrap()
+            .ground();
+        runtime.ground_evaluation_needed();
+        assert!(snapshot(runtime, window, BOUNDS, Some(HERE), now));
+        let sent = runtime.service_ground_step_with(window, || now + PERIOD, refuse);
+        runtime.ground = None;
+        sent.map(|_| ())
+    };
+    let walk = |(runtime, window): &mut Pair| {
+        walk_to(runtime, window, at(160, 100), now);
+        let sent = runtime.service_directed_step_with(window, || now + PERIOD, refuse);
+        runtime.reset_intent_standing("test").unwrap();
+        sent.map(|_| ())
+    };
+    let layout = |(runtime, window): &mut Pair| {
+        let smaller = ValidOriginBounds::new(150, 200, 0, 200);
+        let actual = Rect::new(HERE.x, HERE.y, 160, 160);
+        let sent = runtime.placement_with(window, actual, &smaller, refuse);
+        assert!(runtime.correction.is_none());
+        runtime.body = BodyAvailability::Ready;
+        sent
+    };
+    let kinds: [Kind; 4] = [
+        ("drag", &drag),
+        ("fall", &fall),
+        ("walk", &walk),
+        ("layout", &layout),
+    ];
+    for (name, send) in kinds {
+        let mut pair = semantic(now);
+        assert!(send(&mut pair).is_err(), "{name}");
+        let (mut runtime, mut window) = pair;
+        assert_eq!(
+            runtime.semantic_admission(&window, BOUNDS, false).origin,
+            HERE,
+            "{name}"
+        );
+        // The next thing she does starts where she stayed.
+        cancel(&mut runtime, &mut window);
+        return_selection(&mut runtime, Duration::ZERO, now);
+        assert_eq!(admission(&runtime, &window), (HERE, true), "{name}");
+        walk_to(&mut runtime, &window, at(60, 100), now);
+        let first = step(&mut runtime, &mut window, now);
+        assert_eq!(first, Some(at(90, 100)), "{name}");
+    }
+}
+
+/// The notifications of a drag, late, twice and out of order.
+#[test]
+fn notifications_of_older_places_do_not_move_her() {
+    let now = Instant::now();
+    let (mut runtime, mut window) = semantic(now);
+    let path = [at(110, 100), at(120, 100), at(130, 100)];
+    for target in path {
+        runtime.pending_move = Some(target);
+        runtime
+            .flush_move_with(&mut window, record_request)
+            .unwrap();
+        assert_eq!(admission(&runtime, &window), (target, false));
+    }
+    // The second is answered first, then the first, the third and that again.
+    for (notified, outstanding) in [(1, 1), (0, 1), (0, 1), (2, 0), (2, 0), (0, 0)] {
+        let reason = notify(&mut runtime, &mut window, path[notified], now);
+        assert_eq!(reason, None, "{notified}");
+        assert_eq!(window.in_flight_moves.len(), outstanding);
+        assert_eq!(admission(&runtime, &window).0, path[2]);
+    }
+    assert!(admission(&runtime, &window).1);
+    walk_to(&mut runtime, &window, at(60, 100), now);
+    assert_eq!(step(&mut runtime, &mut window, now), Some(at(120, 100)));
+
+    // The same answer twice, in the middle: only a window that went back would
+    // say that, so the drag ends there. This is as it was.
+    let (mut runtime, mut window) = semantic(now);
+    for target in path {
+        runtime.pending_move = Some(target);
+        runtime
+            .flush_move_with(&mut window, record_request)
+            .unwrap();
+    }
+    assert_eq!(notify(&mut runtime, &mut window, path[0], now), None);
+    let again = notify(&mut runtime, &mut window, path[0], now);
+    assert_eq!(again, Some("WM movement mismatch"));
+    assert_eq!(admission(&runtime, &window).0, path[2]);
+    cancel(&mut runtime, &mut window);
+    assert_eq!(admission(&runtime, &window).0, path[0]);
+}
+
+/// The window turns up at a place nobody asked for, with several requests out.
+/// The caller cancels, and then nothing is outstanding.
+#[test]
+fn a_mismatch_with_several_requests_out_ends_them_all() {
+    let now = Instant::now();
+    let (mut runtime, mut window) = semantic(now);
+    for target in [at(110, 100), at(120, 100), at(130, 100)] {
+        runtime.pending_move = Some(target);
+        runtime
+            .flush_move_with(&mut window, record_request)
+            .unwrap();
+    }
+    let foreign = at(70, 80);
+    let reason = notify(&mut runtime, &mut window, foreign, now);
+    assert_eq!(reason, Some("WM movement mismatch"));
+    cancel(&mut runtime, &mut window);
+    assert!(window.in_flight_moves.is_empty());
+    assert_eq!(admission(&runtime, &window), (foreign, true));
+    // The rest of their notifications are old.
+    assert_eq!(notify(&mut runtime, &mut window, at(120, 100), now), None);
+    walk_to(&mut runtime, &window, at(70 + 50, 80), now);
+    assert_eq!(step(&mut runtime, &mut window, now), Some(at(80, 80)));
+}
+
+/// No notification at all: the deadline looks at the window.
+#[test]
+fn after_a_timeout_she_is_where_the_window_is() {
+    let now = Instant::now();
+    for live in [at(110, 100), HERE, at(104, 90)] {
+        let (mut runtime, mut window) = semantic(now);
+        walk_to(&mut runtime, &window, at(160, 100), now);
+        step(&mut runtime, &mut window, now).unwrap();
+        let deadline = runtime.confirmation_deadline.unwrap();
+        let size = runtime.committed_size().unwrap();
+        runtime
+            .check_confirmation_timeout_with(
+                &mut window,
+                || deadline,
+                || Ok((live, size)),
+                |_| Ok(()),
+            )
+            .unwrap();
+        assert!(window.in_flight_moves.is_empty());
+        assert_eq!(admission(&runtime, &window), (live, true));
+        runtime.reset_intent_standing("test").unwrap();
+        return_selection(&mut runtime, Duration::ZERO, now);
+        walk_to(&mut runtime, &window, at(live.x + 50, live.y), now);
+        let next = step(&mut runtime, &mut window, now);
+        assert_eq!(next, Some(at(live.x + 10, live.y)));
+    }
+}
+
+/// After a carry past the edge she comes back in steps. Each one starts from
+/// where she is, so a step that is already done is not sent again.
+#[test]
+fn the_return_after_a_carry_starts_each_step_where_she_is() {
+    let now = Instant::now();
+    let (mut runtime, mut window) = setup(now);
+    runtime.ground = None;
+    let (from, to) = (at(-100, 40), at(0, 40));
+    seen(&mut runtime, &mut window, from);
+    window.requested_origin = from;
+    runtime.carry.release_past_the_edge(from, to);
+    runtime.finish_drag_placement(&window, from, now);
+    let mut places = Vec::new();
+    let mut time = now;
+    while let Some(due) = runtime.return_due() {
+        time = due.max(time);
+        let sent = runtime
+            .return_step(&mut window, time, |w, p| {
+                places.push(p);
+                record_request(w, p)
+            })
+            .unwrap();
+        if sent && !window.in_flight_moves.is_empty() {
+            let target = window.requested_origin();
+            assert_eq!(admission(&runtime, &window), (target, false));
+            assert_eq!(notify(&mut runtime, &mut window, target, time), None);
+        }
+        assert!(places.len() < 200);
+    }
+    assert_eq!(places.last(), Some(&to));
+    assert!(places.windows(2).all(|pair| pair[0].x < pair[1].x));
+    assert_eq!(admission(&runtime, &window).0, to);
+
+    // The window is found at the end of the way already: nothing to send.
+    let (mut runtime, mut window) = setup(now);
+    runtime.ground = None;
+    seen(&mut runtime, &mut window, from);
+    window.requested_origin = from;
+    runtime.carry.release_past_the_edge(from, to);
+    runtime.finish_drag_placement(&window, from, now);
+    seen(&mut runtime, &mut window, to);
+    window.requested_origin = to;
+    while let Some(due) = runtime.return_due() {
+        time = due.max(time) + Duration::from_secs(1);
+        runtime
+            .return_step(&mut window, time, |_, p| panic!("sent to {p} again"))
+            .unwrap();
+    }
+    assert_eq!(admission(&runtime, &window).0, to);
+}
+
+/// A stroke waits for the step under it. Then it is petting where she stands,
+/// and the walk goes nowhere else.
+#[test]
+fn a_waiting_pet_starts_where_the_step_ended() {
+    let now = Instant::now();
+    let (mut runtime, mut window) = semantic(now);
+    let walk = Command::Walk(at(160, 100));
+    admit(&mut runtime, &window, walk, ActionOrigin::Routine);
+    return_selection(&mut runtime, PERIOD, now);
+    let target = step(&mut runtime, &mut window, now).unwrap();
+    stroke(&mut runtime, &window, 100, now + PERIOD);
+    assert!(runtime.pending_pet.is_some());
+    let serve = |runtime: &mut ProbeRuntime, window: &ManagedProbeWindow| {
+        runtime
+            .service_pending_pet(window, BOUNDS, false, now + PERIOD, None)
+            .unwrap()
+    };
+    assert!(!serve(&mut runtime, &window));
+    notify(&mut runtime, &mut window, target, now + PERIOD);
+    assert!(serve(&mut runtime, &window));
+    assert_eq!(admission(&runtime, &window).0, target);
+    assert!(runtime.intent.as_ref().unwrap().manual_reaction_active());
+}
+
+/// Moved from outside, then dragged back to where she was asked to be last:
+/// nothing is sent, because that request is still the latest one. Then the
+/// notification of the outside move ends the gesture. This is as it was.
+#[test]
+fn a_drag_back_to_the_last_requested_place_sends_nothing() {
+    let now = Instant::now();
+    let (mut runtime, mut window) = semantic(now);
+    let outside = at(150, 130);
+    seen(&mut runtime, &mut window, outside);
+    runtime.pending_move = Some(HERE);
+    runtime
+        .flush_move_with(&mut window, |_, p| panic!("sent to {p}"))
+        .unwrap();
+    assert!(runtime.pending_move.is_none());
+    assert_eq!(admission(&runtime, &window).0, outside);
+    let reason = notify(&mut runtime, &mut window, outside, now);
+    assert_eq!(reason, Some("WM movement mismatch"));
+    cancel(&mut runtime, &mut window);
+    assert_eq!(admission(&runtime, &window), (outside, true));
+    // From then on the same drag is sent.
+    runtime.pending_move = Some(HERE);
+    runtime
+        .flush_move_with(&mut window, record_request)
+        .unwrap();
+    assert_eq!(window.in_flight_moves, [HERE]);
+}

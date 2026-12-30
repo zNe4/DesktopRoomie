@@ -603,6 +603,9 @@ fn test_expired_deadline_query_buffers_release_processes_before_socket_wait() {
     );
     assert!(runtime.interaction.is_idle());
 }
+/// Where the window of most tests is, and so where she starts in them.
+pub(super) const TEST_ORIGIN: Point = Point::new(100, 100);
+
 pub(super) fn test_window() -> ManagedProbeWindow {
     ManagedProbeWindow {
         window_resource: Default::default(),
@@ -611,8 +614,8 @@ pub(super) fn test_window() -> ManagedProbeWindow {
         colormap: 1,
         wm_delete_window: 2,
         wm_protocols: 3,
-        requested_origin: Point::new(100, 100),
-        confirmed_origin: Point::new(100, 100),
+        requested_origin: TEST_ORIGIN,
+        confirmed_origin: TEST_ORIGIN,
         in_flight_moves: Default::default(),
         superseded_moves: Default::default(),
         width: 160,

@@ -1889,3 +1889,83 @@ fn a_flight_ends_when_its_monitors_or_root_change_but_not_on_a_repeated_report()
     let flight = rig.r.flight.as_ref().unwrap();
     assert!(!flight.monitors_changed(&same) && flight.monitors_changed(&other));
 }
+
+/// The window is seen elsewhere during a flight, by a live query. The flight
+/// keeps its own way, and its next step is measured from where she is: if she
+/// is there already, nothing is sent.
+#[test]
+fn a_flight_step_starts_where_she_was_last_seen() {
+    for there in [false, true] {
+        let mut rig = Rig::new(false, FLYING);
+        rig.throw(FROM, THROW, true);
+        let clock = rig.time;
+        if rig.r.flight_due().is_none() {
+            rig.confirm(clock);
+        }
+        rig.step(clock + 20);
+        assert_eq!(rig.confirm(clock + 21), None);
+        // The same step in a second rig tells where the next one goes.
+        let next = {
+            let mut twin = Rig::new(false, FLYING);
+            twin.throw(FROM, THROW, true);
+            if twin.r.flight_due().is_none() {
+                twin.confirm(clock);
+            }
+            twin.step(clock + 20);
+            assert_eq!(twin.confirm(clock + 21), None);
+            assert!(twin.step(clock + 40));
+            twin.w.requested_origin()
+        };
+        let place = if there { next } else { next + (-7, 5) };
+        rig.w.confirmed_origin = place;
+        rig.r.observed(&rig.w);
+        assert_eq!(rig.step(clock + 40), !there);
+        if there {
+            assert!(rig.w.in_flight_moves.is_empty());
+        } else {
+            assert_eq!(rig.w.in_flight_moves, [next]);
+        }
+        // Either way it goes on to land and is saved there.
+        if !there {
+            assert_eq!(rig.confirm(clock + 41), None);
+        }
+        rig.land(clock + 41, &|_| 0, 1);
+        assert_eq!(rig.w.confirmed_origin().y, BOUNDS.max_y);
+        assert_eq!(rig.r.drag_save, Some(rig.w.confirmed_origin()));
+    }
+}
+
+/// A flight step or a step back after a carry that could not be sent.
+#[test]
+fn a_flight_or_a_return_that_could_not_be_sent_moves_nothing() {
+    let mut rig = Rig::new(false, FLYING);
+    rig.throw(FROM, THROW, true);
+    if rig.r.flight_due().is_none() {
+        rig.confirm(rig.time);
+    }
+    let here = rig.w.confirmed_origin();
+    let now = rig.at(rig.time + 20);
+    let failed = rig
+        .r
+        .flight_step(&mut rig.w, now, |_, _| Err("not sent".into()));
+    assert!(failed.is_err() && rig.w.in_flight_moves.is_empty());
+    let origin = |rig: &Rig| rig.r.semantic_admission(&rig.w, BOUNDS, false).origin;
+    assert_eq!(origin(&rig), here);
+
+    let mut rig = Rig::new(false, Physical::NONE);
+    let from = Point::new(-60, 40);
+    rig.r
+        .carry
+        .release_past_the_edge(from, Point::new(0, from.y));
+    rig.w.requested_origin = from;
+    rig.w.confirmed_origin = from;
+    rig.r.observed(&rig.w);
+    let now = rig.now();
+    rig.r.finish_drag_placement(&rig.w, from, now);
+    let due = rig.r.return_due().unwrap() + ms(100);
+    let failed = rig
+        .r
+        .return_step(&mut rig.w, due, |_, _| Err("not sent".into()));
+    assert!(failed.is_err() && rig.w.in_flight_moves.is_empty());
+    assert_eq!(origin(&rig), from);
+}

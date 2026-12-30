@@ -1094,6 +1094,7 @@ fn only_deliberate_drag_can_rearm_refused_ground_after_directed_confirmation() {
     let floor = Point::new(40, BOUNDS.max_y);
     window.confirmed_origin = floor;
     window.requested_origin = floor;
+    runtime.observed(&window);
     runtime.ground.as_mut().unwrap().refuse();
     let target = Point::new(50, floor.y);
     let host = runtime.semantic_admission(&window, BOUNDS, false);

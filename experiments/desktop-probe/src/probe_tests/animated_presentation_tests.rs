@@ -252,7 +252,8 @@ fn session(
     let mut presentation = BodyPresentation::new(producer).unwrap();
     let mut window = crate::tests::test_window();
     let mut runtime =
-        ProbeRuntime::with_presentation(presentation.initial_extent(), presentation.timing());
+        ProbeRuntime::with_presentation(presentation.initial_extent(), presentation.timing())
+            .placed_at(crate::tests::TEST_ORIGIN);
     runtime.animated_shape_limit = Some(REQUEST_LIMIT);
     let transport = CheckedTransport::default();
     transport

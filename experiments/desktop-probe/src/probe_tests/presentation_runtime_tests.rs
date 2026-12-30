@@ -111,6 +111,7 @@ where
     P::Error: Into<HostError>,
 {
     ProbeRuntime::with_presentation(presentation.initial_extent(), presentation.timing())
+        .placed_at(crate::tests::TEST_ORIGIN)
 }
 
 fn commit<P>(

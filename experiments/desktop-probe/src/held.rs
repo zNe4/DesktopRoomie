@@ -130,6 +130,17 @@ pub(super) struct Carry {
     pub reopen: bool,
 }
 impl Carry {
+    /// A test lets go of her at `from`, from where she returns to `to`.
+    #[cfg(test)]
+    pub(super) fn release_past_the_edge(&mut self, from: Point, to: Point) {
+        self.recovery = Some(Recovery {
+            from,
+            to,
+            start: None,
+            due: None,
+        });
+    }
+
     pub fn trace_request(&self, p: Point) {
         if std::env::var_os("DESKTOPROOMIE_HELD_TRACE").is_some() {
             loud!(
@@ -344,6 +355,7 @@ impl ProbeRuntime {
         now: Instant,
         send: impl FnOnce(&mut ManagedProbeWindow, Point) -> Result<(), HostError>,
     ) -> Result<bool, HostError> {
+        let here = self.position();
         let Some(r) = &mut self.carry.recovery else {
             return Ok(false);
         };
@@ -358,10 +370,10 @@ impl ProbeRuntime {
         let target = interpolate(r.from, r.to, now.duration_since(start));
         if target != r.to && now < end {
             r.due = Some((now + self.movement_period).min(end));
-            if target == w.confirmed_origin() {
+            if target == here {
                 return Ok(false);
             }
-            send(w, target)?;
+            self.move_window(w, target, send)?;
             self.movement_owner = MovementOwner::HeldReturn;
             self.final_target = Some(target);
             self.confirmation_deadline = Some(now + CONFIRMATION_TIMEOUT);
@@ -371,10 +383,10 @@ impl ProbeRuntime {
                 return Ok(false);
             }
             r.due = None;
-            if r.to != w.confirmed_origin() {
-                send(w, r.to)?;
-            }
             let to = r.to;
+            if to != here {
+                self.move_window(w, to, send)?;
+            }
             self.finish_drag_placement(w, to, now);
         }
         self.carry.trace_request(target);

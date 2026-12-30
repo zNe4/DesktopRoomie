@@ -755,6 +755,7 @@ fn start_body(
         );
     }
 
+    runtime.world = Some(world::World::new(requested_origin));
     // Save each successful resource immediately so all later failures reach ordered cleanup.
     if let Some(launch) = direct.as_ref() {
         direct::validate_extent(extent)?;
@@ -1143,6 +1144,11 @@ fn autonomy_enabled(
 }
 
 struct ProbeRuntime {
+    /// Where she is. Set once at start-up, before the window exists.
+    world: Option<world::World>,
+    /// A correction of the owner ended unproven, so its notification may still
+    /// come. The next successful request clears it.
+    late_correction: bool,
     preferences: Option<settings::Preferences>,
     startup: Option<Startup>,
     paused: bool,
@@ -1325,15 +1331,27 @@ mod runtime_input;
 mod runtime_presentation;
 mod touch;
 mod transition;
+mod world;
 
 impl ProbeRuntime {
+    /// She starts where [`tests::test_window`] is.
     #[cfg(test)]
     fn new() -> Self {
         Self::with_presentation(Renderer::initial_extent(), FrameTiming::new(None))
+            .placed_at(tests::TEST_ORIGIN)
+    }
+
+    /// A fixture says where she starts, as start-up does.
+    #[cfg(test)]
+    fn placed_at(mut self, start: Point) -> Self {
+        self.world = Some(world::World::new(start));
+        self
     }
 
     fn with_presentation(extent: ClientExtent, frame_timing: FrameTiming) -> Self {
         Self {
+            world: None,
+            late_correction: false,
             preferences: None,
             startup: None,
             paused: false,
@@ -1798,7 +1816,7 @@ impl ProbeRuntime {
     ) -> Result<(), HostError> {
         if let Some(target) = self.pending_move.take() {
             if target != window.requested_origin() {
-                send(window, target)?;
+                self.move_window(window, target, send)?;
                 if self.carry.active() {
                     self.carry.trace_request(target);
                 }
@@ -2024,7 +2042,7 @@ impl ProbeRuntime {
         if !self.can_reconcile() {
             return Ok(());
         }
-        let actual = window.query_actual_root_geometry(conn, root)?;
+        let actual = self.look_at_window(window, conn, root)?;
         self.placement_snapshot(conn, window, actual, bounds)
     }
     fn placement_snapshot(
@@ -2068,16 +2086,17 @@ impl ProbeRuntime {
             .into());
         }
         window.confirmed_origin = actual.origin();
-        window.cancel_in_flight_moves();
-        let target = bounds.clamp(actual.origin());
-        if target == actual.origin() {
+        self.settle_window(window);
+        let here = self.position();
+        let target = bounds.clamp(here);
+        if target == here {
             self.body = BodyAvailability::Ready;
         } else {
             self.body = BodyAvailability::Validating;
             if self.input_fence.blocked && self.input_fence.automatic_correction_blocked {
                 return Ok(());
             }
-            request(window, target)?;
+            self.move_window(window, target, request)?;
             self.correction = Some((target, Instant::now() + CONFIRMATION_TIMEOUT));
             loud!(Out, "[PLACEMENT] Changed bounds require one corrective placement to {target}; awaiting verification");
         }
@@ -5170,9 +5189,8 @@ impl<C: Connection> BringHereHost for NativeHere<'_, '_, C> {
         )
     }
     fn geometry(&mut self) -> Result<geometry::Rect, HostError> {
-        self.visibility
-            .window
-            .query_actual_root_geometry(self.visibility.conn, self.visibility.root)
+        let v = &mut self.visibility;
+        v.runtime.look_at_window(v.window, v.conn, v.root)
     }
     fn restrict_automatic_correction(&mut self) {
         self.visibility
@@ -5316,7 +5334,7 @@ impl<C: Connection> NativeVisibility<'_, C> {
         deadline: Instant,
         dispatched: &mut bool,
     ) -> Result<Option<Instant>, HostError> {
-        here_correct_with(
+        let sent = here_correct_with(
             self.runtime,
             target,
             deadline,
@@ -5325,7 +5343,8 @@ impl<C: Connection> NativeVisibility<'_, C> {
                 self.window
                     .correct_position(self.conn, target, deadline, mark)
             },
-        )
+        )?;
+        Ok(self.runtime.corrected(target, sent))
     }
 }
 
@@ -5540,8 +5559,8 @@ impl<C: Connection> VisibilityHost for NativeVisibility<'_, C> {
         let body_size = self.runtime.committed_size()?;
         let bounds = layout.policy.resting(body_size)?;
         let geometry = self
-            .window
-            .query_actual_root_geometry(self.conn, self.root)?;
+            .runtime
+            .look_at_window(self.window, self.conn, self.root)?;
         if self.runtime.direct.is_some() {
             self.runtime.carry.layout(&layout);
             self.runtime.display.observe_workarea(&layout);
@@ -5572,8 +5591,10 @@ impl<C: Connection> VisibilityHost for NativeVisibility<'_, C> {
         dispatched: &mut bool,
     ) -> Result<Option<Instant>, HostError> {
         self.runtime.body = BodyAvailability::Validating;
-        self.window
-            .correct_show_position(self.conn, target, deadline, dispatched)
+        let sent = self
+            .window
+            .correct_show_position(self.conn, target, deadline, dispatched)?;
+        Ok(self.runtime.corrected(target, sent))
     }
     fn enable(
         &mut self,
@@ -5593,7 +5614,7 @@ impl<C: Connection> VisibilityHost for NativeVisibility<'_, C> {
             }
         }
         self.window.confirmed_origin = placement.geometry.origin();
-        self.window.cancel_in_flight_moves();
+        self.runtime.settle_window(self.window);
         self.runtime.body = BodyAvailability::Ready;
         self.runtime
             .restore_visibility_input(self.conn, self.window, snapshot, placement)?;
@@ -5622,7 +5643,8 @@ impl<C: Connection> VisibilityHost for NativeVisibility<'_, C> {
             .observe_routine_bounds(*self.bounds, layout.valid_origins);
         *self.bounds = layout.valid_origins;
         *self.area = layout.usable_area;
-        self.window.query_actual_root_geometry(self.conn, self.root)
+        self.runtime
+            .look_at_window(self.window, self.conn, self.root)
     }
     fn recover_input_ready(&self) -> bool {
         here_runtime_ready(self.runtime, self.window)
@@ -6190,6 +6212,18 @@ impl ProbeRuntime {
         Ok(())
     }
 
+    /// The one end of an operation of the owner, whatever its result: its
+    /// correction is settled before anything is recorded or restored.
+    fn finish_owner_operation(
+        &mut self,
+        window: &mut ManagedProbeWindow,
+        op: &control::ActiveOperation,
+        status: control::Status,
+    ) -> Result<(), HostError> {
+        self.end_owner_correction(window);
+        self.record_completion(op, status)
+    }
+
     fn save_preferences(&mut self) -> Result<(), HostError> {
         if self
             .preferences
@@ -6290,8 +6324,8 @@ impl<C: Connection> NativeVisibility<'_, C> {
             return Ok(());
         };
         let actual = self
-            .window
-            .query_actual_root_geometry(self.conn, self.root)?;
+            .runtime
+            .look_at_window(self.window, self.conn, self.root)?;
         if actual.origin() != self.window.confirmed_origin()
             || drag.is_some_and(|d| d != actual.origin())
             || actual.size() != layout.body_size
@@ -6366,7 +6400,9 @@ fn service_owner_operation<C: Connection>(
             return outcome;
         };
         let status = result.status();
-        let saved = host.runtime.record_completion(&op, status);
+        let saved = host
+            .runtime
+            .finish_owner_operation(host.window, &op, status);
         // An earlier native error always wins, including over a timing fault.
         outcome.and(saved)?;
         if (op.command == control::Command::Send
@@ -6940,7 +6976,7 @@ fn run_probe(
                         runtime.progress_managed(Instant::now, duration_deadline)?;
                         continue;
                     }
-                    let actual = window.query_actual_root_geometry(conn, root)?;
+                    let actual = runtime.look_at_window(window, conn, root)?;
                     if actual.size() != runtime.committed_size()? {
                         runtime.invalidate_frame_and_fence(conn, window);
                         return Err(
@@ -6948,7 +6984,7 @@ fn run_probe(
                         );
                     }
                     runtime.check_correction(now, actual.origin(), &bounds)?;
-                    window.cancel_in_flight_moves();
+                    runtime.settle_window(window);
                     if !runtime.display.blocked() {
                         runtime.placement(conn, root, window, &bounds)?;
                     }
@@ -7617,10 +7653,7 @@ fn run_probe(
                         root,
                         runtime.committed_size()?,
                         &ev,
-                        runtime.carry.active()
-                            || runtime.carry.released
-                            || runtime.flight.is_some()
-                            || runtime.unplaced,
+                        runtime.verifies_notifications(),
                     )? {
                         ConfigureReconciliation::UnexpectedSizeChange { expected, actual } => {
                             runtime.invalidate_frame_and_fence(conn, window);
@@ -7788,7 +7821,9 @@ fn run_probe(
                                 measured,
                             )?;
                             if target != window.requested_origin() {
-                                window.configure_position(conn, target)?;
+                                runtime.move_window(window, target, |window, target| {
+                                    window.configure_position(conn, target)
+                                })?;
                                 if runtime.carry.active()
                                     || runtime
                                         .intent
@@ -8046,6 +8081,7 @@ fn run_probe(
         let mut direct_deadline = None;
         let mut movement_deadline = None;
         let mut routine_deadline = None;
+        runtime.debug_check_follower(window);
         let owner_busy = owner.active().is_some();
         let display_can_service =
             !owner_busy && runtime.layers.pending().is_none() && runtime.correction.is_none();

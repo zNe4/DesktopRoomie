@@ -306,6 +306,8 @@ impl VisibilityHost for Fake {
     }
     fn placement(&mut self) -> Result<ShowPlacement, HostError> {
         self.step("geometry")?;
+        self.window.confirmed_origin = self.geometry.origin(); // as a live query does
+        self.runtime.observed(&self.window);
         Ok(ShowPlacement {
             body_size: self.runtime.committed_size()?,
             area: self.area,
@@ -324,18 +326,29 @@ impl VisibilityHost for Fake {
         deadline: Instant,
         dispatched: &mut bool,
     ) -> Result<Option<Instant>, HostError> {
-        if self.now + CONFIRMATION_TIMEOUT > deadline {
-            return Ok(None);
-        }
-        *dispatched = true;
-        let confirmation = self.now + CONFIRMATION_TIMEOUT;
-        self.step("correct")?;
+        let now = self.now;
+        // The server's answer to the request, if there is time for one.
+        let answer = if now + CONFIRMATION_TIMEOUT > deadline {
+            Ok(())
+        } else {
+            self.step("correct")
+        };
         self.runtime.body = BodyAvailability::Validating;
-        if !self.refuse_correction {
+        let send = |_, _| Ok(());
+        let sent = self.window.correct_position_with(
+            target,
+            deadline,
+            dispatched,
+            || now,
+            send,
+            |()| answer,
+        )?;
+        let sent = self.runtime.corrected(target, sent);
+        if sent.is_some() && !self.refuse_correction {
             self.geometry.x = target.x;
             self.geometry.y = target.y;
         }
-        Ok(Some(confirmation))
+        Ok(sent)
     }
     fn enable(
         &mut self,
@@ -348,7 +361,7 @@ impl VisibilityHost for Fake {
         }
         self.step("enable")?;
         self.window.confirmed_origin = p.geometry.origin();
-        self.window.cancel_in_flight_moves();
+        self.runtime.settle_window(&mut self.window);
         self.runtime.body = BodyAvailability::Ready;
         let fail = self.fail;
         self.runtime
@@ -5463,5 +5476,100 @@ fn daily_layer_support_loss_after_removal_keeps_policy_and_cutoff() {
             result.status(),
         );
         assert_eq!(p.forced, Some(Command::LayerBelow));
+    }
+}
+
+/// What `service_owner_operation` does with the result of Show.
+fn finish_show(h: &mut Fake, op: &ActiveOperation, result: control::OperationResult) {
+    h.runtime
+        .finish_owner_operation(&mut h.window, op, result.status())
+        .unwrap();
+}
+
+/// Show with a correction, through every end it can have, and then a second
+/// one, which used to fail the whole run on what the first had left behind.
+#[test]
+fn a_correction_of_show_leaves_nothing_behind_however_it_ends() {
+    let old = Point::new(100, 100);
+    let bounds = ValidOriginBounds::new(200, 500, 200, 500);
+    let target = bounds.clamp(old);
+    for ending in 0..6 {
+        let mut h = minimized();
+        let origin = |h: &Fake| {
+            h.runtime
+                .semantic_admission(&h.window, bounds, false)
+                .origin
+        };
+        let mut op = h.operation();
+        assert!(h.run(&mut op).is_none());
+        h.current = visible();
+        h.bounds = bounds;
+        h.refuse_correction = ending != 2;
+        let result = match ending {
+            // Too late to send anything.
+            0 => {
+                h.now = op.deadline - Duration::from_millis(149);
+                Some(h.run(&mut op).unwrap())
+            }
+            // The server refuses it, or the window does not go. Both end the
+            // run of the Host, as before.
+            1 => {
+                h.fail = Some("correct");
+                assert!(service_show_with(&mut op, &mut h).is_err());
+                None
+            }
+            _ => {
+                assert!(h.run(&mut op).is_none());
+                assert_eq!(origin(&h), target);
+                assert_eq!(h.window.in_flight_moves, [target]);
+                let due = op.show.correction.unwrap().1;
+                match ending {
+                    2 => {
+                        h.now = due;
+                        Some(h.run(&mut op).unwrap())
+                    }
+                    // The layout changes meanwhile.
+                    3 => {
+                        h.area.x += 1;
+                        h.now = due;
+                        let result = h.run(&mut op).unwrap();
+                        assert_eq!(result.detail().reason, Reason::LayoutChanged);
+                        Some(result)
+                    }
+                    4 => {
+                        h.now = op.deadline;
+                        Some(h.run(&mut op).unwrap())
+                    }
+                    _ => Some(interrupted_control(&mut op, h.now)),
+                }
+            }
+        };
+        let moved = ending == 2;
+        if let Some(result) = result {
+            assert_eq!(result.status() == Status::Success, moved, "{ending}");
+            finish_show(&mut h, &op, result);
+        }
+        assert_eq!(origin(&h), if moved { target } else { old }, "{ending}");
+        assert!(h.window.in_flight_moves.is_empty());
+        if ending == 1 {
+            continue;
+        }
+        // Hidden again and shown again, at a place that needs correcting.
+        let sent = h.count("correct");
+        h.fail = None;
+        h.refuse_correction = false;
+        h.current = reading(Visibility::Minimized, L::Normal, 2, 2);
+        h.geometry = Rect::new(40, 300, 160, 160);
+        let mut op = h.operation();
+        assert!(h.run(&mut op).is_none());
+        h.current = visible();
+        assert!(h.run(&mut op).is_none(), "{ending}");
+        assert_eq!(h.count("correct"), sent + 1);
+        h.now = op.show.correction.unwrap().1;
+        let result = h.run(&mut op).unwrap();
+        assert_success(result, true, true);
+        finish_show(&mut h, &op, result);
+        assert_eq!(origin(&h), Point::new(200, 300));
+        assert!(h.runtime.accepts_input());
     }
 }

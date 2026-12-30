@@ -209,8 +209,9 @@ impl ProbeRuntime {
                     return Ok(());
                 }
                 let confirmed = window.confirmed_origin();
-                let actual = window.query_actual_root_geometry(conn, root)?;
-                if actual.size() != state.extent.size() {
+                let extent = state.extent.size();
+                let actual = self.look_at_window(window, conn, root)?;
+                if actual.size() != extent {
                     self.invalidate_frame_and_fence(conn, window);
                     return Err(Fault::BodyResized.attach("Direct presentation body resized"));
                 }

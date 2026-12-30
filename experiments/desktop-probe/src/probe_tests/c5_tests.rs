@@ -786,6 +786,7 @@ fn confirmed_owner_placement_and_drag_reanchor_once_without_workspace_drift() {
     let target = Point::new(140, 100);
     window.confirmed_origin = target;
     window.requested_origin = target;
+    runtime.observed(&window);
     assert_eq!(at(&mut runtime, &window, 1), Some(home));
     runtime.body = BodyAvailability::Unavailable;
     assert_eq!(at(&mut runtime, &window, 2), Some(home));
@@ -820,6 +821,7 @@ fn confirmed_owner_placement_and_drag_reanchor_once_without_workspace_drift() {
     let later = Point::new(150, 100);
     window.confirmed_origin = later;
     window.requested_origin = later;
+    runtime.observed(&window);
     assert_eq!(at(&mut runtime, &window, 2), Some(target));
     runtime.finish_drag_placement(&window, later, now);
     assert_eq!(at(&mut runtime, &window, 2), Some(later));
@@ -1788,3 +1790,6 @@ mod attention_runtime_tests;
 
 #[path = "petting_runtime_tests.rs"]
 mod petting_runtime_tests;
+
+#[path = "place_tests.rs"]
+mod place_tests;

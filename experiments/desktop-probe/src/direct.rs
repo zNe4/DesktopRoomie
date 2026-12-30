@@ -1445,7 +1445,8 @@ mod tests {
             let now = Instant::now();
             let window = test_window();
             let mut runtime =
-                ProbeRuntime::with_presentation(extent(), crate::FrameTiming::new(None));
+                ProbeRuntime::with_presentation(extent(), crate::FrameTiming::new(None))
+                    .placed_at(crate::tests::TEST_ORIGIN);
             runtime.direct = Some(new_body(window.window, now));
             runtime.arm_map_input_sync(9);
             runtime.body = BodyAvailability::Ready;
@@ -1496,7 +1497,8 @@ mod tests {
     fn visibility_restore_reuses_frozen_coverage_without_presenter_service() {
         let now = Instant::now();
         let mut window = test_window();
-        let mut runtime = ProbeRuntime::with_presentation(extent(), crate::FrameTiming::new(None));
+        let mut runtime = ProbeRuntime::with_presentation(extent(), crate::FrameTiming::new(None))
+            .placed_at(crate::tests::TEST_ORIGIN);
         runtime.direct = Some(running_body(
             window.window,
             [0; 4],
@@ -1611,7 +1613,8 @@ mod tests {
     fn pre_fence_slot_retires_after_restore_without_applying_or_reuse() {
         let now = Instant::now();
         let mut window = test_window();
-        let mut runtime = ProbeRuntime::with_presentation(extent(), crate::FrameTiming::new(None));
+        let mut runtime = ProbeRuntime::with_presentation(extent(), crate::FrameTiming::new(None))
+            .placed_at(crate::tests::TEST_ORIGIN);
         let mut body = running_body(window.window, [255; 4], now);
         let d = Duration::from_millis(20);
         let revoked = schedule(&mut body, now, d, d);
@@ -1745,7 +1748,8 @@ mod tests {
     fn outstanding_interest_is_bounded_and_suppressed_during_gesture_or_control() {
         let now = Instant::now();
         let window = test_window();
-        let mut runtime = ProbeRuntime::with_presentation(extent(), crate::FrameTiming::new(None));
+        let mut runtime = ProbeRuntime::with_presentation(extent(), crate::FrameTiming::new(None))
+            .placed_at(crate::tests::TEST_ORIGIN);
         let mut body = running_body(window.window, [255; 4], now);
         let d = Duration::from_millis(20);
         schedule(&mut body, now, d, d);
@@ -1767,7 +1771,8 @@ mod tests {
 
     fn interactive_body(now: Instant) -> (ProbeRuntime, crate::ManagedProbeWindow) {
         let window = test_window();
-        let mut runtime = ProbeRuntime::with_presentation(extent(), crate::FrameTiming::new(None));
+        let mut runtime = ProbeRuntime::with_presentation(extent(), crate::FrameTiming::new(None))
+            .placed_at(crate::tests::TEST_ORIGIN);
         runtime.direct = Some(running_body(window.window, [255; 4], now));
         runtime.body = BodyAvailability::Ready;
         runtime.input_fence.enabled_after = Some(10);
@@ -2219,7 +2224,8 @@ mod tests {
         };
         for valid in [false, true] {
             let mut runtime =
-                ProbeRuntime::with_presentation(extent(), crate::FrameTiming::new(None));
+                ProbeRuntime::with_presentation(extent(), crate::FrameTiming::new(None))
+                    .placed_at(crate::tests::TEST_ORIGIN);
             let mut body = running_body(window.window, [0; 4], now);
             if !valid {
                 body.coverage = None;
@@ -2248,7 +2254,8 @@ mod tests {
         let point = crate::Point::new(0, 0);
         for next in [[0; 4], [0, 255, 255, 255]] {
             let mut runtime =
-                ProbeRuntime::with_presentation(extent(), crate::FrameTiming::new(None));
+                ProbeRuntime::with_presentation(extent(), crate::FrameTiming::new(None))
+                    .placed_at(crate::tests::TEST_ORIGIN);
             let mut body = running_body(window.window, [255; 4], now);
             let pressed = x11rb::protocol::xproto::ButtonPressEvent {
                 response_type: x11rb::protocol::xproto::BUTTON_PRESS_EVENT,
@@ -2551,7 +2558,8 @@ mod tests {
             let returned = t + SAMPLE_LIMIT;
             assert!(!body.expired(began) && body.expired(returned));
             let err = body.note_poll(None, returned).unwrap_err();
-            let mut r = ProbeRuntime::with_presentation(extent(), crate::FrameTiming::new(None));
+            let mut r = ProbeRuntime::with_presentation(extent(), crate::FrameTiming::new(None))
+                .placed_at(crate::tests::TEST_ORIGIN);
             r.direct = Some(body);
             r.display.pending = Some(Return {
                 began,
@@ -2683,7 +2691,8 @@ mod tests {
                     let mut r = ProbeRuntime::with_presentation(
                         extent(),
                         crate::FrameTiming::new(Some(period)),
-                    );
+                    )
+                    .placed_at(crate::tests::TEST_ORIGIN);
                     r.frame_timing.update_eligibility(start, true).unwrap();
                     r.direct = Some(body);
                     for i in 0..3 {
@@ -3323,7 +3332,8 @@ mod tests {
     #[test]
     fn daily_blocking_save_excludes_only_ineligible_coverage_time() {
         let start = Instant::now();
-        let mut r = ProbeRuntime::with_presentation(extent(), crate::FrameTiming::new(None));
+        let mut r = ProbeRuntime::with_presentation(extent(), crate::FrameTiming::new(None))
+            .placed_at(crate::tests::TEST_ORIGIN);
         let (mut body, period) = body_at_rate(start, Settings::default(), 60.);
         schedule(&mut body, start, MIN_COVERAGE_LAG, MIN_COVERAGE_LAG);
         let entered = Duration::from_millis(140);
@@ -3371,7 +3381,8 @@ mod tests {
     fn recovery_wait_survives_fence_pause_and_rate_change_without_reviving_old_capture() {
         let start = Instant::now();
         let mut window = test_window();
-        let mut runtime = ProbeRuntime::with_presentation(extent(), crate::FrameTiming::new(None));
+        let mut runtime = ProbeRuntime::with_presentation(extent(), crate::FrameTiming::new(None))
+            .placed_at(crate::tests::TEST_ORIGIN);
         let (mut body, period) = body_at_rate(start, Settings::default(), 60.0);
         let step = schedule(&mut body, start, MIN_COVERAGE_LAG, MIN_COVERAGE_LAG);
         let entered = Duration::from_millis(140);

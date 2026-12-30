@@ -811,8 +811,8 @@ impl<C: Connection> NativeVisibility<'_, C> {
             .reply()?;
         let geom = self.conn.get_geometry(self.window.window)?.reply()?;
         let actual = self
-            .window
-            .query_actual_root_geometry(self.conn, self.root)?;
+            .runtime
+            .look_at_window(self.window, self.conn, self.root)?;
         if attrs.visual != turn.target.visual
             || geom.root != self.root
             || geom.depth != turn.target.depth

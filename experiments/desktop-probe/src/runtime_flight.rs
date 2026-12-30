@@ -383,6 +383,7 @@ impl ProbeRuntime {
         send: impl FnOnce(&mut ManagedProbeWindow, Point) -> Result<(), HostError>,
     ) -> Result<bool, HostError> {
         let settled = !self.ordinary_target_pending(window);
+        let from = self.position();
         let Some(active) = &mut self.flight else {
             return Ok(false);
         };
@@ -394,7 +395,6 @@ impl ProbeRuntime {
             return Ok(false);
         };
         let step = active.flight.at(now.duration_since(clock));
-        let from = window.confirmed_origin();
         let (dx, dy) = (step.target.x - from.x, step.target.y - from.y);
         let length = f64::from(dx).hypot(f64::from(dy));
         active.largest_step = active.largest_step.max(length);
@@ -404,7 +404,7 @@ impl ProbeRuntime {
             self.flight_confirmed(from, now)?;
             return Ok(step.landed);
         }
-        send(window, step.target)?;
+        self.move_window(window, step.target, send)?;
         self.movement_owner = MovementOwner::Flight;
         self.final_target = Some(step.target);
         self.confirmation_deadline = Some(now + CONFIRMATION_TIMEOUT);

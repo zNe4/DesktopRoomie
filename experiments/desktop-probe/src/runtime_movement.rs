@@ -18,6 +18,8 @@ pub(super) enum MovementOwner {
     Flight,
 }
 
+const PLACED: &str = "her place is known before the window exists";
+
 impl MovementOwner {
     fn periodic(self) -> bool {
         matches!(self, Self::Gravity | Self::Directed)
@@ -89,7 +91,7 @@ impl ProbeRuntime {
                 && window.verified_visible(conn, layout.current_desktop, atoms.wm_desktop)?
             {
                 let confirmed = window.confirmed_origin();
-                let actual = window.query_actual_root_geometry(conn, root)?;
+                let actual = self.look_at_window(window, conn, root)?;
                 if actual.size() == self.committed_size()?
                     && if self.flight.is_some() {
                         self.flight_expects(window, confirmed, actual.origin())
@@ -122,7 +124,7 @@ impl ProbeRuntime {
         if !window.verified_visible(conn, *placement.current_desktop, atoms.wm_desktop)? {
             self.native_unavailable(conn, window)?;
         } else if placement.ground_motion && !placement_changed {
-            let actual = window.query_actual_root_geometry(conn, root)?;
+            let actual = self.look_at_window(window, conn, root)?;
             if !layout_geometry_safe(actual, self.committed_size()?, placement.bounds) {
                 self.placement_snapshot(conn, window, actual, placement.bounds)?;
             }
@@ -148,6 +150,104 @@ impl ProbeRuntime {
         changed
     }
 
+    /// Where she is. Every rule that moves her or admits an action starts here.
+    pub(super) fn position(&self) -> Point {
+        self.world.expect(PLACED).position()
+    }
+
+    fn world_mut(&mut self) -> &mut world::World {
+        self.world.as_mut().expect(PLACED)
+    }
+
+    /// She goes there, and the window is asked to follow. A request that could
+    /// not be sent changes nothing.
+    pub(super) fn move_window(
+        &mut self,
+        window: &mut ManagedProbeWindow,
+        target: Point,
+        send: impl FnOnce(&mut ManagedProbeWindow, Point) -> Result<(), HostError>,
+    ) -> Result<(), HostError> {
+        send(window, target)?;
+        self.world_mut().decide(target);
+        self.late_correction = false;
+        Ok(())
+    }
+
+    /// The window was seen. While a request is outstanding this says nothing
+    /// new about her: she is where she was sent.
+    pub(super) fn observed(&mut self, window: &ManagedProbeWindow) {
+        if window.in_flight_moves.is_empty() {
+            self.world_mut().adopt(window.confirmed_origin());
+        }
+    }
+
+    /// Forget what is outstanding: she is where she was last seen.
+    pub(super) fn settle_window(&mut self, window: &mut ManagedProbeWindow) {
+        window.cancel_in_flight_moves();
+        self.observed(window);
+    }
+
+    /// The one live query of the window that also tells where she is.
+    pub(super) fn look_at_window(
+        &mut self,
+        window: &mut ManagedProbeWindow,
+        conn: &impl Connection,
+        root: u32,
+    ) -> Result<Rect, HostError> {
+        let actual = window.query_actual_root_geometry(conn, root)?;
+        self.observed(window);
+        Ok(actual)
+    }
+
+    /// The one checked correction of Show, Here, Recover or Send. With `sent`
+    /// the server accepted it. Without, it was too late to send anything.
+    pub(super) fn corrected(&mut self, target: Point, sent: Option<Instant>) -> Option<Instant> {
+        if sent.is_some() {
+            self.world_mut().decide(target);
+            self.late_correction = false;
+        }
+        sent
+    }
+
+    /// An operation of the owner has its result. A correction it left unproven
+    /// is no request any more. Behind the fence every ordinary move is retired
+    /// and the runtime's own correction has a deadline, so only a correction of
+    /// that operation can be outstanding. No rule reads the place before input
+    /// opens again, which looks at the window first.
+    pub(super) fn end_owner_correction(&mut self, window: &mut ManagedProbeWindow) {
+        if self.input_fence.blocked
+            && self.correction.is_none()
+            && !window.in_flight_moves.is_empty()
+        {
+            self.settle_window(window);
+            self.late_correction = true;
+        }
+    }
+
+    /// Whether a notification of an older place needs a live look, because the
+    /// window may really have gone there.
+    pub(super) fn verifies_notifications(&self) -> bool {
+        self.carry.active()
+            || self.carry.released
+            || self.flight.is_some()
+            || self.unplaced
+            || self.late_correction
+    }
+
+    /// Finds an observation that was forgotten, while developing. It ends with
+    /// the moving window.
+    pub(super) fn debug_check_follower(&self, window: &ManagedProbeWindow) {
+        debug_assert_eq!(
+            self.position(),
+            if window.in_flight_moves.is_empty() {
+                window.confirmed_origin()
+            } else {
+                window.requested_origin()
+            },
+            "the window and her place have parted"
+        );
+    }
+
     /// Shared native retirement. Queued notifications may still arrive and are
     /// reconciled by the ordinary window tracker.
     pub(super) fn retire_ordinary_movement(&mut self, window: &mut ManagedProbeWindow) {
@@ -156,7 +256,7 @@ impl ProbeRuntime {
         self.final_target = None;
         self.confirmation_deadline = None;
         self.movement_owner = MovementOwner::None;
-        window.cancel_in_flight_moves();
+        self.settle_window(window);
     }
 
     pub(super) fn ground_evaluation_needed(&mut self) {
@@ -294,6 +394,7 @@ impl ProbeRuntime {
         target_was_pending: bool,
         now: Instant,
     ) -> Result<Option<&'static str>, HostError> {
+        self.observed(window);
         if self.correction.is_some() {
             return Ok(None); // fixed deadline verifies the live position
         }
@@ -347,6 +448,7 @@ impl ProbeRuntime {
         }
         let (live, size) = query()?;
         let rec = window.reconcile_live_snapshot(live, size);
+        self.observed(window);
         if matches!(rec, ConfigureReconciliation::Confirmed { .. })
             && self.final_target.is_none_or(|target| target == live)
         {
@@ -414,8 +516,9 @@ impl ProbeRuntime {
             // synchronization and any necessary bounds correction.
             synchronize(self, window, actual)?;
             if self.body_input_ready() {
+                let here = self.position();
                 let ground = self.ground.as_mut().expect("ground mode");
-                ground.evaluate(actual.origin(), *bounds, now());
+                ground.evaluate(here, *bounds, now());
                 if ground.falling() {
                     if self
                         .intent
@@ -448,15 +551,16 @@ impl ProbeRuntime {
         {
             return Ok(false);
         }
+        let here = self.position();
         let Some(target) = self
             .ground
             .as_mut()
-            .and_then(|ground| ground.step(window.confirmed_origin(), now()))
+            .and_then(|ground| ground.step(here, now()))
         else {
             return Ok(false);
         };
         self.interrupt_frame_eligibility(now())?;
-        request(window, target)?;
+        self.move_window(window, target, request)?;
         self.movement_owner = MovementOwner::Gravity;
         self.final_target = Some(target);
         self.confirmation_deadline = Some(now() + CONFIRMATION_TIMEOUT);
@@ -516,15 +620,16 @@ impl ProbeRuntime {
         {
             return Ok(false);
         }
+        let here = self.position();
         let Some(target) = self
             .intent
             .as_mut()
-            .and_then(|intent| intent.step(window.confirmed_origin(), now()))
+            .and_then(|intent| intent.step(here, now()))
         else {
             return Ok(false);
         };
         self.interrupt_frame_eligibility(now())?;
-        request(window, target)?;
+        self.move_window(window, target, request)?;
         self.movement_owner = MovementOwner::Directed;
         self.final_target = Some(target);
         self.confirmation_deadline = Some(now() + CONFIRMATION_TIMEOUT);
@@ -552,11 +657,7 @@ impl ProbeRuntime {
         owner_busy: bool,
     ) -> intentional::Admission {
         let directed_pending = self.movement_owner == MovementOwner::Directed;
-        let origin = if directed_pending {
-            window.requested_origin()
-        } else {
-            window.confirmed_origin()
-        };
+        let origin = self.position();
         intentional::Admission {
             origin,
             bounds,
@@ -595,7 +696,6 @@ impl ProbeRuntime {
             bounds,
             owner_busy || self.movement_owner == MovementOwner::Directed,
         );
-        host.origin = window.confirmed_origin();
         host.ready &= !self.display.reconciling();
         host
     }

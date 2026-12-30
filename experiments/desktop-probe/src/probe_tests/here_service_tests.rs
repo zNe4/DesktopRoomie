@@ -261,7 +261,10 @@ impl BringHereHost for Fake {
     }
     fn geometry(&mut self) -> Result<Rect, HostError> {
         self.step("geometry")?;
-        Ok(self.geometries.pop_front().unwrap_or(self.actual))
+        let actual = self.geometries.pop_front().unwrap_or(self.actual);
+        self.window.confirmed_origin = actual.origin(); // as a live query does
+        self.runtime.observed(&self.window);
+        Ok(actual)
     }
     fn restrict_automatic_correction(&mut self) {
         self.runtime.input_fence.automatic_correction_blocked = true;
@@ -275,16 +278,29 @@ impl BringHereHost for Fake {
     ) -> Result<Option<Instant>, HostError> {
         assert!(self.runtime.input_fence.automatic_correction_blocked);
         assert!(self.fence_settled());
-        if self.now + CONFIRMATION_TIMEOUT > deadline {
-            return Ok(None);
-        }
-        *dispatched = true;
-        self.step("correct")?;
-        if !self.refuse_correction {
+        let now = self.now;
+        // The server's answer to the request, if there is time for one.
+        let answer = if now + CONFIRMATION_TIMEOUT > deadline {
+            Ok(())
+        } else {
+            self.step("correct")
+        };
+        let window = &mut self.window;
+        let sent = here_correct_with(
+            &mut self.runtime,
+            target,
+            deadline,
+            dispatched,
+            |target, deadline, mark| {
+                let send = |_, _| Ok(());
+                window.correct_position_with(target, deadline, mark, || now, send, |()| answer)
+            },
+        )?;
+        let sent = self.runtime.corrected(target, sent);
+        if sent.is_some() && !self.refuse_correction {
             self.actual = Rect::new(target.x, target.y, 160, 160);
         }
-        self.runtime.body = BodyAvailability::Validating;
-        Ok(Some(self.now + CONFIRMATION_TIMEOUT))
+        Ok(sent.map(|_| self.now + CONFIRMATION_TIMEOUT))
     }
     fn enable(
         &mut self,
@@ -296,7 +312,7 @@ impl BringHereHost for Fake {
         self.step("enable")?;
         let shape = self.step("shape");
         self.window.confirmed_origin = actual.origin();
-        self.window.cancel_in_flight_moves();
+        self.runtime.settle_window(&mut self.window);
         self.runtime.body = BodyAvailability::Ready;
         self.runtime.restore_visibility_input_with(
             &self.window,
@@ -2389,14 +2405,14 @@ pub(crate) mod recover_tests {
     use control::{RecoverPhase, Visibility};
     use std::cell::{Cell, RefCell};
 
-    struct Host {
-        here: Fake,
+    pub(super) struct Host {
+        pub(super) here: Fake,
         layer_changes: bool,
         mutations: Vec<Mutation>,
         fail_before_cookie: Option<&'static str>,
     }
     impl Host {
-        fn new(remote: bool, minimized: bool, layer: L) -> Self {
+        pub(super) fn new(remote: bool, minimized: bool, layer: L) -> Self {
             Self {
                 here: Fake::new(remote, minimized, layer),
                 layer_changes: true,
@@ -2427,7 +2443,7 @@ pub(crate) mod recover_tests {
         fn run(&mut self, op: &mut ActiveOperation) -> Option<control::OperationResult> {
             service_recover_with(op, self).unwrap()
         }
-        fn restored(&mut self) {
+        pub(super) fn restored(&mut self) {
             self.here.current.minimized = false;
             self.here.current.transitional = false;
         }
@@ -2569,7 +2585,7 @@ pub(crate) mod recover_tests {
             }
             let shape = self.here.step("shape");
             self.here.window.confirmed_origin = input.geometry.origin();
-            self.here.window.cancel_in_flight_moves();
+            self.here.runtime.settle_window(&mut self.here.window);
             self.here.runtime.body = BodyAvailability::Ready;
             self.here.runtime.restore_visibility_input_with(
                 &self.here.window,
@@ -6064,3 +6080,6 @@ fn daily_send_lost_reply_still_saves_once_before_next_action() {
     assert!(!h.runtime.preferences.as_ref().unwrap().needs_save());
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
+
+#[path = "owner_correction_tests.rs"]
+mod owner_correction_tests;

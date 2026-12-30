@@ -612,7 +612,8 @@ fn checked_owner() -> (
     let mut runtime = ProbeRuntime::with_presentation(
         presentation.initial_extent(),
         FrameTiming::new(Some(ms(300))),
-    );
+    )
+    .placed_at(Point::new(24, 55));
     runtime.body = BodyAvailability::Ready;
     runtime.animated_shape_limit = Some(262_140);
     let window = ManagedProbeWindow {
