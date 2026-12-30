@@ -908,7 +908,7 @@ fn undeclared_attention_is_free_and_never_asks() {
     assert!(refused.is_err());
     // The table that declares reactions leaves the declaration alone.
     let mut c = caps(attention());
-    let table = crate::direct::ReactionTable::new(vec![], None, true);
+    let table = crate::direct::ReactionTable::new(vec![], None, true, 0);
     if let Ok(table) = table {
         table.declare(&mut c);
         assert_eq!(c.attention, Some(attention()));

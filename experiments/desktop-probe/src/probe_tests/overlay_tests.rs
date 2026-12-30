@@ -40,6 +40,9 @@ const CAPS: Capabilities = Capabilities {
     },
     physical: crate::direct::Physical::NONE,
     attention: None,
+    regions: 0,
+    poke_regions: false,
+    pet_regions: false,
 };
 const LEFT: Command = Command::Walk(Point::new(-90, 0));
 

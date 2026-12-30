@@ -33,6 +33,8 @@ pub(super) struct LeftClick {
     /// The press interrupted a walk, routine action, flight or landing and
     /// consumes the click.
     pub(super) interrupted_action: bool,
+    /// Where she was pressed, if a rule depends on it.
+    pub(super) region: direct::TouchRegion,
 }
 
 /// A stationary release pokes iff its press interrupted nothing and the
@@ -77,6 +79,7 @@ impl ProbeRuntime {
         now: impl Fn() -> Instant,
         query_origin: impl FnOnce(&Self, &ManagedProbeWindow) -> Result<Point, HostError>,
         grab: impl FnOnce(&ManagedProbeWindow, u32) -> Result<(GrabStatus, u64), HostError>,
+        presenter: Option<&dyn direct::Presenter>,
     ) -> Result<(), HostError> {
         if event.response_type & 0x80 != 0 {
             return Ok(());
@@ -102,7 +105,7 @@ impl ProbeRuntime {
             .as_ref()
             .is_some_and(intentional::Intentional::press_interrupts)
             || self.flight.is_some();
-        self.left_click = None;
+        self.forget_click();
         self.throw = None;
         // Caught with a step still outstanding, she is about to be there.
         let caught = (self.flight.is_some() && !window.in_flight_moves.is_empty())
@@ -131,16 +134,30 @@ impl ProbeRuntime {
                         .acquire_with(CaptureOwner::BodyLeft, || grab(window, time))?;
                     if status == GrabStatus::SUCCESS {
                         self.interaction.on_grab_acquired();
+                        self.safety.acquired(now());
+                        self.final_target = None;
+                        // No picture can be returned in here, so this is still
+                        // the one that was pressed.
+                        let region = match (presenter, self.intent.as_ref()) {
+                            (Some(presenter), Some(intent)) if !interrupted_action => {
+                                let pixel = [event.event_x.into(), event.event_y.into()];
+                                intent.region_of_click(presenter, pixel)?
+                            }
+                            _ => direct::TouchRegion::Unavailable,
+                        };
                         self.left_click = Some(LeftClick {
                             press_time: event.time,
                             interrupted_action,
+                            region,
                         });
-                        self.safety.acquired(now());
-                        self.final_target = None;
-                        println!("[INPUT] Left gesture captured");
+                        same!(Out, "[INPUT] Left gesture captured");
                     } else {
                         self.interaction.on_grab_denied();
-                        eprintln!("[WARN] Pointer capture denied: {status:?}");
+                        kept!(
+                            Err,
+                            Kept::CaptureDenied(status),
+                            "[WARN] Pointer capture denied: {status:?}"
+                        );
                     }
                 }
             }
@@ -155,7 +172,7 @@ impl ProbeRuntime {
                     }
                     self.pointer.track_automatic_right()?;
                     self.safety.acquired(now());
-                    println!("[INPUT] Right opening gesture pending");
+                    same!(Out, "[INPUT] Right opening gesture pending");
                 }
             }
         }
@@ -213,8 +230,23 @@ impl ProbeRuntime {
         let mut resolve = direct::reaction_resolver(presenter);
         self.intent
             .as_mut()
-            .map(|intent| intent.admit(Command::Poke, ActionOrigin::Click, host, &mut resolve))
+            .map(|intent| intent.admit_click(click.region, host, &mut resolve, crate::clock::now()))
             .transpose()
+    }
+
+    /// A press exists only until it is released, becomes a drag or is given up.
+    pub(super) fn forget_click(&mut self) {
+        self.left_click = None;
+    }
+
+    /// The safety net under `forget_click`, once in every owner turn.
+    pub(super) fn expire_click(&mut self) {
+        if !matches!(
+            self.interaction.state(),
+            InteractionState::LeftPressed { .. }
+        ) {
+            self.forget_click();
+        }
     }
 
     pub(super) fn reset_pet_stroke(&mut self) {
@@ -421,7 +453,7 @@ impl ProbeRuntime {
         let slow = stroke.recognized() == Some(Stroke::Slow);
         let intent = self.intent.as_mut().expect("stroke enabled");
         let outcome = if slow {
-            intent.admit_slow_stroke(host, &mut resolve, Instant::now())?
+            intent.admit_slow_stroke(host, &mut resolve, crate::clock::now())?
         } else {
             intent.admit(Command::Pet, ActionOrigin::Stroke, host, &mut resolve)?
         };
@@ -517,7 +549,7 @@ impl ProbeRuntime {
         let active = self.interaction.active_button();
         if active != previous {
             if active.is_some() {
-                self.safety.acquired(Instant::now());
+                self.safety.acquired(crate::clock::now());
             } else {
                 self.safety.clear();
             }

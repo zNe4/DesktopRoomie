@@ -260,7 +260,13 @@ fn with_blocked<T>(signal: c_int, action: impl FnOnce() -> io::Result<T>) -> io:
     }
 }
 
+/// Every line about her actions.
 pub(crate) fn diagnostic(message: std::fmt::Arguments<'_>) {
+    loud!(Action, "[INTENT] {message}");
+}
+
+/// Only for the sink. A job in the background is never stopped by it.
+pub(crate) fn write_action(line: std::fmt::Arguments<'_>) {
     use std::io::Write;
     let stderr = std::io::stderr();
     // SAFETY: observation of the process-owned stderr descriptor.
@@ -268,11 +274,11 @@ pub(crate) fn diagnostic(message: std::fmt::Arguments<'_>) {
         && unsafe { isatty(stderr.as_raw_fd()) } == 1
     {
         if foreground(stderr.as_raw_fd()) {
-            let _ = with_blocked(SIGTTOU, || writeln!(stderr.lock(), "[INTENT] {message}"));
+            let _ = with_blocked(SIGTTOU, || writeln!(stderr.lock(), "{line}"));
         }
     } else {
         // Use the existing stderr stream. An I/O error does not fail the owner.
-        let _ = writeln!(stderr.lock(), "[INTENT] {message}");
+        let _ = writeln!(stderr.lock(), "{line}");
     }
 }
 

@@ -15,6 +15,12 @@ its [lifecycle](../experiments/desktop-probe/src/contact/tests.rs) and
 How she [answers that hand](../experiments/desktop-probe/src/touch.rs), where a performance declares it, has
 [tests of its own](../experiments/desktop-probe/src/contact/touch_tests.rs), and a synthetic presenter draws it in the
 [conformance tests](../experiments/desktop-probe/src/probe_tests/conformance_tests.rs).
+A Poke can depend on [where she is clicked](../experiments/desktop-probe/src/region.rs). The presenter answers one question about
+one point, and the [press tests](../experiments/desktop-probe/src/probe_tests/region_runtime_tests.rs) follow that answer until it is
+discarded. Such a character runs quietly: every line goes through [one sink](../experiments/desktop-probe/src/diagnostics.rs), whose
+[closed list](../experiments/desktop-probe/src/probe_tests/diagnostics_tests.rs) is checked against the source, and
+[runs that differ only in the place](../experiments/desktop-probe/src/probe_tests/quiet_run_tests.rs) must write the same bytes.
+A new line on the direct path uses `loud!`, unless the owner extends the closed list.
 
 Use these entry points to find the implementation and its existing checks. The
 [architecture](ARCHITECTURE.md), [invariants](INVARIANTS.md) and [mission records](INDEX.md)

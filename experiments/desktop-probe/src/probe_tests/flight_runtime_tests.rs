@@ -15,6 +15,9 @@ impl std::ops::Add<(i32, i32)> for Point {
     }
 }
 
+#[path = "quiet_run_tests.rs"]
+mod quiet_run_tests;
+
 const ROOT: Size = Size::new(3000, 2000);
 const BOUNDS: ValidOriginBounds = ValidOriginBounds::new(0, 840, 0, 640);
 const PERIOD: Duration = Duration::from_millis(16);
@@ -46,6 +49,9 @@ fn caps(physical: Physical) -> Capabilities {
         pose_transitions: direct::PoseTransitions::NONE,
         physical,
         attention: None,
+        regions: 0,
+        poke_regions: false,
+        pet_regions: false,
     }
 }
 
@@ -207,6 +213,7 @@ impl Rig {
                 || now,
                 |_, w| Ok(w.confirmed_origin()),
                 |_, _| Ok((x11rb::protocol::xproto::GrabStatus::SUCCESS, 1)),
+                None,
             )
             .unwrap();
         if self.r.wants_throw() {

@@ -1,6 +1,7 @@
 use super::*;
 use crate::intentional::Facing;
 use crate::overlay::{OverlayHandle, OverlayTiming};
+use crate::region::{RegionHandle, TouchRegion};
 use ReactionOrigin::{Click, Developer, Popup, Routine, Stroke};
 use ReactionPosture::{Sitting, Standing};
 use ReactionTrigger::{IdleCue, Pet, Poke};
@@ -24,6 +25,7 @@ fn rule(trigger: ReactionTrigger, handle: u32, weight: u32) -> ReactionRule {
         weight,
         cooldown: Duration::from_millis(u64::from(handle)),
         effect: ReactionEffect::Performance(play(handle)),
+        region: None,
     }
 }
 
@@ -53,11 +55,12 @@ fn at(posture: ReactionPosture, origin: ReactionOrigin, channels: u8) -> Reactio
         origin,
         channels: ChannelMask(channels),
         slow_stroke: false,
+        region: Default::default(),
     }
 }
 
 fn table(rules: &[ReactionRule]) -> ReactionTable {
-    ReactionTable::new(rules.to_vec(), Some(play(9)), true).unwrap()
+    ReactionTable::new(rules.to_vec(), Some(play(9)), true, 0).unwrap()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -200,7 +203,7 @@ fn the_bound_pet_answers_only_standing_and_only_without_pet_rules() {
 #[test]
 fn declared_flags_say_what_each_context_can_select() {
     let flags = |rules: &[ReactionRule], pet: bool, can_sit| {
-        let table = ReactionTable::new(rules.to_vec(), pet.then(|| play(9)), can_sit).unwrap();
+        let table = ReactionTable::new(rules.to_vec(), pet.then(|| play(9)), can_sit, 0).unwrap();
         let mut caps = Capabilities::IDLE;
         table.declare(&mut caps);
         assert!(caps.reactions);
@@ -259,7 +262,7 @@ fn declared_flags_say_what_each_context_can_select() {
 
 #[test]
 fn a_table_the_host_could_not_honor_is_refused() {
-    let refused = |rule| ReactionTable::new(vec![rule], None, true).is_err();
+    let refused = |rule| ReactionTable::new(vec![rule], None, true, 0).is_err();
     let good = rule(Poke, 1, MAX_REACTION_WEIGHT);
     assert!(!refused(good) && !refused(overlays(Poke, &[7, 0])));
     let long = |duration| ReactionPerformance {
@@ -302,12 +305,169 @@ fn a_table_the_host_could_not_honor_is_refused() {
         }
     }
     let count = |count: u32| vec![good; count as usize];
-    assert!(ReactionTable::new(count(MAX_REACTION_RULES), None, true).is_ok());
+    assert!(ReactionTable::new(count(MAX_REACTION_RULES), None, true, 0).is_ok());
     for bad in [0, MAX_REACTION_RULES + 1] {
-        assert!(ReactionTable::new(count(bad), None, true).is_err());
+        assert!(ReactionTable::new(count(bad), None, true, 0).is_err());
     }
     // An unplayable bound pet matters only while it can answer.
     let pet = Some(long(Duration::ZERO));
-    assert!(ReactionTable::new(vec![good], pet, true).is_err());
-    assert!(ReactionTable::new(vec![rule(Pet, 1, 1)], pet, true).is_ok());
+    assert!(ReactionTable::new(vec![good], pet, true, 0).is_err());
+    assert!(ReactionTable::new(vec![rule(Pet, 1, 1)], pet, true, 0).is_ok());
+}
+
+fn places(named: u32, elsewhere: bool) -> Option<RegionSet> {
+    Some(RegionSet { named, elsewhere })
+}
+
+#[test]
+fn a_rule_by_place_answers_only_its_places_and_only_a_hand() {
+    let table = ReactionTable::new(
+        vec![
+            ReactionRule {
+                region: places(0b01, false),
+                ..rule(Poke, 1, 1)
+            },
+            ReactionRule {
+                region: places(0b10, true),
+                ..rule(Poke, 2, 3)
+            },
+            // No place: it answers every click, with no priority below the others.
+            rule(Poke, 3, 2),
+            ReactionRule {
+                region: places(0b11, true),
+                ..rule(Pet, 4, 1)
+            },
+        ],
+        None,
+        true,
+        2,
+    )
+    .unwrap();
+    let ask = |trigger, origin, region| {
+        let ctx = ReactionContext {
+            region,
+            ..at(Standing, origin, 0)
+        };
+        let picks: Vec<_> = (0..6)
+            .map(|seed| pick(&table, trigger, ctx, seed, &[]))
+            .collect();
+        let candidates = table.candidates(trigger, ctx);
+        (candidates, picks)
+    };
+    let region = |index| TouchRegion::Region(RegionHandle(index));
+    let rules = |list: &[usize]| ReactionCandidates::Rules(list.to_vec());
+    let of = |list: [u32; 6]| list.map(Rule).to_vec();
+    // Weights 1 and 2, then 3 and 2, by the same seeds as ever.
+    assert_eq!(
+        ask(Poke, Click, region(0)),
+        (rules(&[0, 2]), of([0, 2, 2, 0, 2, 2]))
+    );
+    let second = (rules(&[1, 2]), of([1, 1, 1, 2, 2, 1]));
+    assert_eq!(ask(Poke, Click, region(1)), second);
+    assert_eq!(ask(Poke, Click, TouchRegion::Elsewhere), second);
+    // It cannot be told, or there is no hand: only the rule without a place.
+    let plain = (rules(&[2]), of([2; 6]));
+    assert_eq!(ask(Poke, Click, TouchRegion::Unavailable), plain);
+    for place in [region(0), region(1), TouchRegion::Elsewhere] {
+        assert_eq!(ask(Poke, Developer, place), plain);
+        assert_eq!(ask(Pet, Popup, place).0, rules(&[]));
+        assert_eq!(ask(Pet, Developer, place).0, rules(&[]));
+        assert_eq!(ask(Pet, Stroke, place).0, rules(&[3]));
+    }
+    // A handle that no presenter may give matches nothing, also not by overflow.
+    assert_eq!(ask(Poke, Click, region(32)).0, rules(&[2]));
+}
+
+#[test]
+fn impossible_places_are_refused_and_the_flags_name_what_can_answer() {
+    let new = |trigger, origin, region, regions| {
+        let rule = ReactionRule {
+            origin,
+            region,
+            ..rule(trigger, 1, 1)
+        };
+        ReactionTable::new(vec![rule], None, false, regions)
+    };
+    for (region, regions, good) in [
+        (None, 0, true),
+        (None, 32, true),
+        (None, 33, false),
+        (places(1, false), 1, true),
+        (places(0, true), 1, true),
+        (places(u32::MAX, true), 32, true),
+        (places(1 << 31, false), 32, true),
+        // Nothing named, not declared, or no list at all.
+        (places(0, false), 1, false),
+        (places(0b10, false), 1, false),
+        (places(1 << 31, false), 31, false),
+        (places(1, false), 0, false),
+        (places(0, true), 0, false),
+    ] {
+        for origin in [None, Some(Click)] {
+            let built = new(Poke, origin, region, regions);
+            assert_eq!(built.is_ok(), good, "{region:?} of {regions}");
+        }
+    }
+    let one = places(1, false);
+    for (trigger, origin, good) in [
+        (Poke, Some(Developer), false),
+        (Pet, None, true),
+        (Pet, Some(Stroke), true),
+        (Pet, Some(Popup), false),
+        (Pet, Some(Developer), false),
+        (IdleCue, None, false),
+        (IdleCue, Some(Routine), false),
+    ] {
+        assert_eq!(
+            new(trigger, origin, one, 1).is_ok(),
+            good,
+            "{trigger:?} {origin:?}"
+        );
+    }
+
+    let flags = |rules: Vec<ReactionRule>, can_sit, regions| {
+        let mut caps = Capabilities::IDLE;
+        let table = ReactionTable::new(rules, None, can_sit, regions).unwrap();
+        table.declare(&mut caps);
+        assert_eq!(caps.regions, regions);
+        caps
+    };
+    let poke = |region, posture| ReactionRule {
+        region,
+        posture,
+        ..rule(Poke, 1, 1)
+    };
+    // Regions alone, or rules without a place, change nothing.
+    let caps = flags(vec![poke(None, None)], false, 4);
+    assert!(!caps.by_place() && caps.validate().is_ok());
+    let caps = flags(vec![poke(one, None)], false, 4);
+    assert!(caps.poke_regions && !caps.pet_regions && caps.validate().is_ok());
+    // She never sits, so it can never answer.
+    assert!(!flags(vec![poke(one, Some(Sitting))], false, 4).by_place());
+    assert!(flags(vec![poke(one, Some(Sitting))], true, 4).poke_regions);
+    let pet = ReactionRule {
+        region: one,
+        ..rule(Pet, 1, 1)
+    };
+    let caps = flags(vec![pet], true, 4);
+    // Her menu has no place, so such a rule offers no Pet there.
+    assert!(caps.stroke_pet && caps.pet_regions && !caps.poke_regions);
+    assert!(!caps.standing_pet && !caps.seated_pet);
+    // Strokes have no place yet: refused, not silently without an answer.
+    assert!(caps
+        .validate()
+        .unwrap_err()
+        .to_string()
+        .contains("not supported yet"));
+
+    let caps = |regions, poke_regions, reactions| Capabilities {
+        regions,
+        poke_regions,
+        reactions,
+        ..Capabilities::IDLE
+    };
+    assert!(caps(32, false, false).validate().is_ok());
+    assert!(caps(33, false, false).validate().is_err());
+    assert!(caps(0, true, true).validate().is_err());
+    assert!(caps(1, true, false).validate().is_err());
 }

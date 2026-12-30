@@ -352,6 +352,7 @@ fn admitted_left_press_retires_movement_before_live_grab_and_preserves_stationar
             || now + PERIOD,
             |_, _| panic!("chord must not query origin"),
             |_, _| panic!("chord must not acquire"),
+            None,
         )
         .unwrap();
     assert_eq!(runtime.final_target, Some(old_target));
@@ -380,6 +381,7 @@ fn admitted_left_press_retires_movement_before_live_grab_and_preserves_stationar
                 assert_eq!(time, event.time);
                 Ok((GrabStatus::SUCCESS, 1))
             },
+            None,
         )
         .unwrap();
     assert!(matches!(
@@ -437,6 +439,7 @@ fn admitted_right_press_survives_retired_deadline_through_popup_and_full_cancel(
             || now + PERIOD,
             |_, _| panic!("right press must not query origin"),
             |_, _| panic!("right press tracks an automatic capture"),
+            None,
         )
         .unwrap();
     assert!(!runtime.ground_owns_motion());
@@ -527,6 +530,7 @@ fn plane_with_or_without_overrides_has_no_autonomous_placement_interest() {
                 || now + PERIOD,
                 |_, _| Ok(origin),
                 |_, _| Ok((GrabStatus::SUCCESS, 1)),
+                None,
             )
             .unwrap();
         let motion = Point::new(145, 150);
@@ -595,6 +599,7 @@ fn late_historical_notification_and_unconfirmed_clicks_do_not_rearm_inhibited_gr
                         1,
                     ))
                 },
+                None,
             )
             .unwrap();
         if disposition != "denied" {
@@ -709,6 +714,7 @@ fn denied_and_nonadmitted_presses_have_distinct_ground_effects() {
                 || now + PERIOD,
                 |_, _| panic!("nonadmitted press must not query origin"),
                 |_, _| panic!("nonadmitted press must not acquire"),
+                None,
             )
             .unwrap();
         assert!(runtime.ground_owns_motion());
@@ -731,6 +737,7 @@ fn denied_and_nonadmitted_presses_have_distinct_ground_effects() {
                 assert!(window.in_flight_moves.is_empty());
                 Ok((GrabStatus::ALREADY_GRABBED, 1))
             },
+            None,
         )
         .unwrap();
     assert!(runtime.interaction.is_idle());
@@ -903,6 +910,9 @@ fn enable_intent(runtime: &mut ProbeRuntime) {
             pose_channels: direct::PoseChannels::NONE,
             physical: crate::direct::Physical::NONE,
             attention: None,
+            regions: 0,
+            poke_regions: false,
+            pet_regions: false,
         },
         0,
     ));
@@ -1262,6 +1272,9 @@ fn semantic_redundant_layout_retention_requires_a_walk_and_settled_obligations()
                 pose_channels: direct::PoseChannels::NONE,
                 physical: crate::direct::Physical::NONE,
                 attention: None,
+                regions: 0,
+                poke_regions: false,
+                pet_regions: false,
             },
             0,
         ));
@@ -1346,6 +1359,7 @@ fn daily_pause_retires_late_step_preserves_drag_allows_pet_and_resumes_fresh() {
         || later,
         |_, window| Ok(window.confirmed_origin()),
         |_, _| Ok((GrabStatus::SUCCESS, 1)),
+        None,
     )
     .unwrap();
     let origin = w.confirmed_origin();
@@ -1411,6 +1425,9 @@ fn daily_pause_retires_late_step_preserves_drag_allows_pet_and_resumes_fresh() {
             pose_channels: direct::PoseChannels::NONE,
             physical: crate::direct::Physical::NONE,
             attention: None,
+            regions: 0,
+            poke_regions: false,
+            pet_regions: false,
         },
         0,
     );
@@ -1581,6 +1598,9 @@ fn physical_fall_cuts_authored_transitions_except_an_active_held_release() {
             },
             physical: crate::direct::Physical::NONE,
             attention: None,
+            regions: 0,
+            poke_regions: false,
+            pet_regions: false,
         };
         runtime.intent =
             Some(Intentional::new(Some(100.), PERIOD, caps.clone(), 0).with_transitions(duration));

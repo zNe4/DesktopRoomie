@@ -312,7 +312,8 @@ impl ProbeRuntime {
                 requested,
                 confirmed,
             } => {
-                eprintln!(
+                loud!(
+                    Err,
                     "[WARN] WM adjusted movement: requested {requested}, confirmed {confirmed}"
                 );
                 let reason = "WM movement mismatch";
@@ -351,7 +352,8 @@ impl ProbeRuntime {
         {
             self.confirm_ordinary_movement(live, now())?;
         } else {
-            eprintln!(
+            loud!(
+                Err,
                 "[WARN] Movement confirmation mismatch: requested {}, confirmed {live}; cancelling",
                 window.requested_origin()
             );

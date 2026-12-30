@@ -95,9 +95,12 @@ impl ManagedProbeWindow {
         match body.map(conn) {
             Ok(sequence) => Ok((body, sequence)),
             Err(error) => {
-                eprintln!("[ERROR] Window mapping failed: {error}");
+                loud!(Err, "[ERROR] Window mapping failed: {error}");
                 if let Err(cleanup) = body.destroy(conn) {
-                    eprintln!("[ERROR] Partial window initialization cleanup: {cleanup}");
+                    loud!(
+                        Err,
+                        "[ERROR] Partial window initialization cleanup: {cleanup}"
+                    );
                 }
                 Err(error)
             }
@@ -153,12 +156,12 @@ impl ManagedProbeWindow {
             Ok(())
         })();
         if let Err(error) = creation {
-            eprintln!("[ERROR] Window creation failed: {error}");
+            loud!(Err, "[ERROR] Window creation failed: {error}");
             if let Err(cleanup) = cleanup_all([Box::new(|| {
                 conn.free_colormap(colormap)?.check()?;
                 Ok(())
             })]) {
-                eprintln!("[ERROR] Partial window creation cleanup: {cleanup}");
+                loud!(Err, "[ERROR] Partial window creation cleanup: {cleanup}");
             }
             return Err(error);
         }
@@ -284,9 +287,12 @@ impl ManagedProbeWindow {
                 ..probe
             }),
             Err(error) => {
-                eprintln!("[ERROR] Window initialization failed: {error}");
+                loud!(Err, "[ERROR] Window initialization failed: {error}");
                 if let Err(cleanup) = probe.destroy(conn) {
-                    eprintln!("[ERROR] Partial window initialization cleanup: {cleanup}");
+                    loud!(
+                        Err,
+                        "[ERROR] Partial window initialization cleanup: {cleanup}"
+                    );
                 }
                 Err(error)
             }
@@ -1793,6 +1799,9 @@ mod held_reconciliation {
                 pose_channels: crate::direct::PoseChannels::NONE,
                 physical: crate::direct::Physical::NONE,
                 attention: None,
+                regions: 0,
+                poke_regions: false,
+                pet_regions: false,
             };
             let dt = Duration::from_millis(7);
             runtime.intent = Some(crate::intentional::Intentional::new(Some(1.), dt, caps, 0));

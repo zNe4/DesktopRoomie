@@ -11,6 +11,7 @@ use x11rb::protocol::xproto::{
 
 pub mod destination;
 
+use crate::diagnostics::{Fault, Kept};
 pub use crate::geometry::Rect;
 use crate::geometry::Size;
 type HostError = Box<dyn std::error::Error>;
@@ -133,7 +134,10 @@ fn query_layout(
         .reply()?;
     let desktop_workarea = parse_workarea(&property, current_desktop)?;
     if desktop_workarea.is_none() {
-        eprintln!("[WARN] _NET_WORKAREA absent; using selected-monitor bounds");
+        same!(
+            Err,
+            "[WARN] _NET_WORKAREA absent; using selected-monitor bounds"
+        );
     }
     let usable_area = intersect_workarea(&monitor, desktop_workarea)?;
     let mut others: Vec<Rect> = monitors
@@ -170,7 +174,7 @@ fn query_layout(
 fn parse_current_desktop(property: &GetPropertyReply, strict: bool) -> Result<u32, HostError> {
     match cardinal_values(property)? {
         None if !strict => {
-            eprintln!("[WARN] _NET_CURRENT_DESKTOP absent; using desktop 0");
+            same!(Err, "[WARN] _NET_CURRENT_DESKTOP absent; using desktop 0");
             Ok(0)
         }
         None => Err(LayoutPending("Malformed _NET_CURRENT_DESKTOP".into()).into()),
@@ -251,7 +255,8 @@ pub(crate) fn monitor_refresh(
     }
     let (rate, fallback, conflicting) = refresh_choice(&rates);
     if fallback || conflicting {
-        eprintln!(
+        same!(
+            Err,
             "[DIRECT] Retained monitor 0x{:x} rate={rate:.6} Hz fallback={fallback} active_output_rates={rates:?}",
             monitor.name_atom,
         );
@@ -263,7 +268,11 @@ fn available_mode_reply<T>(reply: Result<T, ReplyError>) -> Result<Option<T>, Ho
     match reply {
         Ok(reply) => Ok(Some(reply)),
         Err(ReplyError::X11Error(error)) => {
-            eprintln!("[DIRECT] RandR mode data unavailable: {error:?}");
+            kept!(
+                Err,
+                Kept::Failed("[DIRECT] RandR mode data unavailable", Fault::X11Io),
+                "[DIRECT] RandR mode data unavailable: {error:?}"
+            );
             Ok(None)
         }
         Err(error) => Err(error.into()),
@@ -478,7 +487,7 @@ fn answered<T>(reply: Result<T, ReplyError>) -> Result<Option<T>, HostError> {
     match reply {
         Ok(reply) => Ok(Some(reply)),
         Err(ReplyError::X11Error(error)) => {
-            eprintln!("[Flight] layout unavailable: {error:?}");
+            loud!(Err, "[Flight] layout unavailable: {error:?}");
             Ok(None)
         }
         Err(error) => Err(error.into()),

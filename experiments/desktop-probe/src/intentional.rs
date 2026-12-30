@@ -12,6 +12,7 @@ use crate::overlay::{
     ChannelMask, OverlaySamples, Overlays, PoseChannels, ResolvedOverlays, MAX_OVERLAY_CHANNELS,
 };
 use crate::reaction::{MAX_REACTION_COOLDOWN, MAX_REACTION_DURATION, MAX_REACTION_RULES};
+use crate::region::{TouchRegion, MAX_REGIONS};
 use crate::touch::{Canvas, Hand, Stroked, Touch, TouchResponse, TouchSample};
 use crate::transition::{Committed, PoseLeaf, Track, Transition, TransitionExpr};
 use crate::HostError;
@@ -79,6 +80,13 @@ pub enum ReactionOrigin {
     Routine,
 }
 
+/// What only a hand on her can add to a request.
+#[derive(Clone, Copy, Default)]
+struct ByHand {
+    slow_stroke: bool,
+    region: TouchRegion,
+}
+
 /// Host-owned context supplied to the presenter's pure reaction resolver.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReactionContext {
@@ -91,6 +99,8 @@ pub struct ReactionContext {
     /// Only the slow rule recognized this stroke, so only a performance whose
     /// [`Sustain::slow_strokes`] is set may answer.
     pub slow_stroke: bool,
+    /// Where she was touched. `Unavailable` for a request without a place.
+    pub region: TouchRegion,
 }
 
 /// Opaque presenter-issued handle to an admitted finite performance.
@@ -466,6 +476,15 @@ pub struct Capabilities {
     /// How she looks at the desktop cursor. Absent: the host never asks where
     /// the cursor is on her behalf.
     pub attention: Option<AttentionCapabilities>,
+    /// Length of the presenter's list of regions, at most [`crate::direct::MAX_REGIONS`].
+    /// Regions alone change nothing.
+    pub regions: u8,
+    /// A `Poke` rule depends on the place of the click. Only then does the host
+    /// ask [`crate::direct::Presenter::region_at`], and her run is quiet: her
+    /// actions are not logged.
+    pub poke_regions: bool,
+    /// A `Pet` rule depends on the place of the stroke. Not supported yet.
+    pub pet_regions: bool,
 }
 
 /// The optional animations between standing and sitting. Without one, that
@@ -498,7 +517,15 @@ impl Capabilities {
         pose_transitions: PoseTransitions::NONE,
         physical: Physical::NONE,
         attention: None,
+        regions: 0,
+        poke_regions: false,
+        pet_regions: false,
     };
+
+    /// Whether any reaction depends on where she is touched.
+    pub fn by_place(&self) -> bool {
+        self.poke_regions || self.pet_regions
+    }
 
     pub(crate) fn validate(&self) -> Result<(), HostError> {
         let spring = |s: &Spring| (0.5..=6.).contains(&s.hz) && (0.25..=1.).contains(&s.damping);
@@ -533,6 +560,16 @@ impl Capabilities {
                 || self.stroke_pet)
         {
             return Err("Reaction capabilities require reaction resolution".into());
+        }
+        if self.regions > MAX_REGIONS {
+            return Err("Too many regions".into());
+        }
+        if self.by_place() && (self.regions == 0 || !self.reactions) {
+            return Err("Reactions by place require regions and reaction resolution".into());
+        }
+        // Strokes carry no place yet, so such a rule could never answer.
+        if self.pet_regions {
+            return Err("Petting by place is not supported yet".into());
         }
         if self.sustained_pet && !self.stroke_pet {
             return Err("Sustained petting requires stroke petting".into());
@@ -1034,7 +1071,7 @@ impl Intentional {
         self.planned = source;
         self.planned_track = self.track(source.pose);
         self.planned_exit_ms = self.capabilities.transitions_of(source.pose).exit_ms;
-        self.returned(source, Duration::ZERO, Instant::now())
+        self.returned(source, Duration::ZERO, crate::clock::now())
     }
 }
 
@@ -1473,7 +1510,7 @@ impl Intentional {
         host: Admission,
         resolve: &mut ReactionResolver<'_>,
     ) -> Result<AdmitOutcome, HostError> {
-        self.admit_at(command, origin, host, resolve, Instant::now())
+        self.admit_at(command, origin, host, resolve, crate::clock::now())
     }
 
     /// A `Pet` by a stroke that only the slow rule recognized. If it is refused,
@@ -1484,7 +1521,38 @@ impl Intentional {
         resolve: &mut ReactionResolver<'_>,
         now: Instant,
     ) -> Result<AdmitOutcome, HostError> {
-        self.request(Command::Pet, ActionOrigin::Stroke, host, resolve, now, true)
+        let hand = ByHand {
+            slow_stroke: true,
+            ..ByHand::default()
+        };
+        self.request(Command::Pet, ActionOrigin::Stroke, host, resolve, now, hand)
+    }
+
+    /// A `Poke` by a click on `region`. Nothing holds the region afterwards.
+    pub(crate) fn admit_click(
+        &mut self,
+        region: TouchRegion,
+        host: Admission,
+        resolve: &mut ReactionResolver<'_>,
+        now: Instant,
+    ) -> Result<AdmitOutcome, HostError> {
+        let hand = ByHand {
+            region,
+            ..ByHand::default()
+        };
+        self.request(Command::Poke, ActionOrigin::Click, host, resolve, now, hand)
+    }
+
+    /// The one question about a click, for a character with a rule that needs it.
+    pub(crate) fn region_of_click(
+        &self,
+        presenter: &dyn crate::direct::Presenter,
+        pixel: [i32; 2],
+    ) -> Result<TouchRegion, HostError> {
+        if !self.capabilities.poke_regions {
+            return Ok(TouchRegion::Unavailable);
+        }
+        crate::direct::ask_region(presenter, pixel, self.capabilities.regions)
     }
 
     /// Two-phase admission: admissibility, then at most one resolver call,
@@ -1497,7 +1565,7 @@ impl Intentional {
         resolve: &mut ReactionResolver<'_>,
         now: Instant,
     ) -> Result<AdmitOutcome, HostError> {
-        self.request(command, origin, host, resolve, now, false)
+        self.request(command, origin, host, resolve, now, ByHand::default())
     }
 
     fn request(
@@ -1507,7 +1575,10 @@ impl Intentional {
         host: Admission,
         resolve: &mut ReactionResolver<'_>,
         now: Instant,
-        slow_stroke: bool,
+        ByHand {
+            slow_stroke,
+            region,
+        }: ByHand,
     ) -> Result<AdmitOutcome, HostError> {
         let source = origin.label();
         if let Err(reason) = self.validate(command, origin, host) {
@@ -1531,6 +1602,7 @@ impl Intentional {
                     origin: origin.reaction(),
                     channels: self.available_channels(),
                     slow_stroke,
+                    region,
                 };
                 let seed = self.next_reaction_seed();
                 let cooldowns = &self.cooldowns;
@@ -1891,7 +1963,7 @@ impl Intentional {
         // Her answer fades with the blend, but no longer knows a hand.
         self.touch.forget_hand();
         if self.active.is_some() {
-            self.finish(Terminal::Cancelled(reason), Instant::now());
+            self.finish(Terminal::Cancelled(reason), crate::clock::now());
             self.restore(self.posture)?;
         } else if self.physical() {
             self.restore(Posture::Standing)?;
@@ -1902,7 +1974,7 @@ impl Intentional {
     pub(crate) fn fail_walk(&mut self, reason: &'static str) -> Result<(), HostError> {
         self.reject_deferred(reason);
         if self.walking() {
-            self.finish(Terminal::Failed(reason), Instant::now());
+            self.finish(Terminal::Failed(reason), crate::clock::now());
             self.restore(self.posture)?;
         }
         Ok(())
@@ -1938,7 +2010,7 @@ impl Intentional {
         let held = declared.ok_or("Unknown Held performance")?;
         let facing = self.facing();
         self.reject_deferred("held");
-        self.finish(Terminal::Cancelled("held"), Instant::now());
+        self.finish(Terminal::Cancelled("held"), crate::clock::now());
         self.overlays.clear();
         self.reset_touch();
         // One combined cut, including Back and interrupted release sources.
@@ -2034,7 +2106,7 @@ impl Intentional {
     }
     pub(crate) fn reset_standing(&mut self, reason: &'static str) -> Result<(), HostError> {
         self.reject_deferred(reason);
-        self.finish(Terminal::Cancelled(reason), Instant::now());
+        self.finish(Terminal::Cancelled(reason), crate::clock::now());
         self.clear_grip();
         // Set before and apart from selection: an already pending restoration
         // is reused without selecting again, and must lose its blend too.
@@ -2198,7 +2270,7 @@ impl Intentional {
             } else {
                 Terminal::Cancelled("owner closing")
             },
-            Instant::now(),
+            crate::clock::now(),
         );
     }
 
@@ -2494,6 +2566,9 @@ mod tests {
         pose_channels: PoseChannels::NONE,
         physical: crate::direct::Physical::NONE,
         attention: None,
+        regions: 0,
+        poke_regions: false,
+        pet_regions: false,
     };
 
     fn host(origin: Point) -> Admission {
@@ -3122,7 +3197,8 @@ mod tests {
                 ground: false,
                 origin: ReactionOrigin::Developer,
                 channels: ChannelMask::NONE,
-                slow_stroke: false
+                slow_stroke: false,
+                region: Default::default(),
             }
         );
         assert!(cooling.is_empty());

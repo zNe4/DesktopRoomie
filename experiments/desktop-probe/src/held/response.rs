@@ -130,7 +130,7 @@ impl Motion {
             next.response.samples[i] = match pair.map(fixed) {
                 [Some(z), Some(v)] => [z, v],
                 _ => {
-                    eprintln!("[Held] reset unrepresentable spring {i}");
+                    loud!(Err, "[Held] reset unrepresentable spring {i}");
                     *pair = [0.; 2];
                     [0; 2]
                 }

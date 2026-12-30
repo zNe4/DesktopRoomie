@@ -482,6 +482,7 @@ fn rich() -> Synthetic {
         weight: 1,
         cooldown: ms(600_000),
         effect,
+        region: None,
     };
     let mut glow = [None; MAX_OVERLAY_CHANNELS];
     glow[0] = Some(ResolvedOverlay {
@@ -527,7 +528,7 @@ fn rich() -> Synthetic {
         },
         ..Capabilities::IDLE
     };
-    let table = ReactionTable::new(rules, Some(play(PET)), true).unwrap();
+    let table = ReactionTable::new(rules, Some(play(PET)), true, 0).unwrap();
     Synthetic::new(caps, Some(table))
 }
 
@@ -720,9 +721,10 @@ fn pickups_choose_from_two_performances_and_leave_the_reactions_alone() {
             weight: 1,
             cooldown: Duration::ZERO,
             effect,
+            region: None,
         };
         let rules = vec![rule(play(PET)), rule(play(POKED))];
-        let table = ReactionTable::new(rules, None, true).unwrap();
+        let table = ReactionTable::new(rules, None, true, 0).unwrap();
         Synthetic::new(rich().caps, Some(table))
     };
     let clicks = |pickups: usize| {
@@ -789,8 +791,9 @@ fn a_petted_presenter_only_sees_phases_of_its_own_performance() {
             weight: 1,
             cooldown: ms(0),
             effect: ReactionEffect::Performance(pet),
+            region: None,
         };
-        let table = ReactionTable::new(vec![rule], None, false).unwrap();
+        let table = ReactionTable::new(vec![rule], None, false, 0).unwrap();
         let caps = Capabilities {
             transitions: true,
             ..Capabilities::IDLE
@@ -893,8 +896,9 @@ fn any_presenter_can_answer_the_hand() {
             weight: 1,
             cooldown: ms(0),
             effect: ReactionEffect::Performance(pet),
+            region: None,
         };
-        let table = ReactionTable::new(vec![rule], None, false).unwrap();
+        let table = ReactionTable::new(vec![rule], None, false, 0).unwrap();
         let mut looks = attentive(false, true).caps.attention.unwrap();
         looks.poses.sitting = None;
         let caps = Capabilities {

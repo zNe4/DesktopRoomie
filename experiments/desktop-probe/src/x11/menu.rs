@@ -131,7 +131,12 @@ impl MenuPopup {
         let mut layout = match layout {
             Ok(layout) => layout,
             Err(error) => {
-                eprintln!("[WARN] Cannot size menu: {error}");
+                failed!(
+                    Err,
+                    "[WARN] Cannot size menu",
+                    error,
+                    crate::diagnostics::Fault::Other
+                );
                 font_resource.release_with(|| {
                     conn.close_font(font)?.check()?;
                     Ok(())
@@ -152,7 +157,12 @@ impl MenuPopup {
         let rect = match placement {
             Ok(rect) => rect,
             Err(error) => {
-                eprintln!("[WARN] Cannot place menu: {error}");
+                failed!(
+                    Err,
+                    "[WARN] Cannot place menu",
+                    error,
+                    crate::diagnostics::Fault::Other
+                );
                 font_resource.release_with(|| {
                     conn.close_font(font)?.check()?;
                     Ok(())

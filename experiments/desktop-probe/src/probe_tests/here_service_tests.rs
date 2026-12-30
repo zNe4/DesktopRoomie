@@ -2363,7 +2363,7 @@ fn every_production_async_error_return_is_inside_the_shared_fatal_loop_boundary(
     }
     assert_eq!(
         probe[loop_start..loop_end]
-            .matches("return Err(format!(\"Asynchronous X11 error:")
+            .matches("return Err(Fault::X11Io.attach(format!(\"Asynchronous X11 error:")
             .count(),
         4
     );

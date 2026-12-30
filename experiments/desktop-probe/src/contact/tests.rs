@@ -37,10 +37,11 @@ fn rule(trigger: ReactionTrigger, sustain: Option<Sustain>) -> ReactionRule {
             transitions: PerformanceTransitions::default(),
             sustain,
         }),
+        region: None,
     }
 }
 pub(crate) fn table(sustain: Option<Sustain>) -> ReactionTable {
-    ReactionTable::new(vec![rule(ReactionTrigger::Pet, sustain)], None, false).unwrap()
+    ReactionTable::new(vec![rule(ReactionTrigger::Pet, sustain)], None, false, 0).unwrap()
 }
 pub(crate) struct Sim {
     pub intent: Intentional,
@@ -303,7 +304,7 @@ fn a_backend_cannot_answer_a_slow_stroke_with_anything_else() {
         assert!(sim.ask(ActionOrigin::Stroke, true, &mut resolve).is_err());
     }
     for trigger in [ReactionTrigger::Poke, ReactionTrigger::IdleCue] {
-        assert!(ReactionTable::new(vec![rule(trigger, Some(CROWN))], None, false).is_err());
+        assert!(ReactionTable::new(vec![rule(trigger, Some(CROWN))], None, false, 0).is_err());
     }
     let ok = Capabilities {
         reactions: true,

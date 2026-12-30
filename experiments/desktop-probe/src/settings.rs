@@ -19,6 +19,7 @@ use std::{
 };
 
 #[cfg(target_os = "linux")]
+use crate::diagnostics::Fault;
 use std::os::fd::OwnedFd;
 
 pub(crate) fn desktop(v: &str) -> Option<u32> {
@@ -457,7 +458,7 @@ impl Preferences {
     }
     fn invalid(&mut self, key: &str) {
         self.valid = false;
-        eprintln!("[SETTINGS] Invalid {key}, using defaults for affected values. Read-only for this launch.");
+        loud!(Err, "[SETTINGS] Invalid {key}, using defaults for affected values. Read-only for this launch.");
         self.writable = false;
     }
     pub fn fallback(&mut self, keys: &[&str]) {
@@ -564,7 +565,7 @@ impl Preferences {
         if self.needs_save() {
             self.dirty = false;
             if let Err(e) = self.replace(|file| file.sync_all(), |dir| dir.sync_all()) {
-                eprintln!("[SETTINGS] Save failed: {e}");
+                failed!(Err, "[SETTINGS] Save failed", e, Fault::SettingsIo);
             }
         }
     }

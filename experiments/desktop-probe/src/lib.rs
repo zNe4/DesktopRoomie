@@ -1,9 +1,13 @@
 //! Standalone DesktopRoomie probe and X11 host.
 
+#[macro_use]
+pub mod diagnostics;
+
 pub mod attention;
 mod availability;
 mod body_presentation;
 mod cli;
+mod clock;
 mod control;
 pub mod direct;
 mod draw;
@@ -22,6 +26,7 @@ pub mod managed_vulkan;
 mod managed_vulkan_evidence;
 mod movement;
 mod reaction;
+mod region;
 mod runtime_movement;
 pub mod settings;
 #[cfg(feature = "managed-supervisor-fixture")]
@@ -33,6 +38,7 @@ use std::env;
 use std::process;
 use std::time::{Duration, Instant};
 
+use diagnostics::{Fault, Kept};
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::render::ConnectionExt as RenderExt;
 use x11rb::protocol::shape::ConnectionExt as ShapeExt;
@@ -384,7 +390,7 @@ fn run_owner(
     let mut owner = match ControlWindow::create(conn, screen, screen_num) {
         Ok(owner) => owner,
         Err(error) => {
-            eprintln!("[ERROR] Control endpoint creation failed: {error}");
+            loud!(Err, "[ERROR] Control endpoint creation failed: {error}");
             #[cfg(feature = "managed-supervisor-fixture")]
             if let Some(retired) = retired {
                 retired.host_error = Some(error);
@@ -397,7 +403,7 @@ fn run_owner(
     let mut runtime = None;
     let verify = |owner: &mut ControlWindow| {
         if let Some(delay) = delay_secs {
-            println!("[Startup Delay] Waiting {delay} second(s) before creating and mapping probe window...");
+            loud!(Out, "[Startup Delay] Waiting {delay} second(s) before creating and mapping probe window...");
             owner.delay(conn, delay)?;
         }
         owner.verify_startup_ownership(conn)
@@ -460,7 +466,8 @@ fn run_owner(
     };
     let duplicate = matches!(startup, Ok(Acquisition::Duplicate));
     if duplicate {
-        eprintln!(
+        same!(
+            Err,
             "[INSTANCE] Another owner exists on screen {screen_num}; refusing duplicate launch"
         );
     }
@@ -527,7 +534,7 @@ fn run_owner(
             .as_ref()
             .is_some_and(|runtime| runtime.pointer.is_grabbed())
         {
-            eprintln!("[ERROR] Pointer release remains unconfirmed; connection teardown is best effort only");
+            same!(Err, "[ERROR] Pointer release remains unconfirmed; connection teardown is best effort only");
         }
         cleanup
     });
@@ -645,17 +652,22 @@ fn start_body(
         .expect("validated monitor")
         .name_atom;
     // M02.5 retains bounded dragging and adds interruption recovery.
-    println!("Mission M03.1: managed layers and mouse-only controls...");
+    loud!(
+        Out,
+        "Mission M03.1: managed layers and mouse-only controls..."
+    );
 
     // 1. Discover 32-bit alpha Render visual
     let alpha_vis = find_alpha_visual(conn)?;
 
-    println!("\n[Visual Selection]");
-    println!(
+    loud!(Out, "\n[Visual Selection]");
+    loud!(
+        Out,
         "  Discovered 32-bit ARGB visual: 0x{:x} (Render PictFormat: 0x{:x})",
-        alpha_vis.visual_id, alpha_vis.pict_format
+        alpha_vis.visual_id,
+        alpha_vis.pict_format
     );
-    println!(
+    loud!(Out,
         "  Verified channel layout: ARGB (A: mask=0x{:x} shift={}, R: mask=0x{:x} shift={}, G: mask=0x{:x} shift={}, B: mask=0x{:x} shift={})",
         alpha_vis.alpha_mask,
         alpha_vis.alpha_shift,
@@ -674,7 +686,8 @@ fn start_body(
         .as_ref()
         .is_some_and(|launch| launch.preferences.is_some())
     {
-        eprintln!(
+        loud!(
+            Err,
             "[SETTINGS] Startup canvas {body_size:?}, usable area {:?}",
             layout.usable_area
         );
@@ -697,9 +710,13 @@ fn start_body(
         if let Some(point) = position {
             requested_origin = point
         } else {
-            eprintln!("[SETTINGS] No compatible local origin, starting centered")
+            loud!(
+                Err,
+                "[SETTINGS] No compatible local origin, starting centered"
+            )
         }
-        eprintln!(
+        loud!(
+            Err,
             "[SETTINGS] Requested layer={:?} workspace={:?}",
             p.forced,
             p.workspace.map(|n| n + 1)
@@ -707,12 +724,18 @@ fn start_body(
     }
 
     if let Some(ref pm) = layout.primary_monitor {
-        println!(
+        loud!(
+            Out,
             "  Primary display: '{}' ({}x{} at +{}+{})",
-            pm.name, pm.width, pm.height, pm.x, pm.y
+            pm.name,
+            pm.width,
+            pm.height,
+            pm.x,
+            pm.y
         );
     }
-    println!(
+    loud!(
+        Out,
         "  Usable area on main screen (desktop {}): x={}, y={}, w={}, h={}",
         layout.current_desktop,
         layout.usable_area.x,
@@ -720,11 +743,13 @@ fn start_body(
         layout.usable_area.width,
         layout.usable_area.height
     );
-    println!("  Valid origin bounds: {}", valid_bounds);
+    loud!(Out, "  Valid origin bounds: {}", valid_bounds);
     if let Some(monitor) = &layout.primary_monitor {
-        println!(
+        loud!(
+            Out,
             "  Selected monitor identity: atom=0x{:x}, outputs={:?}",
-            monitor.name_atom, monitor.outputs
+            monitor.name_atom,
+            monitor.outputs
         );
     }
 
@@ -753,8 +778,9 @@ fn start_body(
     let probe_window = body_resource.as_mut().unwrap();
     owner.publish_body(conn, probe_window.window)?;
 
-    println!("\n[Window Creation]");
-    println!(
+    loud!(Out, "\n[Window Creation]");
+    loud!(
+        Out,
         "  Window created: ID=0x{:x}, initial configured geometry={}x{} at +{}+{}",
         probe_window.window,
         body_size.width,
@@ -762,10 +788,19 @@ fn start_body(
         probe_window.x(),
         probe_window.y()
     );
-    println!("  Requested startup placement: {}", requested_origin);
-    println!("  Window properties: borderless (_MOTIF_WM_HINTS), managed, type=UTILITY");
-    println!("  Input shape: empty until presentation and placement are verified");
-    println!("  Awaiting MapNotify confirmation from window manager...");
+    loud!(Out, "  Requested startup placement: {}", requested_origin);
+    loud!(
+        Out,
+        "  Window properties: borderless (_MOTIF_WM_HINTS), managed, type=UTILITY"
+    );
+    loud!(
+        Out,
+        "  Input shape: empty until presentation and placement are verified"
+    );
+    loud!(
+        Out,
+        "  Awaiting MapNotify confirmation from window manager..."
+    );
 
     if let Some(launch) = direct.as_deref_mut() {
         let now = Instant::now();
@@ -808,15 +843,19 @@ fn start_body(
         managed.record(Kind::Startup, None, None);
     }
 
-    println!("\n[Running Probe]");
+    loud!(Out, "\n[Running Probe]");
     if let Some(sec) = duration_secs {
-        println!("  Probe running for {} seconds (or until closed)...", sec);
+        loud!(
+            Out,
+            "  Probe running for {} seconds (or until closed)...",
+            sec
+        );
     } else if direct.is_some() {
-        println!("  Animated direct presentation. Left drag moves the body; right-click opens Above/Normal/Below/Dismiss/Quit.");
+        loud!(Out, "  Animated direct presentation. Left drag moves the body; right-click opens Above/Normal/Below/Dismiss/Quit.");
     } else if runtime.animated_shape_limit.is_some() {
-        println!("  Experimental CPU animation. Left drag moves the body; right-click opens Above/Normal/Below/Dismiss/Quit.");
+        loud!(Out, "  Experimental CPU animation. Left drag moves the body; right-click opens Above/Normal/Below/Dismiss/Quit.");
     } else {
-        println!(
+        loud!(Out,
             "  Left-click toggles body color; right-click opens Above/Normal/Below/Dismiss/Quit. Launch with --duration <SECONDS> for automatic termination."
         );
     }
@@ -859,7 +898,11 @@ fn finish_probe_with(
     cleanup: impl FnOnce() -> Result<(), HostError>,
 ) -> Result<(), HostError> {
     if let Err(error) = &result {
-        eprintln!("[ERROR] {error}");
+        kept!(
+            Err,
+            Kept::Class("[ERROR]", Fault::of(&**error)),
+            "[ERROR] {error}"
+        );
     }
     let cleanup_result = cleanup();
     result.and(cleanup_result)
@@ -1084,7 +1127,10 @@ impl Startup {
                 }
                 Some((n, count)) if target < count && n == target => return None,
                 _ => {
-                    eprintln!("[SETTINGS] Saved workspace unavailable, retaining local placement");
+                    loud!(
+                        Err,
+                        "[SETTINGS] Saved workspace unavailable, retaining local placement"
+                    );
                     return None;
                 }
             }
@@ -1427,6 +1473,7 @@ impl ProbeRuntime {
         release: impl FnOnce(&Self, &ManagedProbeWindow) -> Result<(), HostError>,
         destroy: impl FnOnce(&MenuPopup) -> Result<(), HostError>,
     ) -> Result<(), HostError> {
+        self.forget_click();
         let interruption = self.interrupt_intent("input fenced");
         self.leave_view();
         self.ground_evaluation_needed();
@@ -1463,7 +1510,11 @@ impl ProbeRuntime {
             ("intentional action interruption", interruption),
         ] {
             if let Err(error) = result {
-                eprintln!("[INPUT FENCE] {step}: {error}");
+                kept!(
+                    Err,
+                    Kept::Fence(step, Fault::of(&*error)),
+                    "[INPUT FENCE] {step}: {error}"
+                );
                 if primary.is_none() {
                     primary = Some(error);
                 }
@@ -1542,6 +1593,7 @@ impl ProbeRuntime {
         window: &mut ManagedProbeWindow,
         release: impl FnOnce(&mut PointerCaptureTracker) -> Result<(), HostError>,
     ) -> Result<(), HostError> {
+        self.forget_click();
         self.forget_hand();
         self.invalidate_routine();
         self.throw = None;
@@ -1575,7 +1627,11 @@ impl ProbeRuntime {
         reason: &str,
     ) -> Result<(), HostError> {
         if self.interaction.has_left_gesture() || self.pointer.is_grabbed() {
-            println!("[INPUT] Cancelling gesture: {reason}");
+            kept!(
+                Out,
+                Kept::Cancelled(reason),
+                "[INPUT] Cancelling gesture: {reason}"
+            );
         }
         self.cancel_at(conn, window, x11rb::CURRENT_TIME)
     }
@@ -1617,15 +1673,18 @@ impl ProbeRuntime {
         }
         match outcome {
             MenuOutcome::Semantic(_) => {}
-            MenuOutcome::Dismiss => println!("[MENU] Dismissed"),
+            MenuOutcome::Dismiss => same!(Out, "[MENU] Dismissed"),
             MenuOutcome::Quit => {
-                println!("[MENU] Quit selected");
+                same!(Out, "[MENU] Quit selected");
                 abort_layer(&mut self.layers, "Quit");
                 return Ok(true);
             }
             MenuOutcome::SetLayer(target) => {
                 if self.body != BodyAvailability::Ready {
-                    eprintln!("[LAYER] Request {target:?} rejected: body placement is not ready");
+                    loud!(
+                        Err,
+                        "[LAYER] Request {target:?} rejected: body placement is not ready"
+                    );
                 } else {
                     self.interrupt_intent("menu layer requested")?;
                     dispatch(&mut self.layers, target)?;
@@ -1667,12 +1726,20 @@ impl ProbeRuntime {
         let status =
             self.acquire_menu_with(popup, anchor, || grab_pointer(conn, popup_window, time))?;
         if status != GrabStatus::SUCCESS {
-            eprintln!("[WARN] Menu pointer capture denied: {status:?}");
+            kept!(
+                Err,
+                Kept::MenuCaptureDenied(status),
+                "[WARN] Menu pointer capture denied: {status:?}"
+            );
             return self.cancel(conn, window, "menu acquisition denied");
         }
         let popup = self.menu.as_mut().unwrap();
         popup.paint(conn, self.interaction.state())?;
-        println!("[MENU] Opened popup 0x{popup_window:x}");
+        kept!(
+            Out,
+            Kept::MenuOpened,
+            "[MENU] Opened popup 0x{popup_window:x}"
+        );
         Ok(())
     }
     fn acquire_menu_with(
@@ -1700,13 +1767,14 @@ impl ProbeRuntime {
     fn stop_frame_timing(&mut self) {
         if self.direct.is_some() {
             if let Err(error) = self.frame_timing.update_eligibility(Instant::now(), false) {
-                eprintln!("[DIRECT] Final active time: {error}");
+                loud!(Err, "[DIRECT] Final active time: {error}");
             }
         }
         self.frame_timing.stop();
     }
 
     fn unavailable(&mut self, destroyed: bool) {
+        self.forget_click();
         abort_layer(&mut self.layers, "body unavailable");
         self.body = if destroyed {
             self.stop_frame_timing();
@@ -1928,7 +1996,7 @@ impl ProbeRuntime {
         self.input_fence.blocked = true;
         self.stop_frame_timing();
         if let Err(cleanup) = fence(self) {
-            eprintln!("[INPUT] Frame authority safety cleanup: {cleanup}");
+            failed!(Err, "[INPUT] Frame authority safety cleanup", &cleanup);
         }
     }
 
@@ -2019,7 +2087,7 @@ impl ProbeRuntime {
             }
             request(window, target)?;
             self.correction = Some((target, Instant::now() + CONFIRMATION_TIMEOUT));
-            println!("[PLACEMENT] Changed bounds require one corrective placement to {target}; awaiting verification");
+            loud!(Out, "[PLACEMENT] Changed bounds require one corrective placement to {target}; awaiting verification");
         }
         Ok(())
     }
@@ -2096,7 +2164,8 @@ fn layer_read_outcome(
 fn abort_layer(layers: &mut LayerController, reason: &str) -> Option<LayerOutcome> {
     let pending = layers.abort();
     if pending.is_some() {
-        eprintln!(
+        same!(
+            Err,
             "[LAYER] Operation ended: {reason}; target={:?}, last readable={:?}, phase={:?}",
             layers.desired,
             layers.observed,
@@ -2114,7 +2183,8 @@ fn read_layer_with(
         Ok(observed) => Ok(Ok(observed)),
         Err(RemoteLayerIssue::Waiting) => Ok(Err(RemoteLayerIssue::Waiting)),
         Err(reason) => {
-            eprintln!(
+            same!(
+                Err,
                 "[LAYER] Unverifiable state: {reason:?}; last readable={:?}",
                 layers.observed
             );
@@ -2132,7 +2202,8 @@ fn validate_layer_support(
     match advertised {
         Ok(support) if support.allows(pending.required) => None,
         support => {
-            eprintln!(
+            same!(
+                Err,
                 "[LAYER] Required advertised support {:?} unavailable: {support:?}",
                 pending.required
             );
@@ -2176,7 +2247,7 @@ fn service_layer_bounded_with(
         || {
             read().map(|r| {
                 r.map_err(|reason| {
-                    eprintln!("[LAYER] Property observation failed: {reason}");
+                    same!(Err, "[LAYER] Property observation failed: {reason}");
                     RemoteLayerIssue::Unverifiable
                 })
             })
@@ -2202,13 +2273,14 @@ fn service_qualified_layer_with(
 ) -> Result<LayerOutcome, HostError> {
     if let Some(target) = request {
         if layers.pending().is_some() {
-            println!(
+            same!(
+                Out,
                 "[LAYER] Request {target:?} rejected: busy with {:?}",
                 layers.desired
             );
             return Ok(LayerOutcome::Busy);
         }
-        println!("[LAYER] Requested {target:?}");
+        same!(Out, "[LAYER] Requested {target:?}");
     }
     let accepted = now();
     let result = (|| {
@@ -2228,7 +2300,7 @@ fn service_qualified_layer_with(
             None => layers.observe(observed, now()),
         };
         if previous != Some(observed) {
-            println!("[LAYER] Fresh observed state: {observed:?}");
+            same!(Out, "[LAYER] Fresh observed state: {observed:?}");
         }
         loop {
             match step {
@@ -2263,32 +2335,36 @@ fn service_qualified_layer_with(
                         layers.abort();
                         return Ok(LayerOutcome::Unverifiable);
                     }
-                    println!("[LAYER] X11 checked {mutation:?}; awaiting fresh WM state");
+                    same!(
+                        Out,
+                        "[LAYER] X11 checked {mutation:?}; awaiting fresh WM state"
+                    );
                     let observed = match read_layer_with(layers, &mut read)? {
                         Ok(observed) => observed,
                         Err(issue) => {
                             return Ok(layer_read_outcome(layers, issue, outer_deadline, now()))
                         }
                     };
-                    println!("[LAYER] Fresh observed state: {observed:?}");
+                    same!(Out, "[LAYER] Fresh observed state: {observed:?}");
                     if remote && remote_layer_interrupted(layers, observed) {
                         return Ok(abort_layer(layers, "incompatible remote layer change").unwrap());
                     }
                     step = layers.observe(observed, now());
                 }
                 Step::AlreadyMatches => {
-                    println!(
+                    same!(
+                        Out,
                         "[LAYER] Already matches {:?}; no mutation or support proof",
                         layers.desired
                     );
                     return Ok(LayerOutcome::AlreadyMatches);
                 }
                 Step::Confirmed => {
-                    println!("[LAYER] Confirmed property state {:?}; visual stacking requires owner observation", layers.observed);
+                    same!(Out, "[LAYER] Confirmed property state {:?}; visual stacking requires owner observation", layers.observed);
                     return Ok(LayerOutcome::Confirmed);
                 }
                 Step::TimedOut(phase) => {
-                    eprintln!("[LAYER] Timeout: target={:?}, last readable={:?}, phase={phase:?}; no retry", layers.desired, layers.observed);
+                    same!(Err, "[LAYER] Timeout: target={:?}, last readable={:?}, phase={phase:?}; no retry", layers.desired, layers.observed);
                     return Ok(LayerOutcome::TimedOut(phase));
                 }
                 Step::Busy => return Ok(LayerOutcome::Busy),
@@ -2715,7 +2791,7 @@ fn destination_evidence(
     evidence: &HereEvidence,
 ) -> Result<control::DestinationIdentity, control::Reason> {
     let layout = evidence.layout.as_ref().copied().map_err(|error| {
-        eprintln!("[HERE] Destination evidence: {error}");
+        failed!(Err, "[HERE] Destination evidence", error, Fault::Other);
         here_destination_reason(error)
     });
     let sticky = evidence
@@ -3088,7 +3164,7 @@ fn validate_show_placement(
         );
     }
     if input.geometry.size() != placement.body_size {
-        return Err("Body resized during Show placement verification".into());
+        return Err(Fault::BodyResized.attach("Body resized during Show placement verification"));
     }
     if operation
         .show
@@ -3880,7 +3956,7 @@ fn service_bring_top_with(
         {
             let cleanup = host.fence();
             if let Err(error) = &cleanup {
-                eprintln!("[BRING TOP] Input safety cleanup: {error}");
+                failed!(Err, "[BRING TOP] Input safety cleanup", error);
             }
             // Retain original native failure priority, exactly as standalone Show.
             if let Err(original) = outcome {
@@ -4837,7 +4913,7 @@ fn finalize_bring_here_with(
             .owned()
             .and_then(|owned| if owned { host.fence() } else { Ok(()) });
         if let Err(error) = cleanup {
-            eprintln!("[HERE] Input safety cleanup: {error}");
+            failed!(Err, "[HERE] Input safety cleanup", &error);
             if outcome.is_ok() {
                 outcome = Err(error);
             }
@@ -4865,7 +4941,10 @@ fn finalize_bring_here_with(
                 read_here(operation, host).map(|_| ())
             };
             if let Err(error) = history {
-                eprintln!("[PLACEMENT] Final history observation after native failure: {error}");
+                loud!(
+                    Err,
+                    "[PLACEMENT] Final history observation after native failure: {error}"
+                );
             }
         }
         operation
@@ -4999,7 +5078,7 @@ fn complete_here_owner_with(
     match primary {
         Some(error) => {
             if let Err(reply) = sent {
-                eprintln!("[HERE] Terminal reply after failure: {reply}");
+                failed!(Err, "[HERE] Terminal reply after failure", &reply);
             }
             Err(error)
         }
@@ -5974,7 +6053,7 @@ fn service_show_safely_with(
     {
         let cleanup = host.fence();
         if let Err(error) = &cleanup {
-            eprintln!("[SHOW] Input safety cleanup: {error}");
+            failed!(Err, "[SHOW] Input safety cleanup", error);
         }
         match (outcome, cleanup) {
             (Err(original), _) => Err(original),
@@ -6034,7 +6113,7 @@ impl ProbeRuntime {
             || owner.is_starting()
             || self.display.busy(command)
         {
-            eprintln!("[CONTROL] {origin:?} {command} Busy");
+            same!(Err, "[CONTROL] {origin:?} {command} Busy");
             return Ok(());
         }
         self.interrupt_frame_eligibility(Instant::now())?;
@@ -6047,7 +6126,7 @@ impl ProbeRuntime {
         );
         op.start();
         if !owner.internal(op) {
-            eprintln!("[CONTROL] {origin:?} {command} Busy")
+            same!(Err, "[CONTROL] {origin:?} {command} Busy")
         }
         Ok(())
     }
@@ -6078,7 +6157,7 @@ impl ProbeRuntime {
                     || self.layers.pending().is_some()
                     || self.startup.is_some()
                 {
-                    eprintln!("[CONTROL] Character Busy")
+                    same!(Err, "[CONTROL] Character Busy")
                 } else if let Some(p) = &mut self.preferences {
                     p.character();
                     self.save_preferences()?;
@@ -6148,7 +6227,7 @@ impl<C: Connection> NativeVisibility<'_, C> {
             || !self.runtime.input_obligations_settled()
             || Instant::now() >= reservation.deadline
         {
-            eprintln!("[SETTINGS] Startup reservation expired or unavailable");
+            loud!(Err, "[SETTINGS] Startup reservation expired or unavailable");
             return Ok(());
         }
         let mut context = None;
@@ -6269,7 +6348,7 @@ fn terminal_layout_result(
     match result {
         Err(e) if runtime.direct.is_some() && availability::transient(&e) => {
             runtime.display.layout = true;
-            eprintln!("[CONTROL] Deferring local restoration: {e}");
+            failed!(Err, "[CONTROL] Deferring local restoration", &e);
             Ok(())
         }
         other => other,
@@ -6440,7 +6519,7 @@ fn progress_owner_operation<C: Connection>(
                 }
             };
             if let Err(reply) = owner.complete(host.conn, result) {
-                eprintln!("[CONTROL] Terminal reply after failure: {reply}");
+                failed!(Err, "[CONTROL] Terminal reply after failure", &reply);
             }
             Err(error) // original owner-local failure has priority
         }
@@ -6463,7 +6542,7 @@ fn fail_owner_operation<C: Connection>(
         let result = op.layer_failure(reason, control::Stage::Shutdown);
         host.abort_above();
         if let Err(e) = owner.complete(host.conn, result) {
-            eprintln!("[CONTROL] Fatal completion: {e}")
+            failed!(Err, "[CONTROL] Fatal completion", &e)
         }
         return original;
     }
@@ -6523,7 +6602,7 @@ fn restore_deferred_input(host: &mut impl VisibilityHost) -> Result<(), HostErro
             // A failed SHAPE check may have enabled native input. Re-fence and
             // release potential automatic capture, preserving the primary error.
             if let Err(cleanup) = host.fence() {
-                eprintln!("[INPUT] Deferred restoration safety cleanup: {cleanup}");
+                failed!(Err, "[INPUT] Deferred restoration safety cleanup", &cleanup);
             }
             return Err(original);
         }
@@ -6537,7 +6616,10 @@ fn local_layer_after_menu_with(
     dispatch: impl FnOnce() -> Result<(), HostError>,
 ) -> Result<(), HostError> {
     if remote_busy {
-        eprintln!("[LAYER] Request {target:?} rejected: remote operation is Busy");
+        same!(
+            Err,
+            "[LAYER] Request {target:?} rejected: remote operation is Busy"
+        );
         Ok(())
     } else {
         dispatch()
@@ -6807,14 +6889,15 @@ fn run_probe(
             );
         }
         if direct.is_some() && last_direct_visibility != Some(runtime.body) {
-            println!(
+            loud!(
+                Out,
                 "[DIRECT] Host body availability={:?} at {now:?}",
                 runtime.body
             );
             last_direct_visibility = Some(runtime.body);
         }
         if let Some((Event::Error(error), _)) = &buffered_event {
-            return Err(format!("Asynchronous X11 error: {error:?}").into());
+            return Err(Fault::X11Io.attach(format!("Asynchronous X11 error: {error:?}")));
         }
         service_owner_operation(
             owner,
@@ -6868,7 +6951,9 @@ fn run_probe(
                     let actual = window.query_actual_root_geometry(conn, root)?;
                     if actual.size() != runtime.committed_size()? {
                         runtime.invalidate_frame_and_fence(conn, window);
-                        return Err("Body resized during bounds correction".into());
+                        return Err(
+                            Fault::BodyResized.attach("Body resized during bounds correction")
+                        );
                     }
                     runtime.check_correction(now, actual.origin(), &bounds)?;
                     window.cancel_in_flight_moves();
@@ -6887,7 +6972,8 @@ fn run_probe(
                             conn, window_id, root,
                         )?;
                         if actual.size() != *expected.as_ref().map_err(|error| error.to_string())? {
-                            return Err("Body resized during movement verification".into());
+                            return Err(Fault::BodyResized
+                                .attach("Body resized during movement verification"));
                         }
                         Ok((actual.origin(), actual.size()))
                     },
@@ -7073,7 +7159,7 @@ fn run_probe(
                 continue;
             }
             if let Event::Error(error) = &event {
-                return Err(format!("Asynchronous X11 error: {error:?}").into());
+                return Err(Fault::X11Io.attach(format!("Asynchronous X11 error: {error:?}")));
             }
             if remote_deadline(owner).is_some_and(|deadline| Instant::now() >= deadline) {
                 service_owner_operation(
@@ -7220,7 +7306,7 @@ fn run_probe(
             }
             // Preserve the original fatal diagnostic even if release/cleanup also fails.
             if let Event::Error(error) = &event {
-                return Err(format!("Asynchronous X11 error: {error:?}").into());
+                return Err(Fault::X11Io.attach(format!("Asynchronous X11 error: {error:?}")));
             }
             if local_layer_service_allowed(owner.active())
                 && interrupts_layer(&event, root, window.window, atoms)
@@ -7503,7 +7589,11 @@ fn run_probe(
                         if runtime.display_check(conn, window, true, None)? {
                             continue;
                         }
-                        println!("[PLACEMENT] Verified map at {}", window.confirmed_origin());
+                        loud!(
+                            Out,
+                            "[PLACEMENT] Verified map at {}",
+                            window.confirmed_origin()
+                        );
                         service_layer(
                             conn,
                             &layer_atoms,
@@ -7519,7 +7609,7 @@ fn run_probe(
                 Event::DestroyNotify(ev) if ev.window == window.window => {
                     window.window_resource.externally_destroyed();
                     runtime.unavailable(true);
-                    println!("[LIFECYCLE] Body externally destroyed; shutting down");
+                    same!(Out, "[LIFECYCLE] Body externally destroyed; shutting down");
                     return Ok(None);
                 }
                 Event::ConfigureNotify(ev) if ev.window == window.window => {
@@ -7606,7 +7696,11 @@ fn run_probe(
                                 runtime
                                     .trace_confirmation(window.confirmed_origin(), Instant::now());
                             } else {
-                                println!("[INPUT] Drag started; target origin {target}");
+                                kept!(
+                                    Out,
+                                    Kept::DragStarted,
+                                    "[INPUT] Drag started; target origin {target}"
+                                );
                             }
                         }
                         if !runtime.carry.active() {
@@ -7623,6 +7717,7 @@ fn run_probe(
                         Instant::now,
                         |_, window| window.query_actual_root_origin(conn, root),
                         |window, time| grab_pointer(conn, window.window, time),
+                        (direct.as_ref()).map(|(_, p)| &**p as &dyn direct::Presenter),
                     )?;
                     if runtime.wants_throw() {
                         let layout = x11::monitors::query_throw_layout(conn, root)?;
@@ -7690,6 +7785,7 @@ fn run_probe(
                     );
                     match action {
                         HostAction::ReleaseGrabAndMoveWindow { time, target } => {
+                            runtime.forget_click();
                             let query = || x11::monitors::query_throw_layout(conn, root);
                             let measured = throw.map_or_else(
                                 || Ok(Err(runtime_flight::Refusal::Gentle)),
@@ -7714,7 +7810,11 @@ fn run_probe(
                             runtime.pointer.release_if_held(conn, time)?;
                             runtime.safety.clear();
                             runtime.finish_drag_placement(window, target, Instant::now());
-                            println!("[INPUT] Drag released at requested origin {target}");
+                            kept!(
+                                Out,
+                                Kept::DragReleased,
+                                "[INPUT] Drag released at requested origin {target}"
+                            );
                         }
                         HostAction::ReleaseGrabAndToggleColor { time } => {
                             runtime.pointer.release_if_held(conn, time)?;
@@ -7738,11 +7838,12 @@ fn run_probe(
                                         FrameKind::Redraw,
                                         owner.active().is_some(),
                                     )?;
-                                    println!("[INPUT] Click completed: {}", palette.name());
+                                    loud!(Out, "[INPUT] Click completed: {}", palette.name());
                                 }
                             }
                         }
                         HostAction::ReleaseGrab { time } => {
+                            runtime.forget_click();
                             runtime.pointer.release_if_held(conn, time)?;
                             runtime.safety.clear();
                         }
@@ -7764,11 +7865,13 @@ fn run_probe(
                     return Ok(Some(ProbeTermination::WmClose));
                 }
                 Event::Error(error) => {
-                    return Err(format!("Asynchronous X11 error: {error:?}").into())
+                    return Err(Fault::X11Io.attach(format!("Asynchronous X11 error: {error:?}")))
                 }
                 _ => {} // LeaveNotify never cancels a stationary hold.
             }
         }
+
+        runtime.expire_click();
 
         if let Some(point) = runtime.drag_save.take() {
             NativeVisibility {
@@ -7967,7 +8070,11 @@ fn run_probe(
                         input.reject_buffered()
                     }
                     runtime.ground_evaluation_needed();
-                    eprintln!("[DIRECT] Display restored at {now:?}");
+                    kept!(
+                        Err,
+                        Kept::DisplayRestored,
+                        "[DIRECT] Display restored at {now:?}"
+                    );
                     continue;
                 }
                 runtime.display.installed = false;
@@ -8073,7 +8180,9 @@ fn run_probe(
                             .and_then(|p| Startup::new(p, Instant::now()));
                         runtime.ground_evaluation_needed();
                         direct_startup_deadline = None;
-                        println!("[DIRECT] Startup Ready published at {now:?}");
+                        loud!(Out, "[DIRECT] Startup Ready published at {now:?}");
+                        // The last line that can still tell anything of her.
+                        diagnostics::ready();
                     }
                     continue;
                 }
@@ -8431,8 +8540,11 @@ fn probe_termination_result(reason: ProbeTermination) -> Result<(), HostError> {
     match reason {
         ProbeTermination::DurationExpired | ProbeTermination::WmClose => Ok(()),
         ProbeTermination::ControlEndpointLost => {
-            println!("[LIFECYCLE] Control endpoint lost; shutting down without reacquisition");
-            Err("Control endpoint lost during running probe".into())
+            same!(
+                Out,
+                "[LIFECYCLE] Control endpoint lost; shutting down without reacquisition"
+            );
+            Err(Fault::ControlLost.attach("Control endpoint lost during running probe"))
         }
     }
 }
@@ -8507,7 +8619,8 @@ fn restore_body_region(
 ) -> Result<u64, HostError> {
     if direct {
         let sequence = x11::shape::restore_direct_input_shape(conn, window, region)?;
-        println!(
+        loud!(
+            Out,
             "[DIRECT] Checked input coverage installed: empty={} sequence={sequence}",
             region.spans().is_empty()
         );

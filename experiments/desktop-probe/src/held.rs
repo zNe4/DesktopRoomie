@@ -155,7 +155,8 @@ pub(super) struct Carry {
 impl Carry {
     pub fn trace_request(&self, p: Point) {
         if std::env::var_os("DESKTOPROOMIE_HELD_TRACE").is_some() {
-            eprintln!(
+            loud!(
+                Err,
                 "[Held] {:?} gen={} requested={p}",
                 Instant::now(),
                 self.generation
@@ -215,7 +216,11 @@ impl Carry {
 impl ProbeRuntime {
     pub fn trace_confirmation(&self, p: Point, now: Instant) {
         if std::env::var_os("DESKTOPROOMIE_HELD_TRACE").is_some() {
-            eprintln!("[Held] {now:?} gen={} confirmed={p}", self.carry.generation);
+            loud!(
+                Err,
+                "[Held] {now:?} gen={} confirmed={p}",
+                self.carry.generation
+            );
         }
     }
     pub(super) fn grip_motion(
@@ -225,6 +230,7 @@ impl ProbeRuntime {
         begin: bool,
     ) -> Result<bool, HostError> {
         if begin {
+            self.forget_click();
             let InteractionState::Dragging { grab_offset, .. } = self.interaction.state() else {
                 return Ok(false);
             };
@@ -251,7 +257,12 @@ impl ProbeRuntime {
                 k,
                 pointer: p,
             });
-            eprintln!(
+            kept!(
+                Err,
+                Kept::Carried {
+                    generation: self.carry.generation,
+                    held: held.0
+                },
                 "[Held] generation={} pin={k} full_fit_only={} held={}",
                 self.carry.generation,
                 limit.is_none(),
@@ -274,7 +285,8 @@ impl ProbeRuntime {
             if std::env::var_os("DESKTOPROOMIE_HELD_TRACE").is_some() {
                 let saturated = attached
                     && (target.x + d.k.x != d.pointer.x || target.y + d.k.y != d.pointer.y);
-                eprintln!(
+                loud!(
+                    Err,
                     "[Held] {:?} gen={} pointer={} target={} w={} saturated={saturated}",
                     Instant::now(),
                     self.carry.generation,
@@ -294,7 +306,8 @@ impl ProbeRuntime {
             intent.release_grip()?;
             let to = d.base.clamp(origin);
             if std::env::var_os("DESKTOPROOMIE_HELD_TRACE").is_some() {
-                eprintln!(
+                loud!(
+                    Err,
                     "[Held] {:?} gen={} release={p} frozen={origin} destination={to}",
                     Instant::now(),
                     self.carry.generation
@@ -681,6 +694,9 @@ mod tests {
             pose_transitions,
             physical: crate::direct::Physical::NONE,
             attention: None,
+            regions: 0,
+            poke_regions: false,
+            pet_regions: false,
         };
         let mut replay = Replay::new(
             caps,
@@ -1406,6 +1422,9 @@ mod tests {
             pose_channels: direct::PoseChannels::NONE,
             physical: crate::direct::Physical::NONE,
             attention: None,
+            regions: 0,
+            poke_regions: false,
+            pet_regions: false,
         };
         let mut r = ProbeRuntime::test_input_enabled();
         r.intent = Some(crate::intentional::Intentional::new(Some(1.), dt, caps, 0));

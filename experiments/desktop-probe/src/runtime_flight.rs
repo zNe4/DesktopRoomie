@@ -108,7 +108,7 @@ impl ActiveFlight {
 
     fn log_end(&self, reason: &str, at: Point) {
         let clock = self.clock.map(|clock| clock.elapsed());
-        eprintln!(
+        loud!(Err,
             "[Flight] {reason} at={at} after={clock:?} contacts={:?} largest_step={:.0} slowest_confirmation={:?}",
             self.flight.contacts().collect::<Vec<_>>(),
             self.largest_step,
@@ -125,7 +125,7 @@ impl ProbeRuntime {
             let root = layout
                 .as_ref()
                 .map_or_else(|| "unsupported".into(), |l| l.root().to_string());
-            eprintln!("[Flight] press t={time} at={at} root={root}");
+            loud!(Err, "[Flight] press t={time} at={at} root={root}");
         }
         self.throw = Some(Throw {
             estimate: layout.map(|layout| (Gesture::press(time, at, layout.root()), layout)),
@@ -151,14 +151,14 @@ impl ProbeRuntime {
     pub(super) fn offer_event(&mut self, event: &Event, root: u32) {
         if let Some(throw) = &mut self.throw {
             if changes_layout(event, root) && throw.estimate.take().is_some() && traced() {
-                eprintln!("[Flight] layout reported");
+                loud!(Err, "[Flight] layout reported");
             }
             if std::mem::replace(&mut throw.offered, matches!(event, Event::MotionNotify(_))) {
                 if let Some((gesture, _)) = &mut throw.estimate {
                     gesture.spoil();
                 }
                 if traced() {
-                    eprintln!("[Flight] skipped motion");
+                    loud!(Err, "[Flight] skipped motion");
                 }
             }
         }
@@ -180,7 +180,7 @@ impl ProbeRuntime {
                 gesture.motion(event.time, at);
             }
             if traced() {
-                eprintln!("[Flight] motion t={} at={at}", event.time);
+                loud!(Err, "[Flight] motion t={} at={at}", event.time);
             }
         }
     }
@@ -190,7 +190,7 @@ impl ProbeRuntime {
         let throw = self.throw.take()?;
         if traced() {
             let at = Point::new(event.root_x.into(), event.root_y.into());
-            eprintln!("[Flight] release t={} at={at}", event.time);
+            loud!(Err, "[Flight] release t={} at={at}", event.time);
         }
         Some(throw)
     }
@@ -229,7 +229,8 @@ impl ProbeRuntime {
             return;
         };
         let place = self.carry.release_origin(pointer, intent.attached());
-        eprintln!(
+        loud!(
+            Err,
             "[Flight] decision={} displacement={:?} held={} paused={} gravity={} release={}",
             decision
                 .as_ref()
@@ -275,7 +276,7 @@ impl ProbeRuntime {
         self.carry.drag = None;
         self.carry.released = true;
         self.unplaced = true;
-        eprintln!(
+        loud!(Err,
             "[Flight] launched at={release} displacement={:?} velocity={:?} gravity={} strength={} facing={facing:?} turned={} outside={} held_shown={attached}",
             flight.displacement,
             flight.launch,
@@ -408,7 +409,8 @@ impl ProbeRuntime {
         self.final_target = Some(step.target);
         self.confirmation_deadline = Some(now + CONFIRMATION_TIMEOUT);
         if traced() {
-            eprintln!(
+            loud!(
+                Err,
                 "[Flight] {now:?} time={:?} requested={} length={length:.0} clear={}",
                 now.duration_since(clock),
                 step.target,
@@ -427,7 +429,7 @@ impl ProbeRuntime {
             active.due = Some(next_step(now, self.movement_period, now, &active.flight));
             self.carry.released = false;
             if traced() {
-                eprintln!("[Flight] {now:?} clock started at={at}");
+                loud!(Err, "[Flight] {now:?} clock started at={at}");
             }
             return Ok(());
         };

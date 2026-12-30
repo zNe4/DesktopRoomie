@@ -155,11 +155,12 @@ impl Signals {
         let clock = match clock.read() {
             Ok(_) => Some(clock),
             Err(e) => {
-                eprintln!("[DIRECT] Resume clock unavailable: {e}");
+                loud!(Err, "[DIRECT] Resume clock unavailable: {e}");
                 None
             }
         };
-        eprintln!(
+        loud!(
+            Err,
             "[DIRECT] Display saver={saver} notify={notify} dpms_info={dpms} resume={}",
             clock.is_some()
         );
@@ -249,7 +250,7 @@ impl Display {
     pub fn init(&mut self, conn: &impl Connection, root: u32) -> Result<(), HostError> {
         self.signals = Some(Signals::subscribe(conn, root)?);
         self.observe(conn, true, None)?;
-        eprintln!("[DIRECT] Initial levels {:?}", self.levels);
+        loud!(Err, "[DIRECT] Initial levels {:?}", self.levels);
         Ok(())
     }
     pub fn absent(&self) -> bool {
@@ -321,7 +322,8 @@ impl Display {
         let interrupted = resume || (!before.absent() && (pulse || levels.absent()));
         self.levels = levels;
         if before != levels || interrupted {
-            eprintln!(
+            same!(
+                Err,
                 "[DIRECT] Display at {now:?} {levels:?} resumed={resume} interrupted={interrupted}"
             );
             self.retry = None;
@@ -443,7 +445,9 @@ impl Display {
             }
             for (e, _) in events {
                 if owner.handle_event(conn, &e)? {
-                    return Err("Control endpoint lost during display wait".into());
+                    return Err(
+                        Fault::ControlLost.attach("Control endpoint lost during display wait")
+                    );
                 }
                 if let Event::Error(err) = &e {
                     return Err(format!("X11 startup: {err:?}").into());
@@ -503,7 +507,9 @@ impl ProbeRuntime {
             state.note_lattice_skips(skipped);
         }
         if crossed || exceptional(ret.began, ret.returned) {
-            eprintln!(
+            kept!(
+                Err,
+                Kept::PresentStalled { crossed },
                 "[DIRECT] Return dispatch={:?} returned={:?} stall={:?} excluded={crossed}",
                 ret.began,
                 ret.returned,
@@ -562,7 +568,7 @@ impl ProbeRuntime {
         fence: impl FnOnce(&mut Self, &mut ManagedProbeWindow) -> Result<(), HostError>,
     ) -> Result<(), HostError> {
         self.settle_return(true)?;
-        let now = Instant::now();
+        let now = crate::clock::now();
         self.interrupt_frame_eligibility(now)?;
         let direct = self.direct.as_mut().unwrap();
         if direct.startup_sample_deadline.is_some() {
@@ -595,7 +601,11 @@ impl ProbeRuntime {
         if self.layers.pending().is_some() {
             abort_layer(&mut self.layers, "display unavailable");
         }
-        eprintln!(
+        kept!(
+            Err,
+            Kept::DisplayFenced {
+                hidden: self.display.hidden
+            },
             "[DIRECT] Display fenced at {now:?} hidden={} retiring={}",
             self.display.hidden,
             self.direct.as_ref().unwrap().retiring()
@@ -907,13 +917,15 @@ impl<C: Connection> NativeVisibility<'_, C> {
                     .restore_visibility_input(self.conn, self.window, &snapshot, &input)
             {
                 if let Err(cleanup) = self.fence() {
-                    eprintln!("[DIRECT] Wake SET cleanup: {cleanup}");
+                    loud!(Err, "[DIRECT] Wake SET cleanup: {cleanup}");
                 }
                 return Err(original);
             }
             self.runtime.display.hidden = false;
             self.runtime.display.installed = true;
-            eprintln!(
+            kept!(
+                Err,
+                Kept::WakeChecked,
                 "[DIRECT] Wake checked SET sequence={:?}",
                 self.runtime.input_fence.enabled_after
             );
@@ -961,7 +973,11 @@ impl ProbeRuntime {
         self.display.admission(began)?;
         let outcome = direct::call("wake redraw", || presenter.present(None))?;
         let returned = now();
-        eprintln!("[DIRECT] Wake redraw began={began:?} returned={returned:?}");
+        kept!(
+            Err,
+            Kept::WakeRedraw,
+            "[DIRECT] Wake redraw began={began:?} returned={returned:?}"
+        );
         if matches!(outcome, direct::Present::Retry) {
             self.display.pending = Some(Return {
                 began,
@@ -998,7 +1014,7 @@ impl ProbeRuntime {
             }
             if state.admit_retirement(now).is_err() {
                 self.display_check(conn, window, true, None)?;
-                return Err("Direct stale alpha retirement expired".into());
+                return Err(Fault::AlphaTimeout.attach("Direct stale alpha retirement expired"));
             }
             if self.display.wake {
                 self.display.admission(now)?;
@@ -1008,12 +1024,16 @@ impl ProbeRuntime {
             state.note_poll(result, returned)?;
             if !state.has_completed_sample() && state.admit_retirement(returned).is_err() {
                 self.display_check(conn, window, true, None)?;
-                return Err("Direct stale alpha retirement expired".into());
+                return Err(Fault::AlphaTimeout.attach("Direct stale alpha retirement expired"));
             }
         }
         if state.has_completed_sample() {
             state.discard_retired()?;
-            eprintln!("[DIRECT] Revoked alpha retired at {:?}", Instant::now());
+            loud!(
+                Err,
+                "[DIRECT] Revoked alpha retired at {:?}",
+                Instant::now()
+            );
         }
         self.display_check(
             conn,

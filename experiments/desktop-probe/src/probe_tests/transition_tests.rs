@@ -29,6 +29,9 @@ const CAPS: Capabilities = Capabilities {
     pose_channels: PoseChannels::NONE,
     physical: crate::direct::Physical::NONE,
     attention: None,
+    regions: 0,
+    poke_regions: false,
+    pet_regions: false,
 };
 fn react() -> Capabilities {
     Capabilities {

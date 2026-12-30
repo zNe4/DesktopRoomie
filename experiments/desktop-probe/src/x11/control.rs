@@ -84,7 +84,8 @@ fn guarded_claim(host: &mut impl AcquisitionHost, control: u32, time: NonZeroU32
     });
     let release = host.ungrab();
     if let Err(error) = &release {
-        eprintln!(
+        loud!(
+            Err,
             "[ERROR] Server release was not acknowledged: {error}; connection teardown required"
         );
     }
@@ -158,7 +159,8 @@ fn wait_events_with<T>(
         }
         if let Some((event, sequence)) = next()? {
             if let Event::Error(error) = &event {
-                return Err(format!("Asynchronous X11 error: {error:?}").into());
+                return Err(crate::diagnostics::Fault::X11Io
+                    .attach(format!("Asynchronous X11 error: {error:?}")));
             }
             if let Some(value) = inspect(event, sequence)? {
                 return Ok(Some(value));
@@ -310,7 +312,7 @@ impl ControlWindow {
         self.owns_selection = outcome == Acquisition::Owned;
         self.acquired_timestamp = timestamp;
         if let Some(time) = timestamp {
-            println!("[INSTANCE] Own screen {} selection via control 0x{control:x}, server timestamp {time}; Starting", self.descriptor.screen_num);
+            same!(Out, "[INSTANCE] Own screen {} selection via control 0x{control:x}, server timestamp {time}; Starting", self.descriptor.screen_num);
         }
         Ok(outcome)
     }
@@ -495,7 +497,8 @@ impl ControlWindow {
             |deadline| wait_x11(conn, Some(deadline)),
             |event, _| {
                 if self.handle_event(conn, &event)? {
-                    return Err("Control endpoint lost during startup delay".into());
+                    return Err(crate::diagnostics::Fault::ControlLost
+                        .attach("Control endpoint lost during startup delay"));
                 }
                 self.route_request(conn, &event, None, false)?;
                 Ok(None)
@@ -617,7 +620,8 @@ impl ControlWindow {
             control_xid,
             &mut |result| {
                 let Some(request) = origin.request() else {
-                    eprintln!(
+                    same!(
+                        Err,
                         "[CONTROL] {origin:?} {:?} {:?}",
                         result.status(),
                         result.detail()
@@ -675,7 +679,8 @@ impl ControlWindow {
     ) -> Result<()> {
         let op = self.active.as_ref().ok_or("Missing admitted operation")?;
         let Some(request) = op.origin.request() else {
-            eprintln!(
+            same!(
+                Err,
                 "[CONTROL] {:?} {} {:?} {:?}",
                 op.origin,
                 op.command,
@@ -757,9 +762,11 @@ impl ControlWindow {
             return self.finish_result(host, result);
         }
         let Some(request) = operation.origin.request() else {
-            eprintln!(
+            same!(
+                Err,
                 "[CONTROL] {:?} {} cancelled during shutdown",
-                operation.origin, operation.command
+                operation.origin,
+                operation.command
             );
             self.active = None;
             return Ok(());
@@ -790,7 +797,8 @@ impl ControlWindow {
                     return Ok(true);
                 }
                 if let Event::Error(error) = &event {
-                    return Err(format!("Asynchronous X11 error: {error:?}").into());
+                    return Err(crate::diagnostics::Fault::X11Io
+                        .attach(format!("Asynchronous X11 error: {error:?}")));
                 }
                 self.route_request(conn, &event, popup, false)?;
                 Ok(false)
@@ -1645,7 +1653,8 @@ fn caller_selected(
                         owner_gone = true;
                     }
                     if let Event::Error(error) = event {
-                        return Err(format!("Asynchronous X11 error: {error:?}").into());
+                        return Err(crate::diagnostics::Fault::X11Io
+                            .attach(format!("Asynchronous X11 error: {error:?}")));
                     }
                 }
                 None if owner_gone => {
@@ -1661,7 +1670,7 @@ fn caller_selected(
     })();
     let cleanup = host.cleanup();
     if let Err(error) = &cleanup {
-        eprintln!("[ERROR] Caller cleanup unconfirmed: {error}");
+        loud!(Err, "[ERROR] Caller cleanup unconfirmed: {error}");
     }
     match (operation, cleanup) {
         (Err(_), _) if dispatched && command.capability() != 0 => Ok(CallerOutcome::Unknown(

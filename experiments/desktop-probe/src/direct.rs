@@ -1,7 +1,6 @@
 //! Direct presentation seam for the opt-in private renderer.
 
 use std::{
-    fmt::Display,
     panic::{catch_unwind, AssertUnwindSafe},
     time::{Duration, Instant},
 };
@@ -9,6 +8,7 @@ use std::{
 use x11rb::connection::Connection;
 
 use crate::{
+    diagnostics::{Fault, Kept},
     geometry::Size,
     presentation::{ClientExtent, HitRegion, RowSpan},
     HostError,
@@ -104,6 +104,28 @@ pub trait Presenter {
     ) -> Result<ReactionResolution, HostError> {
         Ok(ReactionResolution::NoMatch)
     }
+
+    /// Which declared region contains this pixel of the canvas, in the picture
+    /// of the last `Returned`. The host asks only for a character whose rules
+    /// depend on it, and never logs the question or the answer. Neither may a
+    /// presenter.
+    fn region_at(&self, _pixel: [i32; 2]) -> TouchRegion {
+        TouchRegion::Unavailable
+    }
+}
+
+/// The one question about a place, with the presenter isolated by `call`.
+pub(crate) fn ask_region(
+    presenter: &dyn Presenter,
+    pixel: [i32; 2],
+    regions: u8,
+) -> Result<TouchRegion, HostError> {
+    match call("region", || Ok(presenter.region_at(pixel)))? {
+        TouchRegion::Region(RegionHandle(index)) if index >= regions => {
+            Err(Fault::PresenterRegionContract.attach("Presenter answered an undeclared region"))
+        }
+        region => Ok(region),
+    }
 }
 
 pub use crate::attention::{
@@ -127,6 +149,7 @@ pub use crate::reaction::{
     ReactionCandidates, ReactionEffect, ReactionPerformance, ReactionRule, ReactionTable,
     MAX_REACTION_COOLDOWN, MAX_REACTION_DURATION, MAX_REACTION_RULES, MAX_REACTION_WEIGHT,
 };
+pub use crate::region::{RegionHandle, RegionSet, TouchRegion, MAX_REGIONS};
 pub use crate::touch::{
     TouchDynamics, TouchInput, TouchResponse, TouchSample, TOUCH_DYNAMICS, TOUCH_UNIT,
 };
@@ -240,6 +263,15 @@ pub fn run_with_options(
     run_with_preferences(display, extent, settings, movement, intent, None, presenter)
 }
 
+/// A character whose reactions depend on where she is touched runs quietly.
+/// The host asks before her window exists, and again when it is prepared, for
+/// a presenter that knows her only then.
+pub(crate) fn quiet_if_by_place(capabilities: Option<&Capabilities>) {
+    if capabilities.is_some_and(Capabilities::by_place) {
+        crate::diagnostics::arm();
+    }
+}
+
 #[derive(Debug)]
 pub struct OwnerExit(pub u8);
 impl std::fmt::Display for OwnerExit {
@@ -260,6 +292,9 @@ pub fn run_with_preferences(
 ) -> Result<(), HostError> {
     settings.periods(60.0)?;
     intent.validate()?;
+    if intent.semantics {
+        quiet_if_by_place(call("capabilities", || Ok(presenter.capabilities()))?.as_ref());
+    }
     let controller = intent
         .stdin
         .then(crate::developer_input::Controller::open)
@@ -596,7 +631,8 @@ impl DirectBody {
             .max(mask)
             .saturating_mul(3)
             .clamp(MIN_COVERAGE_LAG, MAX_COVERAGE_LAG);
-        println!(
+        same!(
+            Out,
             "[DIRECT] Pace={:?} refresh={refresh:.6} Hz target={:.6} FPS mask_cap={:.6} Hz lag_limit={:?}",
             self.settings.pace, 1.0 / render.as_secs_f64(), self.settings.mask_cap, self.lag_limit,
         );
@@ -689,7 +725,9 @@ impl DirectBody {
         // diverts this pending result to discard-only retirement.
         slot.poll_at = now + SAMPLE_POLL;
         if result.is_none() && slot.retirement.is_none() && now >= slot.expires {
-            return Err("Direct alpha operation expired before completion".into());
+            return Err(
+                Fault::AlphaTimeout.attach("Direct alpha operation expired before completion")
+            );
         }
         self.completed += u64::from(result.is_some());
         slot.completed = result;
@@ -962,7 +1000,12 @@ impl DirectBody {
         } else {
             self.redraw_refusals += 1
         }
-        eprintln!(
+        kept!(
+            Err,
+            Kept::Refusal {
+                crossed,
+                prior: self.charged
+            },
             "[DIRECT] Refusal at {returned:?} crossed={crossed} prior={}",
             self.charged
         );
@@ -987,7 +1030,9 @@ impl DirectBody {
             .is_some_and(|r| elapsed.saturating_sub(r.entered_at) >= COVERAGE_RECOVERY_LIMIT)
     }
     pub fn retire_on_wake(&mut self) {
-        eprintln!(
+        kept!(
+            Err,
+            Kept::Suspended,
             "[DIRECT] Suspended generation={} ordinal={} pose={:?} recovery_entry={:?} slot={:?}",
             self.generation,
             self.ordinal,
@@ -1019,7 +1064,7 @@ impl DirectBody {
             .ok_or("Unrevoked slot")?
             .exhausted(now, SAMPLE_LIMIT)
         {
-            return Err("Direct stale alpha retirement expired".into());
+            return Err(Fault::AlphaTimeout.attach("Direct stale alpha retirement expired"));
         }
         Ok(())
     }
@@ -1097,7 +1142,8 @@ impl DirectBody {
 
     pub fn log_summary(&mut self, active_elapsed: Duration) {
         self.retire_cut("owner closing");
-        println!(
+        loud!(
+            Out,
             "[DIRECT] active_elapsed={active_elapsed:?} evaluated_pose={:?} scheduled_attempts={} coverage_holds={} sample_only_returns={} positive_evaluations={} lattice_skips={} scheduled_refusals={} redraw_refusals={} present_returns={} alpha_completed={} alpha_accepted={} alpha_checked_sets={} alpha_discarded={}",
             self.pose_time, self.scheduled_attempts, self.coverage_holds, self.sample_only_returns,
             self.positive_evaluations, self.lattice_skips, self.scheduled_refusals,
@@ -1177,18 +1223,33 @@ pub(crate) fn alpha_region(
 }
 
 pub(crate) fn call<T>(
-    phase: impl Display,
+    phase: &'static str,
     service: impl FnOnce() -> Result<T, HostError>,
 ) -> Result<T, HostError> {
     match catch_unwind(AssertUnwindSafe(service)) {
-        Ok(result) => result.map_err(|error| format!("Direct presenter {phase}: {error}").into()),
+        Ok(result) => result.map_err(|error| {
+            // The presenter may have attached a class of its own.
+            let fault = match Fault::of(&*error) {
+                Fault::Other => match phase {
+                    "present" | "wake redraw" | "alpha poll" | "retire alpha" => {
+                        Fault::PresenterPresent
+                    }
+                    "reaction" => Fault::PresenterReactionContract,
+                    "region" => Fault::PresenterRegionContract,
+                    _ => Fault::Other,
+                },
+                fault => fault,
+            };
+            fault.attach(format!("Direct presenter {phase}: {error}"))
+        }),
         Err(panic) => {
             let detail = panic
                 .downcast_ref::<String>()
                 .map(String::as_str)
                 .or_else(|| panic.downcast_ref::<&str>().copied())
                 .unwrap_or("unknown panic payload");
-            Err(format!("Direct presenter {phase} panicked: {detail}").into())
+            Err(Fault::PresenterPanic
+                .attach(format!("Direct presenter {phase} panicked: {detail}")))
         }
     }
 }
@@ -1740,6 +1801,7 @@ mod tests {
                 || now,
                 |_, _| Ok(origin),
                 |_, _| Ok((GrabStatus::SUCCESS, 11)),
+                None,
             )
             .unwrap();
     }

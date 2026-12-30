@@ -33,6 +33,9 @@ fn semantic(now: Instant) -> (ProbeRuntime, ManagedProbeWindow) {
             pose_channels: direct::PoseChannels::NONE,
             physical: crate::direct::Physical::NONE,
             attention: None,
+            regions: 0,
+            poke_regions: false,
+            pet_regions: false,
         },
         0,
     ));
@@ -73,6 +76,7 @@ fn open_popup(runtime: &mut ProbeRuntime, window: &mut ManagedProbeWindow, now: 
             || now,
             |_, _| panic!("right press must not query origin"),
             |_, _| panic!("right opening uses automatic capture"),
+            None,
         )
         .unwrap();
     let root = Point::new(115, 117);
@@ -162,6 +166,7 @@ fn admitted_manual_finite_actions_return_during_capture_and_stale_popup_row_is_r
                     || now,
                     |_, window| Ok(window.confirmed_origin()),
                     |_, _| Ok((GrabStatus::SUCCESS, 1)),
+                    None,
                 )
                 .unwrap();
         }
@@ -1122,6 +1127,7 @@ fn the_routine_and_the_carry_work_in_every_combination() {
                     || now,
                     |_, window| Ok(window.confirmed_origin()),
                     |_, _| Ok((GrabStatus::SUCCESS, 1)),
+                    None,
                 )
                 .unwrap();
             assert_eq!(seeds(&runtime), [reactions, state]);
@@ -1284,6 +1290,9 @@ fn reactive(now: Instant) -> (ProbeRuntime, ManagedProbeWindow) {
         pose_channels: direct::PoseChannels::NONE,
         physical: crate::direct::Physical::NONE,
         attention: None,
+        regions: 0,
+        poke_regions: false,
+        pet_regions: false,
     };
     runtime.intent = Some(intentional::Intentional::new(Some(100.0), PERIOD, caps, 0));
     (runtime, window)
@@ -1306,6 +1315,7 @@ fn left_press(
             || now,
             |_, window| Ok(window.confirmed_origin()),
             |_, _| Ok((GrabStatus::SUCCESS, 1)),
+            None,
         )
         .unwrap();
 }
@@ -1327,6 +1337,7 @@ fn q1_a5_stationary_poke_classification_boundaries() {
     let click = |press_time, interrupted_action| LeftClick {
         press_time,
         interrupted_action,
+        region: Default::default(),
     };
     assert_eq!(MAX_POKE_HOLD_MS, 300);
     assert!(stationary_poke(click(1000, false), 1000));
@@ -1360,7 +1371,8 @@ fn q1_n03_click_pokes_only_when_the_press_interrupted_nothing() {
         runtime.left_click,
         Some(LeftClick {
             press_time: 100,
-            interrupted_action: true
+            interrupted_action: true,
+            region: Default::default(),
         })
     );
     assert_eq!(
@@ -1564,6 +1576,9 @@ fn expressive(now: Instant) -> (ProbeRuntime, ManagedProbeWindow) {
         },
         physical: crate::direct::Physical::NONE,
         attention: None,
+        regions: 0,
+        poke_regions: false,
+        pet_regions: false,
     };
     runtime.intent = Some(intentional::Intentional::new(Some(100.0), PERIOD, caps, 0));
     (runtime, window)

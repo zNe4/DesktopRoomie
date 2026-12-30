@@ -44,7 +44,7 @@ pub fn cleanup_all<const N: usize>(steps: [Box<dyn FnOnce() -> HostResult + '_>;
     let mut first = None;
     for step in steps {
         if let Err(error) = step() {
-            eprintln!("[ERROR] Cleanup acknowledgement failed: {error}");
+            failed!(Err, "[ERROR] Cleanup acknowledgement failed", &error);
             if first.is_none() {
                 first = Some(error);
             }

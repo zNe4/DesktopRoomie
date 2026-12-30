@@ -400,7 +400,7 @@ impl Renderer {
         let gc = match gc_result {
             Ok(gc) => gc,
             Err(error) => {
-                eprintln!("[ERROR] Renderer GC creation failed: {error}");
+                loud!(Err, "[ERROR] Renderer GC creation failed: {error}");
                 let _ = cleanup_all([Box::new(|| {
                     pixmap_resource.release_with(|| {
                         conn.free_pixmap(pixmap)?.check()?;

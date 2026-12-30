@@ -1,3 +1,4 @@
+use crate::diagnostics::Fault;
 use std::time::{Duration, Instant};
 
 use x11rb::connection::Connection;
@@ -102,6 +103,7 @@ impl ProbeRuntime {
                         .ok_or_else(|| "Presenter does not support requested semantics".into())
                 })?;
                 capabilities.validate()?;
+                direct::quiet_if_by_place(Some(&capabilities));
                 if !capabilities.strokes() {
                     self.pet_stroke = None;
                 }
@@ -175,7 +177,7 @@ impl ProbeRuntime {
             *direct_startup_deadline = Some(Instant::now() + Duration::from_secs(5));
             state.startup_sample_deadline = None;
             self.arm_map_input_sync(sequence);
-            println!("[DIRECT] Initial MapWindow checked at {now:?}");
+            loud!(Out, "[DIRECT] Initial MapWindow checked at {now:?}");
         } else {
             let redraw = state.redraw_at().is_some_and(|deadline| now >= deadline);
             if redraw || state.surface_retry_pending() {
@@ -210,7 +212,7 @@ impl ProbeRuntime {
                 let actual = window.query_actual_root_geometry(conn, root)?;
                 if actual.size() != state.extent.size() {
                     self.invalidate_frame_and_fence(conn, window);
-                    return Err("Direct presentation body resized".into());
+                    return Err(Fault::BodyResized.attach("Direct presentation body resized"));
                 }
                 if self.flight.is_some() {
                     if !self.flight_expects(window, confirmed, actual.origin()) {
@@ -540,7 +542,10 @@ impl ProbeRuntime {
                 self.frame_timing.update_opportunity(now, true)?;
                 let session = outcome.session;
                 self.cpu_fallback = CpuFallback::Selected { session, reason };
-                eprintln!("[MANAGED] CPU fallback selected: session={session}, reason={reason:?}");
+                loud!(
+                    Err,
+                    "[MANAGED] CPU fallback selected: session={session}, reason={reason:?}"
+                );
                 return Ok(());
             }
         }
@@ -784,7 +789,7 @@ impl ProbeRuntime {
         self.managed = Some(managed);
         if fence_needed {
             if let Err(cleanup) = fence(self, window) {
-                eprintln!("[INPUT] Frame authority safety cleanup: {cleanup}");
+                failed!(Err, "[INPUT] Frame authority safety cleanup", &cleanup);
             }
         }
         let committed = result?;
@@ -891,7 +896,7 @@ impl ProbeRuntime {
         if kind == FrameKind::Scheduled {
             if let CpuFallback::Selected { session, reason } = self.cpu_fallback {
                 self.cpu_fallback = CpuFallback::Committed { session, reason };
-                eprintln!(
+                loud!(Err,
                     "[MANAGED] First scheduled CPU fallback commit: session={session}, reason={reason:?}"
                 );
             }
