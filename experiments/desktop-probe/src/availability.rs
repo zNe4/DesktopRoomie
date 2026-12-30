@@ -415,7 +415,7 @@ impl Display {
                 }
                 owner.verify_startup_ownership(conn)?;
                 let result = query_desktop_layout(conn, root, atoms, None).and_then(|layout| {
-                    checked_probe_bounds(layout.usable_area, size)?;
+                    layout.policy.resting(size)?;
                     Ok(layout)
                 });
                 if self.observe(conn, true, None)? {
@@ -706,7 +706,7 @@ impl<C: Connection> NativeVisibility<'_, C> {
                 x11::monitors::LayoutPending("Missing current desktop workarea".into()).into(),
             );
         }
-        let bounds = checked_probe_bounds(layout.usable_area, self.runtime.committed_size()?)?;
+        let bounds = layout.policy.resting(self.runtime.committed_size()?)?;
         self.runtime.carry.layout(&layout);
         self.runtime.display.observe_workarea(&layout);
         Ok((layout, bounds))
@@ -837,7 +837,7 @@ impl<C: Connection> NativeVisibility<'_, C> {
             )?;
             return Ok(false);
         }
-        let changed = *self.area != layout.usable_area || *turn.desktop != layout.current_desktop;
+        let changed = *self.area != layout.usable_area() || *turn.desktop != layout.current_desktop;
         let redraw_invalid =
             completing && (changed || self.runtime.display.origin != Some(actual.origin()));
         if redraw_invalid {
@@ -846,7 +846,7 @@ impl<C: Connection> NativeVisibility<'_, C> {
         }
         self.runtime.observe_routine_bounds(*self.bounds, bounds);
         *self.bounds = bounds;
-        *self.area = layout.usable_area;
+        *self.area = layout.usable_area();
         *turn.desktop = layout.current_desktop;
         if self.runtime.display.layout
             || !completing && self.runtime.body != BodyAvailability::Ready

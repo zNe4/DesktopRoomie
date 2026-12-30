@@ -11,6 +11,7 @@ use x11rb::protocol::xproto::{
 
 pub mod destination;
 
+use crate::desktop::{DesktopTopology, SingleMonitor};
 use crate::diagnostics::{Fault, Kept};
 pub use crate::geometry::Rect;
 use crate::geometry::Size;
@@ -37,14 +38,27 @@ impl std::fmt::Display for LayoutPending {
 }
 impl std::error::Error for LayoutPending {}
 pub struct DesktopLayout {
-    pub(crate) others: Vec<Rect>,
-    /// Every active monitor, ordered as in `ThrowLayout`.
+    /// Where she may be on it for now.
+    pub(crate) policy: SingleMonitor,
+    /// Every active monitor as reported, empty ones included, ordered as in
+    /// `ThrowLayout`. A flight ends when this list changes.
     pub(crate) monitors: Vec<Rect>,
     // Kept for the diagnostic display; refresh selects by name_atom, never by primary status.
     pub primary_monitor: Option<MonitorGeometry>,
     pub current_desktop: u32,
     pub desktop_workarea: Option<Rect>,
-    pub usable_area: Rect,
+}
+
+impl DesktopLayout {
+    /// The part of the retained monitor she may rest on.
+    pub(crate) fn usable_area(&self) -> Rect {
+        self.policy.usable()
+    }
+
+    /// Built on demand, so that monitors it cannot represent stop nothing.
+    pub(crate) fn topology(&self) -> Option<DesktopTopology> {
+        DesktopTopology::new(self.monitors.iter().copied())
+    }
 }
 
 pub struct LayoutAtoms {
@@ -140,33 +154,16 @@ fn query_layout(
         );
     }
     let usable_area = intersect_workarea(&monitor, desktop_workarea)?;
-    let mut others: Vec<Rect> = monitors
-        .iter()
-        .filter(|m| m.name_atom != monitor.name_atom)
-        .map(|m| Rect {
-            x: m.x.into(),
-            y: m.y.into(),
-            width: m.width.into(),
-            height: m.height.into(),
-        })
-        .collect();
-    if monitor.name_atom == 0
-        || monitors
-            .iter()
-            .filter(|m| m.name_atom == monitor.name_atom)
-            .count()
-            != 1
-    {
-        others.push(Rect::default());
-    }
-    others.sort_by_key(order);
+    let named = monitors.iter().map(|m| {
+        let rect = Rect::new(m.x.into(), m.y.into(), m.width.into(), m.height.into());
+        (m.name_atom, rect)
+    });
     Ok(DesktopLayout {
-        others,
+        policy: SingleMonitor::new(usable_area, named, monitor.name_atom),
         monitors: ordered(monitors.iter().map(|m| (m.x, m.y, m.width, m.height))),
         primary_monitor: Some(monitor),
         current_desktop,
         desktop_workarea,
-        usable_area,
     })
 }
 
@@ -423,15 +420,11 @@ pub fn query_monitors(
         .collect())
 }
 
-fn order(r: &Rect) -> (i32, i32, u32, u32) {
-    (r.x, r.y, r.width, r.height)
-}
-
 fn ordered(monitors: impl Iterator<Item = (i16, i16, u16, u16)>) -> Vec<Rect> {
     let mut monitors: Vec<_> = monitors
         .map(|(x, y, w, h)| Rect::new(x.into(), y.into(), w.into(), h.into()))
         .collect();
-    monitors.sort_by_key(order);
+    monitors.sort_by_key(|r| (r.x, r.y, r.width, r.height));
     monitors
 }
 

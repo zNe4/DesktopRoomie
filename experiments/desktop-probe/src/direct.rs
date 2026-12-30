@@ -1510,7 +1510,7 @@ mod tests {
             selected_monitor: 4,
             observed_monitor: 4,
             geometry,
-            bounds: crate::checked_probe_bounds(geometry, extent().size()).unwrap(),
+            bounds: crate::desktop::checked_probe_bounds(geometry, extent().size()).unwrap(),
         };
         let evidence = control::VisibilityEvidence {
             destroyed: false,
@@ -1630,7 +1630,7 @@ mod tests {
             selected_monitor: 4,
             observed_monitor: 4,
             geometry,
-            bounds: crate::checked_probe_bounds(geometry, extent().size()).unwrap(),
+            bounds: crate::desktop::checked_probe_bounds(geometry, extent().size()).unwrap(),
         };
         runtime
             .restore_visibility_input_with(&window, local_visibility(), &placement, |_| Ok(12))
@@ -2215,7 +2215,7 @@ mod tests {
             selected_monitor: 4,
             observed_monitor: 4,
             geometry,
-            bounds: crate::checked_probe_bounds(geometry, extent().size()).unwrap(),
+            bounds: crate::desktop::checked_probe_bounds(geometry, extent().size()).unwrap(),
         };
         for valid in [false, true] {
             let mut runtime =
@@ -3401,7 +3401,7 @@ mod tests {
             selected_monitor: 4,
             observed_monitor: 4,
             geometry,
-            bounds: crate::checked_probe_bounds(geometry, extent().size()).unwrap(),
+            bounds: crate::desktop::checked_probe_bounds(geometry, extent().size()).unwrap(),
         };
         runtime
             .restore_visibility_input_with(&window, local_visibility(), &placement, |region| {

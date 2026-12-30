@@ -79,7 +79,7 @@ impl Position {
                 .checked_bottom()
                 .zip(self.area.checked_bottom())
                 .is_some_and(|(m, a)| a <= m)
-            && crate::checked_probe_bounds(self.area, Size::new(n, n))
+            && crate::desktop::checked_probe_bounds(self.area, Size::new(n, n))
                 .is_ok_and(|b| b.contains(self.point))
     }
     pub fn new(layout: &DesktopLayout, count: u32, point: Point, edge: u32) -> Option<Self> {
@@ -90,7 +90,7 @@ impl Position {
             count,
             desktop: layout.current_desktop,
             name: m.name.clone(),
-            area: layout.usable_area,
+            area: layout.usable_area(),
             monitor: Rect::new(m.x.into(), m.y.into(), m.width.into(), m.height.into()),
         };
         p.valid().then_some(p)
@@ -488,7 +488,7 @@ impl Preferences {
             return None;
         }
         Some(
-            crate::checked_probe_bounds(local.area, Size::new(local.edge, local.edge))
+            crate::desktop::checked_probe_bounds(local.area, Size::new(local.edge, local.edge))
                 .ok()?
                 .clamp(p.point),
         )

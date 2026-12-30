@@ -1,6 +1,7 @@
 //! Fixed-canvas grip placement. All mutable native state belongs to ProbeRuntime.
 mod response;
 use super::*;
+use crate::desktop::{overhang, SingleMonitor};
 use crate::flight::{Flight, Gesture};
 use geometry::{GrabOffset, Rect, ValidOriginBounds as Bounds};
 pub(crate) use response::{decay, Motion};
@@ -58,30 +59,6 @@ fn interpolate(a: Point, b: Point, h: Duration) -> Point {
         mix(a.x, b.x, s).round() as i32,
         mix(a.y, b.y, s).round() as i32,
     )
-}
-fn envelope(b: Bounds, size: Size, k: Point, others: &[Rect]) -> Option<Bounds> {
-    let axis = |lo: i32, hi: i32, d: u32, p: i32| -> Option<(i32, i32)> {
-        if p <= 0 || p as u32 >= d.checked_sub(1)? {
-            return None;
-        }
-        let l = i64::from(lo) - i64::from(p);
-        let r = i64::from(hi) + i64::from(d) - 1 - i64::from(p);
-        Some((i16::try_from(l).ok()?.into(), i16::try_from(r).ok()?.into()))
-    };
-    let (l, r) = axis(b.min_x, b.max_x, size.width, k.x)?;
-    let (t, d) = axis(b.min_y, b.max_y, size.height, k.y)?;
-    for m in others {
-        if m.width == 0
-            || m.height == 0
-            || (m.checked_right()? > l
-                && m.checked_bottom()? > t
-                && i64::from(m.x) < i64::from(r) + i64::from(size.width)
-                && i64::from(m.y) < i64::from(d) + i64::from(size.height))
-        {
-            return None;
-        }
-    }
-    Some(Bounds::new(l, r, t, d))
 }
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Drag {
@@ -145,8 +122,8 @@ struct Recovery {
 pub(super) struct Carry {
     pub(crate) drag: Option<Drag>,
     recovery: Option<Recovery>,
-    others: Vec<Rect>,
-    layout_key: Option<(Rect, u32)>,
+    /// The policy and the workspace of the last layout.
+    layout: Option<(SingleMonitor, u32)>,
     generation: u64,
     pub released: bool,
     pub repair: bool,
@@ -167,11 +144,17 @@ impl Carry {
         self.recovery.as_ref().is_some_and(|r| r.start.is_none())
     }
     pub fn layout(&mut self, layout: &x11::monitors::DesktopLayout) -> bool {
-        let key = Some((layout.usable_area, layout.current_desktop));
-        let changed = self.others != layout.others || self.layout_key != key;
-        self.layout_key = key;
-        self.others.clone_from(&layout.others);
+        let seen = Some((layout.policy.clone(), layout.current_desktop));
+        let changed = self.layout != seen;
+        self.layout = seen;
         changed
+    }
+    /// Before any layout there is no other monitor to be seen on.
+    fn overhang(&self, rest: Bounds, size: Size, pin: Point) -> Option<Bounds> {
+        match &self.layout {
+            Some((policy, _)) => policy.overhang(rest, size, pin),
+            None => overhang(rest, size, pin, &[]),
+        }
     }
     /// Where releasing now would leave her, and the placement bounds frozen
     /// for this gesture.
@@ -244,7 +227,7 @@ impl ProbeRuntime {
             self.forget_hand();
             self.invalidate_routine();
             let k = Point::new(x, y);
-            let limit = envelope(b, self.committed_size()?, k, &self.carry.others);
+            let limit = self.carry.overhang(b, self.committed_size()?, k);
             self.carry.generation = self
                 .carry
                 .generation
@@ -543,7 +526,7 @@ impl Replay {
                 let [x, y] = self.intent.acquire(held.ok_or("Held unavailable")?)?;
                 let k = Point::new(x, y);
                 let limit = if self.isolated {
-                    envelope(self.bounds, self.size, k, &[]).unwrap_or(self.bounds)
+                    overhang(self.bounds, self.size, k, &[]).unwrap_or(self.bounds)
                 } else {
                     self.bounds
                 };
@@ -1377,10 +1360,10 @@ mod tests {
         let b = Bounds::new(-100, 200, 0, 300);
         let size = Size::new(380, 380);
         let k = Point::new(206, 137);
-        let h = envelope(b, size, k, &[]).unwrap();
+        let h = overhang(b, size, k, &[]).unwrap();
         assert_eq!(h, Bounds::new(-306, 373, -137, 542));
-        assert!(envelope(b, size, k, &[Rect::new(580, 660, 200, 400)]).is_none());
-        assert!(envelope(b, size, k, &[Rect::new(753, 660, 200, 400)]).is_some());
+        assert!(overhang(b, size, k, &[Rect::new(580, 660, 200, 400)]).is_none());
+        assert!(overhang(b, size, k, &[Rect::new(753, 660, 200, 400)]).is_some());
         let d = Drag {
             base: b,
             limit: h,

@@ -9,6 +9,7 @@ mod body_presentation;
 mod cli;
 mod clock;
 mod control;
+mod desktop;
 pub mod direct;
 mod draw;
 mod flight;
@@ -49,7 +50,8 @@ use crate::body_presentation::{BodyPresentation, BodyProducer, FrameKind, FrameT
 #[cfg(test)]
 use crate::cli::HELP;
 use crate::cli::{parse_args, print_help, CliMode};
-use crate::geometry::{calculate_centered_origin, compute_valid_origin_bounds, Point, Size};
+use crate::desktop::checked_probe_bounds;
+use crate::geometry::{calculate_centered_origin, Point, Size};
 use crate::interaction::{HostAction, InteractionManager, InteractionState, MenuOutcome};
 use crate::layer::{Layer, LayerController, Mutation, ObservedLayer, Step};
 #[cfg(feature = "managed-supervisor-fixture")]
@@ -689,11 +691,11 @@ fn start_body(
         loud!(
             Err,
             "[SETTINGS] Startup canvas {body_size:?}, usable area {:?}",
-            layout.usable_area
+            layout.usable_area()
         );
     }
-    let valid_bounds = checked_probe_bounds(layout.usable_area, body_size)?;
-    let mut requested_origin = calculate_centered_origin(layout.usable_area, body_size)?;
+    let valid_bounds = layout.policy.resting(body_size)?;
+    let mut requested_origin = calculate_centered_origin(layout.usable_area(), body_size)?;
     runtime.preferences = direct
         .as_deref_mut()
         .and_then(|launch| launch.preferences.take());
@@ -738,10 +740,10 @@ fn start_body(
         Out,
         "  Usable area on main screen (desktop {}): x={}, y={}, w={}, h={}",
         layout.current_desktop,
-        layout.usable_area.x,
-        layout.usable_area.y,
-        layout.usable_area.width,
-        layout.usable_area.height
+        layout.usable_area().x,
+        layout.usable_area().y,
+        layout.usable_area().width,
+        layout.usable_area().height
     );
     loud!(Out, "  Valid origin bounds: {}", valid_bounds);
     if let Some(monitor) = &layout.primary_monitor {
@@ -906,18 +908,6 @@ fn finish_probe_with(
     }
     let cleanup_result = cleanup();
     result.and(cleanup_result)
-}
-
-fn checked_probe_bounds(
-    area: crate::geometry::Rect,
-    size: Size,
-) -> Result<crate::geometry::ValidOriginBounds, HostError> {
-    let bounds = compute_valid_origin_bounds(area, size)?;
-    for coordinate in [bounds.min_x, bounds.max_x, bounds.min_y, bounds.max_y] {
-        i16::try_from(coordinate)
-            .map_err(|_| "Selected-monitor placement exceeds supported X11 coordinate range")?;
-    }
-    Ok(bounds)
 }
 
 type HostError = Box<dyn std::error::Error>;
@@ -5548,7 +5538,7 @@ impl<C: Connection> VisibilityHost for NativeVisibility<'_, C> {
             self.selected_monitor,
         )?;
         let body_size = self.runtime.committed_size()?;
-        let bounds = checked_probe_bounds(layout.usable_area, body_size)?;
+        let bounds = layout.policy.resting(body_size)?;
         let geometry = self
             .window
             .query_actual_root_geometry(self.conn, self.root)?;
@@ -5558,10 +5548,10 @@ impl<C: Connection> VisibilityHost for NativeVisibility<'_, C> {
         }
         self.runtime.observe_routine_bounds(*self.bounds, bounds);
         *self.bounds = bounds;
-        *self.area = layout.usable_area;
+        *self.area = layout.usable_area();
         Ok(ShowPlacement {
             body_size,
-            area: layout.usable_area,
+            area: layout.usable_area(),
             current_desktop: layout.current_desktop,
             input: InputPlacement {
                 selected_monitor: self.selected_monitor,
@@ -6323,7 +6313,7 @@ impl<C: Connection> NativeVisibility<'_, C> {
         if fresh.layout != Ok(layout)
             || layout.desktop_count != context.count()
             || local.current_desktop != desktop
-            || local.usable_area != layout.usable_area
+            || local.usable_area() != layout.usable_area
             || fresh.observation != evidence.observation
             || fresh.observation.visibility != control::Visibility::NotMinimizedHere
             || fresh.observation.membership != Some((desktop, desktop))
@@ -6814,7 +6804,7 @@ fn run_probe(
     let layer_atoms = LayerAtoms::intern(conn)?;
     let visibility_atoms = x11::visibility::VisibilityAtoms::intern(conn)?;
     runtime.carry.layout(&initial_layout);
-    let mut usable_area = initial_layout.usable_area;
+    let mut usable_area = initial_layout.usable_area();
     let mut current_desktop = initial_layout.current_desktop;
     let mut bounds = initial_bounds;
     let mut buffered_event = None;
@@ -7557,9 +7547,9 @@ fn run_probe(
                             }
                             Err(e) => return Err(e),
                         };
-                    usable_area = layout.usable_area;
+                    usable_area = layout.usable_area();
                     current_desktop = layout.current_desktop;
-                    let next_bounds = checked_probe_bounds(usable_area, runtime.committed_size()?)?;
+                    let next_bounds = layout.policy.resting(runtime.committed_size()?)?;
                     runtime.observe_routine_bounds(bounds, next_bounds);
                     bounds = next_bounds;
                     if direct.is_some() {
@@ -8641,6 +8631,40 @@ fn publish_ready_if(
     Ok(())
 }
 
+/// Every active monitor and the outer edges of their union.
+fn desktop_report(layout: &x11::monitors::DesktopLayout) -> String {
+    use std::fmt::Write;
+    let mut report = String::new();
+    for m in &layout.monitors {
+        let _ = writeln!(
+            report,
+            "  Active monitor:         {}x{} at +{}+{}",
+            m.width, m.height, m.x, m.y
+        );
+    }
+    let Some(topology) = layout.topology() else {
+        let _ = writeln!(report, "  Outer edges:            not representable");
+        return report;
+    };
+    for edge in topology.boundary() {
+        let along = match edge.side {
+            desktop::Side::Left | desktop::Side::Right => ("x", "y"),
+            desktop::Side::Top | desktop::Side::Bottom => ("y", "x"),
+        };
+        let _ = writeln!(
+            report,
+            "  Outer edge {:<12} {}={}, {}={}..{}",
+            format!("{:?}:", edge.side).to_lowercase(),
+            along.0,
+            edge.coord,
+            along.1,
+            edge.start,
+            edge.end
+        );
+    }
+    report
+}
+
 fn run_diagnostics(
     conn: &impl Connection,
     screen: &x11rb::protocol::xproto::Screen,
@@ -8662,6 +8686,7 @@ fn run_diagnostics(
             pm.name, pm.width, pm.height, pm.x, pm.y
         );
     }
+    print!("{}", desktop_report(layout));
 
     println!("\n[Visuals & Depths]");
     let mut depth_32_candidates = 0;
@@ -8716,10 +8741,10 @@ fn run_diagnostics(
     println!(
         "  -> Usable area on main screen (desktop {}): x={}, y={}, w={}, h={}",
         layout.current_desktop,
-        layout.usable_area.x,
-        layout.usable_area.y,
-        layout.usable_area.width,
-        layout.usable_area.height
+        layout.usable_area().x,
+        layout.usable_area().y,
+        layout.usable_area().width,
+        layout.usable_area().height
     );
 }
 

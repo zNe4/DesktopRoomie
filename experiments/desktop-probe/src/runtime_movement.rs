@@ -84,7 +84,7 @@ impl ProbeRuntime {
             | self.flight_layout_changed(&layout.monitors, || query_root_size(conn, root))?;
         if self.carry.active() || self.flight.is_some() {
             if !topology_changed
-                && *placement.area == layout.usable_area
+                && *placement.area == layout.usable_area()
                 && *placement.current_desktop == layout.current_desktop
                 && window.verified_visible(conn, layout.current_desktop, atoms.wm_desktop)?
             {
@@ -102,8 +102,8 @@ impl ProbeRuntime {
             }
             self.cancel(conn, window, "Held layout interruption")?;
         }
-        *placement.area = layout.usable_area;
-        let next_bounds = checked_probe_bounds(*placement.area, self.committed_size()?)?;
+        *placement.area = layout.usable_area();
+        let next_bounds = layout.policy.resting(self.committed_size()?)?;
         if self.direct.is_some() {
             self.display.observe_workarea(&layout);
         }
