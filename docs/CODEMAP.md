@@ -20,6 +20,7 @@ one point, and the [press tests](../experiments/desktop-probe/src/probe_tests/re
 discarded. Such a character runs quietly: every line goes through [one sink](../experiments/desktop-probe/src/diagnostics.rs), whose
 [closed list](../experiments/desktop-probe/src/probe_tests/diagnostics_tests.rs) is checked against the source, and
 [runs that differ only in the place](../experiments/desktop-probe/src/probe_tests/quiet_run_tests.rs) must write the same bytes.
+The [boneless example](../experiments/desktop-probe/examples/boxes_by_place.rs) runs the same as a program of its own.
 A new line on the direct path uses `loud!`, unless the owner extends the closed list.
 
 Use these entry points to find the implementation and its existing checks. The
