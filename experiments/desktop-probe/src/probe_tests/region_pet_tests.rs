@@ -285,7 +285,8 @@ fn seated_petting_chooses_by_place() {
         posture: Some(ReactionPosture::Sitting),
         ..rule
     };
-    for period in [0.6, 2.4] {
+    // Fast and slow strokes, at 60 and at 15 pictures a second.
+    for (period, frame) in [(0.6, 16), (2.4, 16), (0.6, 64), (2.4, 64)] {
         let mut s = scene(vec![
             ReactionRule {
                 posture: Some(ReactionPosture::Standing),
@@ -294,6 +295,7 @@ fn seated_petting_chooses_by_place() {
             seated(by(Some(0), 5, Some(CROWN))),
             seated(by(Some(1), 6, Some(CROWN))),
         ]);
+        s.frame = frame;
         admit(&mut s.r, &s.w, Command::Sit, ActionOrigin::Developer);
         s.wait(400);
         assert_eq!(s.shown.pose, direct::Pose::Sitting);
@@ -301,7 +303,8 @@ fn seated_petting_chooses_by_place() {
             s.rub_at(middle, 16.0, period, 5000);
             assert_eq!(
                 (s.playing(), s.hold()),
-                (Some(expected), Some(Hold::Looping))
+                (Some(expected), Some(Hold::Looping)),
+                "{period} s, {frame} ms"
             );
             s.wait(8000);
             assert_eq!(s.shown.pose, direct::Pose::Sitting);

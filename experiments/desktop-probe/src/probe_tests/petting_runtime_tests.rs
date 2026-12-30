@@ -56,6 +56,8 @@ struct Scene {
     p: Petted,
     epoch: Instant,
     t: u64,
+    /// Milliseconds from one picture to the next.
+    frame: u64,
     shown: direct::Selection,
 }
 impl Scene {
@@ -91,18 +93,19 @@ impl Scene {
             },
             epoch,
             t: 0,
+            frame: 16,
             shown: Default::default(),
         }
     }
     fn now(&self) -> Instant {
         self.epoch + ms(self.t)
     }
-    /// One turn of the owner loop: 16 ms, after all events.
+    /// One turn of the owner loop: one picture, after all events.
     fn turn(&mut self) {
-        self.t += 16;
+        self.t += self.frame;
         let now = self.now();
         self.r.service_contact(now).unwrap();
-        let (time, delta) = (ms(self.t), ms(16));
+        let (time, delta) = (ms(self.t), ms(self.frame));
         let step = self
             .r
             .direct
@@ -209,8 +212,14 @@ impl Scene {
     fn rub_at(&mut self, middle: f64, reach: f64, period: f64, time: u64) {
         let (end, start) = (self.t + time, self.t);
         while self.t < end {
-            let phase = (self.t - start) as f64 / 1000.0 / period * std::f64::consts::TAU;
-            self.motion((middle - reach * phase.cos()).round() as i32, 0);
+            // The hand moves on between two pictures.
+            let shown = self.t;
+            for between in (0..self.frame).step_by(16) {
+                self.t = shown + between;
+                let phase = (self.t - start) as f64 / 1000.0 / period * std::f64::consts::TAU;
+                self.motion((middle - reach * phase.cos()).round() as i32, 0);
+            }
+            self.t = shown;
             self.turn();
         }
     }
